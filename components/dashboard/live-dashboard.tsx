@@ -34,6 +34,10 @@ import {
 
 import { createClient } from "@/lib/supabase/client";
 
+/* ============================================================
+   TYPES
+============================================================ */
+
 type Device = {
     id: string;
     device_code: string;
@@ -64,6 +68,10 @@ type Props = {
     initialActiveAlerts: number;
 };
 
+/* ============================================================
+   MAIN COMPONENT
+============================================================ */
+
 export function LiveDashboard({
     device: initialDevice,
     initialTelemetry,
@@ -83,13 +91,16 @@ export function LiveDashboard({
     const [realtimeStatus, setRealtimeStatus] =
         useState("CONNECTING");
 
-    const [now, setNow] = useState(Date.now());
+    const [now, setNow] =
+        useState(Date.now());
 
-    /*
-     * Update UI clock every second.
-     * This lets SmartGuard automatically become
-     * offline if telemetry stops arriving.
-     */
+    /* ==========================================================
+       CLOCK
+  
+       Re-evaluates the device heartbeat every second so an old
+       telemetry timestamp automatically changes ONLINE → OFFLINE.
+    ========================================================== */
+
     useEffect(() => {
         const timer = window.setInterval(() => {
             setNow(Date.now());
@@ -100,11 +111,10 @@ export function LiveDashboard({
         };
     }, []);
 
-    /*
-     * ==========================================================
-     * SUPABASE REALTIME
-     * ==========================================================
-     */
+    /* ==========================================================
+       SUPABASE REALTIME
+    ========================================================== */
+
     useEffect(() => {
         const supabase = createClient();
 
@@ -115,15 +125,15 @@ export function LiveDashboard({
             | null = null;
 
         async function startRealtime() {
-            setRealtimeStatus("AUTHENTICATING");
+            setRealtimeStatus(
+                "AUTHENTICATING"
+            );
 
-            /*
-             * Get current authenticated session.
-             */
             const {
                 data: { session },
                 error: sessionError,
-            } = await supabase.auth.getSession();
+            } =
+                await supabase.auth.getSession();
 
             if (cancelled) {
                 return;
@@ -133,40 +143,56 @@ export function LiveDashboard({
                 sessionError ||
                 !session?.access_token
             ) {
-                console.error(
-                    "[SmartGuard] Realtime authentication missing:",
+                console.warn(
+                    "[SmartGuard] Realtime authentication unavailable:",
                     sessionError
                 );
 
-                setRealtimeStatus("AUTH_MISSING");
+                setRealtimeStatus(
+                    "AUTH_MISSING"
+                );
 
                 return;
             }
 
             /*
-             * Explicitly authenticate Realtime with
-             * the current user's access token.
+             * Give Supabase Realtime the authenticated
+             * user's JWT so RLS works for Postgres Changes.
              */
-            await supabase.realtime.setAuth(
-                session.access_token
-            );
+            try {
+                await supabase.realtime.setAuth(
+                    session.access_token
+                );
+            } catch (error) {
+                console.warn(
+                    "[SmartGuard] Unable to authenticate Realtime:",
+                    error
+                );
+
+                setRealtimeStatus(
+                    "AUTH_MISSING"
+                );
+
+                return;
+            }
 
             if (cancelled) {
                 return;
             }
 
-            setRealtimeStatus("CONNECTING");
+            setRealtimeStatus(
+                "CONNECTING"
+            );
 
             channel = supabase
                 .channel(
                     `smartguard-device-${device.id}`
                 )
 
-                /*
-                 * ----------------------------------------------------
-                 * NEW TELEMETRY
-                 * ----------------------------------------------------
-                 */
+                /* ----------------------------------------------------
+                   TELEMETRY INSERT
+                ---------------------------------------------------- */
+
                 .on(
                     "postgres_changes",
                     {
@@ -177,7 +203,7 @@ export function LiveDashboard({
                     },
                     (payload) => {
                         console.log(
-                            "[SmartGuard] Realtime telemetry:",
+                            "[SmartGuard] Realtime telemetry received",
                             payload.new
                         );
 
@@ -186,46 +212,20 @@ export function LiveDashboard({
                                 payload.new as TelemetryRow
                             );
 
-                        /*
-                         * Append newest telemetry.
-                         * Keep only latest 60 points.
-                         */
-                        setTelemetry((current) => {
-                            const withoutDuplicate =
-                                current.filter(
-                                    (row) =>
-                                        row.ts !== next.ts
-                                );
+                        applyTelemetry(
+                            next,
+                            setTelemetry,
+                            setDevice
+                        );
 
-                            return [
-                                ...withoutDuplicate,
-                                next,
-                            ].slice(-60);
-                        });
-
-                        /*
-                         * Telemetry also acts as the heartbeat.
-                         */
-                        setDevice((current) => ({
-                            ...current,
-                            last_seen: next.ts,
-                            relay_on: next.relay_on,
-                            safety_state:
-                                next.safety_state,
-                        }));
-
-                        /*
-                         * Force immediate ONLINE evaluation.
-                         */
                         setNow(Date.now());
                     }
                 )
 
-                /*
-                 * ----------------------------------------------------
-                 * DEVICE STATE UPDATE
-                 * ----------------------------------------------------
-                 */
+                /* ----------------------------------------------------
+                   DEVICE UPDATE
+                ---------------------------------------------------- */
+
                 .on(
                     "postgres_changes",
                     {
@@ -236,7 +236,7 @@ export function LiveDashboard({
                     },
                     (payload) => {
                         console.log(
-                            "[SmartGuard] Realtime device:",
+                            "[SmartGuard] Device state updated",
                             payload.new
                         );
 
@@ -252,11 +252,10 @@ export function LiveDashboard({
                     }
                 )
 
-                /*
-                 * ----------------------------------------------------
-                 * CONNECTION STATUS
-                 * ----------------------------------------------------
-                 */
+                /* ----------------------------------------------------
+                   CONNECTION STATUS
+                ---------------------------------------------------- */
+
                 .subscribe(
                     (
                         status,
@@ -264,21 +263,40 @@ export function LiveDashboard({
                     ) => {
                         console.log(
                             "[SmartGuard Realtime]",
-                            status,
-                            error ?? ""
+                            status
                         );
 
-                        setRealtimeStatus(status);
+                        setRealtimeStatus(
+                            status
+                        );
 
+                        /*
+                         * IMPORTANT:
+                         *
+                         * Do not use console.error here.
+                         *
+                         * Next.js development mode can display a large red
+                         * overlay for recoverable WebSocket transport
+                         * interruptions.
+                         */
                         if (
                             status ===
                             "CHANNEL_ERROR" ||
                             status ===
                             "TIMED_OUT"
                         ) {
-                            console.error(
-                                "[SmartGuard] Realtime failed:",
+                            console.warn(
+                                "[SmartGuard] Realtime transport temporarily unavailable. Fallback synchronization remains active.",
                                 error
+                            );
+                        }
+
+                        if (
+                            status ===
+                            "SUBSCRIBED"
+                        ) {
+                            console.log(
+                                "[SmartGuard] Realtime connected."
                             );
                         }
                     }
@@ -298,11 +316,183 @@ export function LiveDashboard({
         };
     }, [device.id]);
 
-    /*
-     * ==========================================================
-     * CURRENT TELEMETRY
-     * ==========================================================
-     */
+    /* ==========================================================
+       FALLBACK DATABASE SYNCHRONIZATION
+  
+       Realtime remains the primary mechanism.
+  
+       Every 5 seconds we also check the latest telemetry/device
+       record.
+  
+       This means a temporary WebSocket failure does not make the
+       SmartGuard dashboard unusable.
+    ========================================================== */
+
+    useEffect(() => {
+        const supabase = createClient();
+
+        let cancelled = false;
+        let running = false;
+
+        async function fallbackSync() {
+            /*
+             * Prevent overlapping requests.
+             */
+            if (
+                cancelled ||
+                running
+            ) {
+                return;
+            }
+
+            running = true;
+
+            try {
+                /* ----------------------------------------
+                   Latest telemetry
+                ---------------------------------------- */
+
+                const {
+                    data: latestTelemetry,
+                    error: telemetryError,
+                } = await supabase
+                    .from("telemetry")
+                    .select(`
+            voltage_v,
+            current_a,
+            temp_c,
+            power_w,
+            energy_wh,
+            relay_on,
+            safety_state,
+            uptime_s,
+            ts
+          `)
+                    .eq(
+                        "device_id",
+                        device.id
+                    )
+                    .order("ts", {
+                        ascending: false,
+                    })
+                    .limit(1)
+                    .maybeSingle();
+
+                if (
+                    telemetryError
+                ) {
+                    console.warn(
+                        "[SmartGuard] Fallback telemetry synchronization failed:",
+                        telemetryError
+                    );
+                }
+
+                if (
+                    !cancelled &&
+                    latestTelemetry
+                ) {
+                    const next =
+                        normalizeTelemetryRow(
+                            latestTelemetry as TelemetryRow
+                        );
+
+                    applyTelemetry(
+                        next,
+                        setTelemetry,
+                        setDevice
+                    );
+
+                    setNow(Date.now());
+                }
+
+                /* ----------------------------------------
+                   Latest device state
+                ---------------------------------------- */
+
+                const {
+                    data: latestDevice,
+                    error: deviceError,
+                } = await supabase
+                    .from("devices")
+                    .select(`
+            id,
+            device_code,
+            name,
+            location,
+            remote_on_allowed,
+            relay_on,
+            safety_state,
+            trip_reason,
+            last_seen
+          `)
+                    .eq(
+                        "id",
+                        device.id
+                    )
+                    .maybeSingle();
+
+                if (
+                    deviceError
+                ) {
+                    console.warn(
+                        "[SmartGuard] Fallback device synchronization failed:",
+                        deviceError
+                    );
+                }
+
+                if (
+                    !cancelled &&
+                    latestDevice
+                ) {
+                    setDevice(
+                        (current) => ({
+                            ...current,
+                            ...(latestDevice as Device),
+                        })
+                    );
+                }
+            } catch (error) {
+                console.warn(
+                    "[SmartGuard] Temporary fallback synchronization problem:",
+                    error
+                );
+            } finally {
+                running = false;
+            }
+        }
+
+        /*
+         * Run once shortly after component starts.
+         */
+        const initialTimer =
+            window.setTimeout(() => {
+                void fallbackSync();
+            }, 1000);
+
+        /*
+         * Continue every 5 seconds.
+         */
+        const interval =
+            window.setInterval(() => {
+                void fallbackSync();
+            }, 5000);
+
+        return () => {
+            cancelled = true;
+
+            window.clearTimeout(
+                initialTimer
+            );
+
+            window.clearInterval(
+                interval
+            );
+        };
+    }, [device.id]);
+
+    /* ==========================================================
+       CURRENT TELEMETRY
+    ========================================================== */
 
     const latest =
         telemetry.length > 0
@@ -312,45 +502,57 @@ export function LiveDashboard({
             : null;
 
     /*
-     * Latest telemetry timestamp acts as heartbeat.
+     * Telemetry itself acts as heartbeat.
+     *
+     * If no telemetry exists, device.last_seen is fallback.
      */
     const heartbeatTimestamp =
         latest?.ts ??
         device.last_seen;
 
-    /*
-     * Device is considered online when telemetry
-     * has arrived in the last 30 seconds.
-     */
-    const isOnline = useMemo(() => {
-        if (!heartbeatTimestamp) {
-            return false;
-        }
+    /* ==========================================================
+       ONLINE / OFFLINE
+    ========================================================== */
 
-        const lastSeen =
-            new Date(
-                heartbeatTimestamp
-            ).getTime();
+    const isOnline =
+        useMemo(() => {
+            if (
+                !heartbeatTimestamp
+            ) {
+                return false;
+            }
 
-        if (
-            Number.isNaN(lastSeen)
-        ) {
-            return false;
-        }
+            const lastSeen =
+                new Date(
+                    heartbeatTimestamp
+                ).getTime();
 
-        return (
-            now - lastSeen <
-            30_000
-        );
-    }, [
-        heartbeatTimestamp,
-        now,
-    ]);
+            if (
+                Number.isNaN(
+                    lastSeen
+                )
+            ) {
+                return false;
+            }
 
-    /*
-     * If communication is stale, never show
-     * an old NORMAL state as current.
-     */
+            /*
+             * Development threshold:
+             * 30 seconds without telemetry = OFFLINE.
+             */
+            return (
+                now -
+                lastSeen <
+                30_000
+            );
+        }, [
+            heartbeatTimestamp,
+            now,
+        ]);
+
+    /* ==========================================================
+       SAFETY DISPLAY STATE
+    ========================================================== */
+
     const visibleSafetyState =
         !isOnline
             ? "OFFLINE"
@@ -358,47 +560,47 @@ export function LiveDashboard({
             device.safety_state ??
             "OFFLINE";
 
-    /*
-     * ==========================================================
-     * CHART DATA
-     * ==========================================================
-     */
+    /* ==========================================================
+       CHART DATA
+    ========================================================== */
 
     const chartData =
-        telemetry.map((row) => ({
-            time:
-                formatChartTime(
-                    row.ts
-                ),
+        telemetry.map(
+            (row) => ({
+                time:
+                    formatChartTime(
+                        row.ts
+                    ),
 
-            power:
-                row.power_w != null
-                    ? Number(
-                        row.power_w
-                    )
-                    : 0,
+                power:
+                    row.power_w != null
+                        ? Number(
+                            row.power_w
+                        )
+                        : 0,
 
-            voltage:
-                row.voltage_v != null
-                    ? Number(
-                        row.voltage_v
-                    )
-                    : 0,
+                voltage:
+                    row.voltage_v != null
+                        ? Number(
+                            row.voltage_v
+                        )
+                        : 0,
 
-            current:
-                row.current_a != null
-                    ? Number(
-                        row.current_a
-                    )
-                    : 0,
+                current:
+                    row.current_a != null
+                        ? Number(
+                            row.current_a
+                        )
+                        : 0,
 
-            temperature:
-                row.temp_c != null
-                    ? Number(
-                        row.temp_c
-                    )
-                    : 0,
-        }));
+                temperature:
+                    row.temp_c != null
+                        ? Number(
+                            row.temp_c
+                        )
+                        : 0,
+            })
+        );
 
     const lastUpdated =
         latest?.ts ??
@@ -408,14 +610,16 @@ export function LiveDashboard({
         realtimeStatus ===
         "SUBSCRIBED";
 
-    /*
-     * ==========================================================
-     * UI
-     * ==========================================================
-     */
+    /* ==========================================================
+       UI
+    ========================================================== */
 
     return (
         <>
+            {/* =====================================================
+          PAGE HEADING
+      ===================================================== */}
+
             <div className="flex flex-col justify-between gap-4 md:flex-row md:items-end">
                 <div>
                     <p className="text-sm font-bold text-emerald-600">
@@ -439,6 +643,10 @@ export function LiveDashboard({
                     }
                 />
             </div>
+
+            {/* =====================================================
+          TOP STATUS CARDS
+      ===================================================== */}
 
             <section className="mt-8 grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
                 <StatusCard
@@ -503,20 +711,24 @@ export function LiveDashboard({
                 />
             </section>
 
+            {/* =====================================================
+          MAIN GRID
+      ===================================================== */}
+
             <section className="mt-6 grid gap-6 xl:grid-cols-[1.4fr_0.6fr]">
-                {/* LEFT */}
+                {/* ===================================================
+            LEFT PANEL
+        =================================================== */}
+
                 <div className="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm">
                     <div className="flex flex-wrap items-center justify-between gap-4">
                         <div>
                             <h2 className="font-bold text-slate-950">
-                                Live Electrical
-                                Status
+                                Live Electrical Status
                             </h2>
 
                             <p className="mt-1 text-sm text-slate-500">
-                                {
-                                    device.device_code
-                                }
+                                {device.device_code}
                                 {" · "}
                                 {device.name}
                             </p>
@@ -529,7 +741,10 @@ export function LiveDashboard({
                         />
                     </div>
 
-                    {/* MEASUREMENTS */}
+                    {/* ===============================================
+              MEASUREMENTS
+          =============================================== */}
+
                     <div className="mt-6 grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
                         <Measurement
                             icon={
@@ -580,7 +795,10 @@ export function LiveDashboard({
                         />
                     </div>
 
-                    {/* CHART */}
+                    {/* ===============================================
+              LIVE POWER CHART
+          =============================================== */}
+
                     <div className="mt-6 rounded-2xl border border-slate-200 bg-white p-4 sm:p-5">
                         <div className="mb-5 flex flex-wrap items-center justify-between gap-3">
                             <div>
@@ -589,8 +807,8 @@ export function LiveDashboard({
                                 </h3>
 
                                 <p className="mt-1 text-xs text-slate-400">
-                                    Latest 60
-                                    telemetry samples
+                                    Latest 60 telemetry
+                                    samples
                                 </p>
                             </div>
 
@@ -659,8 +877,7 @@ export function LiveDashboard({
                                         <XAxis
                                             dataKey="time"
                                             tick={{
-                                                fontSize:
-                                                    11,
+                                                fontSize: 11,
                                                 fill:
                                                     "#94a3b8",
                                             }}
@@ -677,8 +894,7 @@ export function LiveDashboard({
 
                                         <YAxis
                                             tick={{
-                                                fontSize:
-                                                    11,
+                                                fontSize: 11,
                                                 fill:
                                                     "#94a3b8",
                                             }}
@@ -750,7 +966,10 @@ export function LiveDashboard({
                     </div>
                 </div>
 
-                {/* RIGHT */}
+                {/* ===================================================
+            RIGHT SAFETY PANEL
+        =================================================== */}
+
                 <div className="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm">
                     <h2 className="font-bold text-slate-950">
                         Safety Status
@@ -841,11 +1060,70 @@ export function LiveDashboard({
     );
 }
 
-/*
- * ============================================================
- * HELPERS
- * ============================================================
- */
+/* ============================================================
+   TELEMETRY APPLY HELPER
+============================================================ */
+
+function applyTelemetry(
+    next: TelemetryRow,
+    setTelemetry: React.Dispatch<
+        React.SetStateAction<
+            TelemetryRow[]
+        >
+    >,
+    setDevice: React.Dispatch<
+        React.SetStateAction<Device>
+    >
+) {
+    setTelemetry(
+        (current) => {
+            const exists =
+                current.some(
+                    (row) =>
+                        row.ts ===
+                        next.ts
+                );
+
+            if (exists) {
+                return current;
+            }
+
+            return [
+                ...current,
+                next,
+            ]
+                .sort(
+                    (a, b) =>
+                        new Date(
+                            a.ts
+                        ).getTime() -
+                        new Date(
+                            b.ts
+                        ).getTime()
+                )
+                .slice(-60);
+        }
+    );
+
+    setDevice(
+        (current) => ({
+            ...current,
+
+            last_seen:
+                next.ts,
+
+            relay_on:
+                next.relay_on,
+
+            safety_state:
+                next.safety_state,
+        })
+    );
+}
+
+/* ============================================================
+   NORMALIZATION
+============================================================ */
 
 function normalizeTelemetry(
     rows: TelemetryRow[]
@@ -908,6 +1186,10 @@ function normalizeTelemetryRow(
     };
 }
 
+/* ============================================================
+   FORMATTING
+============================================================ */
+
 function formatReading(
     value:
         | number
@@ -923,7 +1205,9 @@ function formatReading(
 
     return `${Number(
         value
-    ).toFixed(decimals)} ${unit}`;
+    ).toFixed(
+        decimals
+    )} ${unit}`;
 }
 
 function formatChartTime(
@@ -1007,11 +1291,9 @@ function formatLastSeen(
     );
 }
 
-/*
- * ============================================================
- * REALTIME INDICATOR
- * ============================================================
- */
+/* ============================================================
+   REALTIME STATUS
+============================================================ */
 
 function RealtimeIndicator({
     status,
@@ -1027,8 +1309,8 @@ function RealtimeIndicator({
         return (
             <div className="flex items-center gap-2 text-xs font-semibold text-red-600">
                 <span className="h-2 w-2 rounded-full bg-red-500" />
-                Realtime authentication
-                missing
+
+                Authentication missing
             </div>
         );
     }
@@ -1040,7 +1322,8 @@ function RealtimeIndicator({
         return (
             <div className="flex items-center gap-2 text-xs font-medium text-amber-600">
                 <span className="h-2 w-2 animate-pulse rounded-full bg-amber-400" />
-                Authenticating Realtime...
+
+                Authenticating...
             </div>
         );
     }
@@ -1058,8 +1341,8 @@ function RealtimeIndicator({
 
                     <span
                         className={`relative inline-flex h-2 w-2 rounded-full ${online
-                                ? "bg-emerald-500"
-                                : "bg-amber-400"
+                            ? "bg-emerald-500"
+                            : "bg-amber-400"
                             }`}
                     />
                 </span>
@@ -1078,13 +1361,10 @@ function RealtimeIndicator({
         "TIMED_OUT"
     ) {
         return (
-            <div className="flex items-center gap-2 text-xs font-semibold text-red-600">
-                <span className="h-2 w-2 rounded-full bg-red-500" />
+            <div className="flex items-center gap-2 text-xs font-medium text-amber-600">
+                <span className="h-2 w-2 animate-pulse rounded-full bg-amber-400" />
 
-                {status ===
-                    "TIMED_OUT"
-                    ? "Realtime timeout"
-                    : "Realtime error"}
+                Realtime interrupted · fallback active
             </div>
         );
     }
@@ -1094,9 +1374,10 @@ function RealtimeIndicator({
         "CLOSED"
     ) {
         return (
-            <div className="flex items-center gap-2 text-xs font-medium text-slate-500">
-                <span className="h-2 w-2 rounded-full bg-slate-400" />
-                Disconnected
+            <div className="flex items-center gap-2 text-xs font-medium text-amber-600">
+                <span className="h-2 w-2 rounded-full bg-amber-400" />
+
+                Reconnecting · fallback active
             </div>
         );
     }
@@ -1104,16 +1385,15 @@ function RealtimeIndicator({
     return (
         <div className="flex items-center gap-2 text-xs font-medium text-slate-500">
             <span className="h-2 w-2 animate-pulse rounded-full bg-amber-400" />
+
             Connecting Realtime...
         </div>
     );
 }
 
-/*
- * ============================================================
- * SYSTEM STATUS
- * ============================================================
- */
+/* ============================================================
+   SYSTEM STATUS
+============================================================ */
 
 function SystemStatus({
     online,
@@ -1126,8 +1406,8 @@ function SystemStatus({
         <motion.div
             layout
             className={`inline-flex self-start items-center gap-2 rounded-full border px-3 py-2 text-xs font-bold ${online
-                    ? "border-emerald-200 bg-emerald-50 text-emerald-700"
-                    : "border-slate-200 bg-slate-100 text-slate-500"
+                ? "border-emerald-200 bg-emerald-50 text-emerald-700"
+                : "border-slate-200 bg-slate-100 text-slate-500"
                 }`}
         >
             <span className="relative flex h-2 w-2">
@@ -1137,8 +1417,8 @@ function SystemStatus({
 
                 <span
                     className={`relative inline-flex h-2 w-2 rounded-full ${online
-                            ? "bg-emerald-500"
-                            : "bg-slate-400"
+                        ? "bg-emerald-500"
+                        : "bg-slate-400"
                         }`}
                 />
             </span>
@@ -1152,11 +1432,9 @@ function SystemStatus({
     );
 }
 
-/*
- * ============================================================
- * STATUS CARD
- * ============================================================
- */
+/* ============================================================
+   STATUS CARD
+============================================================ */
 
 function StatusCard({
     label,
@@ -1225,11 +1503,9 @@ function StatusCard({
     );
 }
 
-/*
- * ============================================================
- * MEASUREMENT
- * ============================================================
- */
+/* ============================================================
+   MEASUREMENT
+============================================================ */
 
 function Measurement({
     icon,
@@ -1282,11 +1558,9 @@ function Measurement({
     );
 }
 
-/*
- * ============================================================
- * SAFETY BADGE
- * ============================================================
- */
+/* ============================================================
+   SAFETY BADGE
+============================================================ */
 
 function SafetyBadge({
     state,
@@ -1321,11 +1595,9 @@ function SafetyBadge({
     );
 }
 
-/*
- * ============================================================
- * SAFETY STATE
- * ============================================================
- */
+/* ============================================================
+   SAFETY STATE
+============================================================ */
 
 function SafetyState({
     state,
@@ -1424,11 +1696,9 @@ function SafetyState({
     );
 }
 
-/*
- * ============================================================
- * INFO ROW
- * ============================================================
- */
+/* ============================================================
+   INFO ROW
+============================================================ */
 
 function InfoRow({
     label,
