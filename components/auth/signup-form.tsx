@@ -6,7 +6,7 @@ import {
 } from "react";
 
 import {
-    CheckCircle2,
+    AlertCircle,
     Eye,
     EyeOff,
     Loader2,
@@ -88,6 +88,12 @@ const signupSchema = z
         }
     );
 
+type EmailCheckResponse = {
+    exists?: boolean;
+    confirmed?: boolean;
+    error?: string;
+};
+
 export function SignupForm() {
     const router =
         useRouter();
@@ -136,12 +142,9 @@ export function SignupForm() {
         );
 
     const [
-        successMessage,
-        setSuccessMessage,
-    ] =
-        useState<string | null>(
-            null
-        );
+        existingUnverified,
+        setExistingUnverified,
+    ] = useState(false);
 
     async function handleSubmit(
         event: FormEvent<HTMLFormElement>
@@ -153,7 +156,9 @@ export function SignupForm() {
         }
 
         setError(null);
-        setSuccessMessage(null);
+        setExistingUnverified(
+            false
+        );
 
         const validation =
             signupSchema.safeParse({
@@ -178,33 +183,118 @@ export function SignupForm() {
 
         setLoading(true);
 
+        const normalizedEmail =
+            validation.data.email
+                .trim()
+                .toLowerCase();
+
         try {
+            /*
+             * ======================================================
+             * STEP 1
+             * CHECK WHETHER ACCOUNT ALREADY EXISTS
+             * ======================================================
+             */
+
+            const checkResponse =
+                await fetch(
+                    "/api/auth/check-email",
+                    {
+                        method: "POST",
+
+                        headers: {
+                            "Content-Type":
+                                "application/json",
+                        },
+
+                        body:
+                            JSON.stringify({
+                                email:
+                                    normalizedEmail,
+                            }),
+                    }
+                );
+
+            const checkData =
+                (await checkResponse.json()) as
+                EmailCheckResponse;
+
+            if (
+                !checkResponse.ok
+            ) {
+                setError(
+                    checkData.error ??
+                    "Unable to validate this email address."
+                );
+
+                return;
+            }
+
+            /*
+             * ======================================================
+             * EXISTING CONFIRMED ACCOUNT
+             * ======================================================
+             */
+
+            if (
+                checkData.exists &&
+                checkData.confirmed
+            ) {
+                setError(
+                    "This email address is already registered with SmartGuard. Please sign in instead, or use Forgot Password if you no longer remember your password."
+                );
+
+                return;
+            }
+
+            /*
+             * ======================================================
+             * EXISTING BUT UNVERIFIED ACCOUNT
+             * ======================================================
+             */
+
+            if (
+                checkData.exists &&
+                !checkData.confirmed
+            ) {
+                window.sessionStorage.setItem(
+                    "smartguard_pending_verification_email",
+                    normalizedEmail
+                );
+
+                setExistingUnverified(
+                    true
+                );
+
+                setError(
+                    "This SmartGuard account is already registered but has not been verified yet. We already sent a verification email. Please return to Sign In and use Resend Verification if necessary."
+                );
+
+                return;
+            }
+
+            /*
+             * ======================================================
+             * STEP 2
+             * EMAIL IS NEW → CREATE ACCOUNT
+             * ======================================================
+             */
+
             const supabase =
                 createClient();
 
-            /*
-             * After email confirmation:
-             *
-             * Supabase
-             *   ↓
-             * /auth/callback
-             *   ↓
-             * exchange code for session
-             *   ↓
-             * /dashboard
-             */
-            const confirmationUrl =
-                `${window.location.origin}/auth/callback?next=/dashboard`;
+            const confirmationRedirect =
+                `${window.location.origin}/login?verified=true`;
 
             const {
                 data,
                 error:
                 signupError,
             } =
-                await supabase.auth.signUp(
-                    {
+                await supabase.auth
+                    .signUp({
                         email:
-                            validation.data.email,
+                            normalizedEmail,
 
                         password:
                             validation.data
@@ -212,7 +302,7 @@ export function SignupForm() {
 
                         options: {
                             emailRedirectTo:
-                                confirmationUrl,
+                                confirmationRedirect,
 
                             data: {
                                 full_name:
@@ -220,23 +310,73 @@ export function SignupForm() {
                                         .fullName,
                             },
                         },
-                    }
-                );
+                    });
 
             if (signupError) {
+                console.warn(
+                    "[SmartGuard Signup]",
+                    signupError.code,
+                    signupError.message
+                );
+
+                if (
+                    signupError.status ===
+                    429
+                ) {
+                    setError(
+                        "SmartGuard cannot send another authentication email right now because the email service is rate limited. Please wait and try again."
+                    );
+
+                    return;
+                }
+
                 setError(
                     signupError.message ||
-                    "Unable to create your account."
+                    "Unable to create your SmartGuard account."
                 );
 
                 return;
             }
 
             /*
-             * If email confirmation is disabled,
-             * a session may be created immediately.
+             * ======================================================
+             * EMAIL VERIFICATION REQUIRED
+             * ======================================================
              */
+
+            if (
+                data.user &&
+                !data.session
+            ) {
+                window.sessionStorage.setItem(
+                    "smartguard_pending_verification_email",
+                    normalizedEmail
+                );
+
+                /*
+                 * Successful signup means Supabase accepted
+                 * the confirmation-email request.
+                 *
+                 * Redirect immediately to login.
+                 */
+                window.location.replace(
+                    "/login?verification=sent"
+                );
+
+                return;
+            }
+
+            /*
+             * ======================================================
+             * EMAIL CONFIRMATION DISABLED
+             * ======================================================
+             */
+
             if (data.session) {
+                window.sessionStorage.removeItem(
+                    "smartguard_pending_verification_email"
+                );
+
                 router.replace(
                     "/dashboard"
                 );
@@ -247,14 +387,17 @@ export function SignupForm() {
             }
 
             /*
-             * Confirmation is enabled.
+             * Defensive fallback.
              */
-            setSuccessMessage(
-                "Account created. Check your email and confirm your SmartGuard account before signing in."
+
+            window.sessionStorage.setItem(
+                "smartguard_pending_verification_email",
+                normalizedEmail
             );
 
-            setPassword("");
-            setConfirmPassword("");
+            window.location.replace(
+                "/login?verification=sent"
+            );
         } catch (
         unknownError
         ) {
@@ -264,7 +407,7 @@ export function SignupForm() {
             );
 
             setError(
-                "SmartGuard could not create your account. Please try again."
+                "SmartGuard could not complete registration. Please try again."
             );
         } finally {
             setLoading(false);
@@ -283,14 +426,13 @@ export function SignupForm() {
             }}
             transition={{
                 duration: 0.45,
-                ease: "easeOut",
             }}
             onSubmit={
                 handleSubmit
             }
             className="mt-8 space-y-5"
         >
-            {/* NAME */}
+            {/* FULL NAME */}
 
             <div>
                 <label
@@ -317,7 +459,7 @@ export function SignupForm() {
                             )
                         }
                         placeholder="Enter your full name"
-                        className="h-13 w-full rounded-xl border border-slate-200 bg-white pl-12 pr-4 text-sm outline-none transition focus:border-emerald-500 focus:ring-4 focus:ring-emerald-500/10"
+                        className="h-13 w-full rounded-xl border border-slate-200 bg-white pl-12 pr-4 text-sm text-slate-950 outline-none transition focus:border-emerald-500 focus:ring-4 focus:ring-emerald-500/10"
                     />
                 </div>
             </div>
@@ -349,7 +491,7 @@ export function SignupForm() {
                             )
                         }
                         placeholder="you@example.com"
-                        className="h-13 w-full rounded-xl border border-slate-200 bg-white pl-12 pr-4 text-sm outline-none transition focus:border-emerald-500 focus:ring-4 focus:ring-emerald-500/10"
+                        className="h-13 w-full rounded-xl border border-slate-200 bg-white pl-12 pr-4 text-sm text-slate-950 outline-none transition focus:border-emerald-500 focus:ring-4 focus:ring-emerald-500/10"
                     />
                 </div>
             </div>
@@ -385,7 +527,7 @@ export function SignupForm() {
                             )
                         }
                         placeholder="Create a strong password"
-                        className="h-13 w-full rounded-xl border border-slate-200 bg-white pl-12 pr-12 text-sm outline-none transition focus:border-emerald-500 focus:ring-4 focus:ring-emerald-500/10"
+                        className="h-13 w-full rounded-xl border border-slate-200 bg-white pl-12 pr-12 text-sm text-slate-950 outline-none transition focus:border-emerald-500 focus:ring-4 focus:ring-emerald-500/10"
                     />
 
                     <button
@@ -396,7 +538,7 @@ export function SignupForm() {
                                     !current
                             )
                         }
-                        className="absolute right-4 top-1/2 -translate-y-1/2 text-slate-400 transition hover:text-slate-700"
+                        className="absolute right-4 top-1/2 -translate-y-1/2 text-slate-400"
                     >
                         {showPassword ? (
                             <EyeOff className="h-5 w-5" />
@@ -407,13 +549,12 @@ export function SignupForm() {
                 </div>
 
                 <p className="mt-2 text-xs leading-5 text-slate-400">
-                    At least 8 characters,
-                    including uppercase,
-                    lowercase and a number.
+                    At least 8 characters including
+                    uppercase, lowercase and a number.
                 </p>
             </div>
 
-            {/* CONFIRM */}
+            {/* CONFIRM PASSWORD */}
 
             <div>
                 <label
@@ -446,7 +587,7 @@ export function SignupForm() {
                             )
                         }
                         placeholder="Enter password again"
-                        className="h-13 w-full rounded-xl border border-slate-200 bg-white pl-12 pr-12 text-sm outline-none transition focus:border-emerald-500 focus:ring-4 focus:ring-emerald-500/10"
+                        className="h-13 w-full rounded-xl border border-slate-200 bg-white pl-12 pr-12 text-sm text-slate-950 outline-none transition focus:border-emerald-500 focus:ring-4 focus:ring-emerald-500/10"
                     />
 
                     <button
@@ -471,40 +612,53 @@ export function SignupForm() {
             {/* ERROR */}
 
             {error && (
-                <div
-                    role="alert"
-                    className="rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm font-medium text-red-700"
-                >
-                    {error}
+                <div className="rounded-xl border border-red-200 bg-red-50 p-4">
+                    <div className="flex gap-3">
+                        <AlertCircle className="mt-0.5 h-5 w-5 shrink-0 text-red-600" />
+
+                        <div>
+                            <p className="text-sm font-semibold text-red-800">
+                                {error}
+                            </p>
+
+                            {existingUnverified && (
+                                <button
+                                    type="button"
+                                    onClick={() =>
+                                        router.push(
+                                            "/login?verification=sent"
+                                        )
+                                    }
+                                    className="mt-3 text-sm font-bold text-emerald-700 hover:text-emerald-800"
+                                >
+                                    Go to verification →
+                                </button>
+                            )}
+                        </div>
+                    </div>
                 </div>
             )}
 
-            {/* SUCCESS */}
-
-            {successMessage && (
-                <div className="flex gap-3 rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm leading-6 text-emerald-700">
-                    <CheckCircle2 className="mt-0.5 h-5 w-5 shrink-0" />
-
-                    {successMessage}
-                </div>
-            )}
+            {/* SUBMIT */}
 
             <motion.button
+                disabled={
+                    loading
+                }
+                type="submit"
                 whileHover={{
                     y: -1,
                 }}
                 whileTap={{
                     scale: 0.985,
                 }}
-                disabled={loading}
-                type="submit"
                 className="flex h-13 w-full items-center justify-center gap-2 rounded-xl bg-emerald-600 px-5 text-sm font-bold text-white shadow-lg shadow-emerald-600/20 transition hover:bg-emerald-700 disabled:opacity-60"
             >
                 {loading ? (
                     <>
                         <Loader2 className="h-4 w-4 animate-spin" />
 
-                        Creating account...
+                        Checking account...
                     </>
                 ) : (
                     "Create SmartGuard Account"
