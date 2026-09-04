@@ -1,21 +1,402 @@
 @import "tailwindcss";
 
-* {
+/* =========================================================
+   SMARTGUARD DESIGN SYSTEM
+   ---------------------------------------------------------
+   60% Neutral foundation
+   30% Structural / secondary surfaces
+   10% SmartGuard green accent
+
+   Green is intentionally a SCALE, not a single brand color.
+   Token names describe JOBS instead of numeric values.
+   ========================================================= */
+
+:root {
+  /* =======================================================
+     SMARTGUARD GREEN SCALE — 9 PURPOSE-BASED SHADES
+     ======================================================= */
+
+  --accent-surface: #ecfdf7;
+  --accent-soft: #d1fae9;
+  --accent-tint: #a7f3d5;
+  --accent-border: #6ee7b7;
+  --accent-focus: #34d399;
+  --accent-signal: #10b981;
+
+  /* White text on these passes WCAG AA */
+  --accent-action: #007a58;
+  --accent-hover: #00664a;
+  --accent-pressed: #00523c;
+
+  /* =======================================================
+     NEUTRAL FOUNDATION
+     ======================================================= */
+
+  --page-background: #f7f9f8;
+  --surface-primary: #ffffff;
+  --surface-secondary: #f2f5f4;
+  --surface-tertiary: #e9eeec;
+
+  --border-subtle: #e7ecea;
+  --border-default: #d9e1de;
+  --border-strong: #b7c3be;
+
+  --text-heading: #17211d;
+  --text-body: #33413c;
+  --text-muted: #66736e;
+  --text-soft: #84908b;
+
+  --navigation: #0e1714;
+  --navigation-raised: #14211d;
+  --navigation-deep: #09100e;
+
+  /* =======================================================
+     SEMANTIC STATUS COLORS
+     ======================================================= */
+
+  --status-success-bg: #ecfdf7;
+  --status-success-border: #a7f3d5;
+  --status-success-text: #00664a;
+
+  --status-warning-bg: #fff8e8;
+  --status-warning-border: #f4d58d;
+  --status-warning-text: #73510d;
+
+  --status-danger-bg: #fff1f1;
+  --status-danger-border: #f3b9b9;
+  --status-danger-text: #9b2424;
+
+  --status-info-bg: #eef6ff;
+  --status-info-border: #b8d7f5;
+  --status-info-text: #285f91;
+
+  /* =======================================================
+     COMPONENT TOKENS
+     ======================================================= */
+
+  --input-height: 46px;
+  --button-height: 46px;
+
+  --radius-input: 8px;
+  --radius-button: 8px;
+  --radius-card: 12px;
+  --radius-modal: 14px;
+
+  --shadow-raised:
+    0 1px 2px rgba(14, 23, 20, 0.05),
+    0 1px 4px rgba(14, 23, 20, 0.03);
+
+  --shadow-popover:
+    0 12px 32px rgba(14, 23, 20, 0.12);
+}
+
+/* =========================================================
+   TAILWIND V4 SEMANTIC TOKENS
+   ========================================================= */
+
+@theme inline {
+  --color-page: var(--page-background);
+
+  --color-surface: var(--surface-primary);
+  --color-surface-secondary: var(--surface-secondary);
+  --color-surface-tertiary: var(--surface-tertiary);
+
+  --color-border-subtle: var(--border-subtle);
+  --color-border: var(--border-default);
+  --color-border-strong: var(--border-strong);
+
+  --color-heading: var(--text-heading);
+  --color-body: var(--text-body);
+  --color-muted: var(--text-muted);
+  --color-soft: var(--text-soft);
+
+  --color-navigation: var(--navigation);
+  --color-navigation-raised: var(--navigation-raised);
+  --color-navigation-deep: var(--navigation-deep);
+
+  --color-accent-surface: var(--accent-surface);
+  --color-accent-soft: var(--accent-soft);
+  --color-accent-tint: var(--accent-tint);
+  --color-accent-border: var(--accent-border);
+  --color-accent-focus: var(--accent-focus);
+  --color-accent-signal: var(--accent-signal);
+  --color-accent-action: var(--accent-action);
+  --color-accent-hover: var(--accent-hover);
+  --color-accent-pressed: var(--accent-pressed);
+}
+
+/* =========================================================
+   RESET / GLOBAL DEFAULTS
+   ========================================================= */
+
+*,
+*::before,
+*::after {
   box-sizing: border-box;
 }
 
 html {
-  scroll-behavior: smooth;
+  min-height: 100%;
+  background: var(--page-background);
+  color-scheme: light;
 }
 
 body {
+  min-height: 100vh;
   margin: 0;
-  background: #f8fafc;
-  color: #0f172a;
-  font-family: Arial, Helvetica, sans-serif;
+
+  background: var(--page-background);
+  color: var(--text-body);
+
+  font-family:
+    var(--font-geist-sans),
+    Inter,
+    ui-sans-serif,
+    system-ui,
+    -apple-system,
+    BlinkMacSystemFont,
+    "Segoe UI",
+    sans-serif;
+
+  font-size: 15px;
+  line-height: 1.5;
+
+  text-rendering: optimizeLegibility;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
 }
 
 button,
-input {
+input,
+textarea,
+select {
   font: inherit;
+}
+
+button {
+  -webkit-tap-highlight-color: transparent;
+}
+
+a {
+  color: inherit;
+  text-decoration: none;
+}
+
+/* =========================================================
+   ACCESSIBILITY
+   ========================================================= */
+
+::selection {
+  background: var(--accent-soft);
+  color: var(--text-heading);
+}
+
+:focus-visible {
+  outline: 3px solid rgba(52, 211, 153, 0.42);
+  outline-offset: 2px;
+}
+
+/* =========================================================
+   FORM FOUNDATION
+   ========================================================= */
+
+.smartguard-input {
+  width: 100%;
+  height: var(--input-height);
+
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-input);
+
+  background: var(--surface-primary);
+  color: var(--text-heading);
+
+  padding: 0 14px;
+
+  font-size: 14px;
+
+  transition:
+    border-color 140ms ease,
+    box-shadow 140ms ease,
+    background-color 140ms ease;
+}
+
+.smartguard-input::placeholder {
+  color: #89938f;
+}
+
+.smartguard-input:hover {
+  border-color: var(--border-strong);
+}
+
+.smartguard-input:focus {
+  border-color: var(--accent-action);
+
+  outline: none;
+
+  box-shadow:
+    0 0 0 3px rgba(0, 122, 88, 0.12);
+}
+
+.smartguard-input:disabled {
+  cursor: not-allowed;
+  background: var(--surface-secondary);
+  color: var(--text-muted);
+}
+
+/* =========================================================
+   BUTTON FOUNDATION
+   ========================================================= */
+
+.smartguard-button-primary {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+
+  min-height: var(--button-height);
+
+  border: 1px solid var(--accent-action);
+  border-radius: var(--radius-button);
+
+  background: var(--accent-action);
+  color: #ffffff;
+
+  padding: 0 18px;
+
+  font-size: 14px;
+  font-weight: 650;
+
+  cursor: pointer;
+
+  transition:
+    background-color 140ms ease,
+    border-color 140ms ease,
+    transform 100ms ease,
+    box-shadow 140ms ease;
+}
+
+.smartguard-button-primary:hover:not(:disabled) {
+  background: var(--accent-hover);
+  border-color: var(--accent-hover);
+}
+
+.smartguard-button-primary:active:not(:disabled) {
+  background: var(--accent-pressed);
+  border-color: var(--accent-pressed);
+
+  transform: translateY(1px);
+}
+
+.smartguard-button-primary:focus-visible {
+  outline: none;
+
+  box-shadow:
+    0 0 0 3px rgba(0, 122, 88, 0.18);
+}
+
+.smartguard-button-primary:disabled {
+  cursor: not-allowed;
+  opacity: 0.58;
+}
+
+/* =========================================================
+   SMALL LINK
+   ========================================================= */
+
+.smartguard-link {
+  color: var(--accent-action);
+  font-weight: 600;
+
+  transition: color 140ms ease;
+}
+
+.smartguard-link:hover {
+  color: var(--accent-hover);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+/* =========================================================
+   STATUS PANELS
+   ========================================================= */
+
+.smartguard-message-success {
+  border: 1px solid var(--status-success-border);
+  background: var(--status-success-bg);
+  color: var(--status-success-text);
+}
+
+.smartguard-message-error {
+  border: 1px solid var(--status-danger-border);
+  background: var(--status-danger-bg);
+  color: var(--status-danger-text);
+}
+
+.smartguard-message-warning {
+  border: 1px solid var(--status-warning-border);
+  background: var(--status-warning-bg);
+  color: var(--status-warning-text);
+}
+
+.smartguard-message-info {
+  border: 1px solid var(--status-info-border);
+  background: var(--status-info-bg);
+  color: var(--status-info-text);
+}
+
+/* =========================================================
+   AUTOFILL FIX
+   ========================================================= */
+
+input:-webkit-autofill,
+input:-webkit-autofill:hover,
+input:-webkit-autofill:focus {
+  -webkit-text-fill-color: var(--text-heading);
+
+  box-shadow:
+    0 0 0 1000px var(--surface-primary) inset;
+
+  transition: background-color 9999s ease-out 0s;
+}
+
+/* =========================================================
+   SCROLLBAR
+   ========================================================= */
+
+* {
+  scrollbar-width: thin;
+  scrollbar-color: #bdc8c3 transparent;
+}
+
+*::-webkit-scrollbar {
+  width: 9px;
+  height: 9px;
+}
+
+*::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+*::-webkit-scrollbar-thumb {
+  border: 2px solid transparent;
+  border-radius: 999px;
+
+  background: #bdc8c3;
+  background-clip: padding-box;
+}
+
+/* =========================================================
+   REDUCED MOTION
+   ========================================================= */
+
+@media (prefers-reduced-motion: reduce) {
+
+  *,
+  *::before,
+  *::after {
+    scroll-behavior: auto !important;
+    transition-duration: 0.01ms !important;
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+  }
 }

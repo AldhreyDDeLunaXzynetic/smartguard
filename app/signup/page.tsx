@@ -1,178 +1,384 @@
+import Image from "next/image";
 import Link from "next/link";
 
 import {
     Activity,
-    LockKeyhole,
+    Cpu,
     ShieldCheck,
-    UserPlus,
     Wifi,
-    Zap,
 } from "lucide-react";
 
-import { SignupForm } from "@/components/auth/signup-form";
-import { SmartGuardLogo } from "@/components/smartguard-logo";
+import SignupForm from "@/components/auth/signup-form";
 
 export default function SignupPage() {
     return (
-        <main className="min-h-screen bg-slate-950 lg:grid lg:grid-cols-2">
-            {/* LEFT */}
+        <main className="min-h-screen bg-[#F7F9F8]">
+            <div className="grid min-h-screen lg:grid-cols-[53%_47%]">
 
-            <section className="relative hidden min-h-screen overflow-hidden lg:flex">
-                <div className="absolute inset-0 bg-[radial-gradient(circle_at_20%_20%,rgba(16,185,129,0.22),transparent_32%),radial-gradient(circle_at_85%_75%,rgba(14,165,233,0.10),transparent_30%)]" />
+                {/* =================================================
+            LEFT SIDE
+            SMARTGUARD PRODUCT / BRAND
+            ================================================= */}
 
-                <div className="absolute -left-40 top-1/3 h-96 w-96 rounded-full border border-emerald-500/10" />
+                <section className="relative hidden min-h-screen overflow-hidden bg-[#0A1411] lg:flex lg:flex-col">
 
-                <div className="absolute -left-24 top-1/3 h-72 w-72 rounded-full border border-emerald-500/10" />
+                    {/* AMBIENT LIGHT */}
 
-                <div className="absolute left-14 top-12 z-10">
-                    <SmartGuardLogo dark />
-                </div>
+                    <div
+                        aria-hidden="true"
+                        className="pointer-events-none absolute inset-0"
+                        style={{
+                            background:
+                                "radial-gradient(circle at 78% 46%, rgba(16,185,129,0.17) 0%, rgba(16,185,129,0.06) 26%, transparent 53%)",
+                        }}
+                    />
 
-                <div className="relative z-10 flex w-full items-center px-14 xl:px-24">
-                    <div className="max-w-xl">
-                        <div className="inline-flex items-center gap-2 rounded-full border border-emerald-400/20 bg-emerald-400/10 px-4 py-2 text-xs font-bold uppercase tracking-[0.16em] text-emerald-300">
-                            <UserPlus className="h-4 w-4" />
+                    {/* PRODUCT IMAGE */}
 
-                            SmartGuard Access
+                    <div
+                        className="
+              pointer-events-none
+              absolute
+              -right-[10%]
+              top-[19%]
+              z-0
+              w-[68%]
+              xl:-right-[7%]
+              xl:top-[15%]
+              xl:w-[70%]
+              2xl:-right-[5%]
+              2xl:w-[68%]
+            "
+                    >
+                        <div
+                            aria-hidden="true"
+                            className="
+                absolute
+                left-[54%]
+                top-[49%]
+                h-[58%]
+                w-[58%]
+                -translate-x-1/2
+                -translate-y-1/2
+                rounded-full
+                bg-[#10B981]/10
+                blur-[80px]
+              "
+                        />
+
+                        <Image
+                            src="/smartguard_smart_plug_outlet.png"
+                            alt="SmartGuard intelligent smart plug"
+                            width={1199}
+                            height={1312}
+                            priority
+                            sizes="(min-width: 1280px) 600px, 520px"
+                            className="
+                relative
+                h-auto
+                w-full
+                object-contain
+                drop-shadow-[0_34px_42px_rgba(0,0,0,0.32)]
+              "
+                        />
+                    </div>
+
+                    {/* TEXT SCRIM */}
+
+                    <div
+                        aria-hidden="true"
+                        className="pointer-events-none absolute inset-0 z-[1]"
+                        style={{
+                            background:
+                                "linear-gradient(90deg, rgba(10,20,17,1) 0%, rgba(10,20,17,0.99) 26%, rgba(10,20,17,0.91) 43%, rgba(10,20,17,0.60) 59%, rgba(10,20,17,0.14) 82%, transparent 100%)",
+                        }}
+                    />
+
+                    {/* BRAND */}
+
+                    <header className="relative z-20 flex items-center px-12 pt-10 xl:px-16 xl:pt-12">
+                        <div className="flex items-center gap-3">
+
+                            <div className="flex size-10 items-center justify-center rounded-[10px] bg-[#007A58] text-white">
+                                <ShieldCheck
+                                    className="size-5"
+                                    strokeWidth={2}
+                                    aria-hidden="true"
+                                />
+                            </div>
+
+                            <div>
+                                <div className="text-[16px] font-semibold tracking-[-0.02em] text-white">
+                                    Smart
+                                    <span className="text-[#34D399]">
+                                        Guard
+                                    </span>
+                                </div>
+
+                                <div className="mt-0.5 text-[9px] font-medium uppercase tracking-[0.21em] text-[#93A59E]">
+                                    Intelligent Smart Plug
+                                </div>
+                            </div>
+
+                        </div>
+                    </header>
+
+                    {/* HERO */}
+
+                    <div className="relative z-20 flex flex-1 items-center px-12 py-8 xl:px-16">
+                        <div className="w-full">
+
+                            <div className="max-w-[620px]">
+
+                                {/* EYEBROW */}
+
+                                <div className="mb-6 flex items-center gap-3">
+                                    <span className="h-px w-8 bg-[#34D399]" />
+
+                                    <span className="text-[10px] font-semibold uppercase tracking-[0.18em] text-[#A7F3D5]">
+                                        SmartGuard account
+                                    </span>
+                                </div>
+
+                                {/* HEADLINE */}
+
+                                <h1
+                                    className="
+                    relative
+                    z-30
+                    max-w-[620px]
+                    text-[46px]
+                    font-semibold
+                    leading-[1.035]
+                    tracking-[-0.05em]
+                    text-white
+                    xl:text-[55px]
+                  "
+                                >
+                                    Your electrical system.
+
+                                    <span className="mt-1 block text-[#34D399]">
+                                        Visible.
+                                    </span>
+
+                                    <span className="block text-[#34D399]">
+                                        Protected.
+                                    </span>
+                                </h1>
+
+                                {/* DESCRIPTION */}
+
+                                <p
+                                    className="
+                    relative
+                    z-30
+                    mt-6
+                    max-w-[455px]
+                    text-[14px]
+                    leading-[1.75]
+                    text-[#B3C1BB]
+                  "
+                                >
+                                    Create your SmartGuard account to monitor
+                                    connected devices, electrical conditions,
+                                    alerts and device activity from one secure
+                                    interface.
+                                </p>
+
+                                {/* CAPABILITIES */}
+
+                                <div
+                                    className="
+                    relative
+                    z-30
+                    mt-10
+                    max-w-[455px]
+                    border-t
+                    border-white/[0.10]
+                  "
+                                >
+
+                                    {/* TELEMETRY */}
+
+                                    <div className="flex items-center gap-3 border-b border-white/[0.07] py-3.5">
+
+                                        <Activity
+                                            className="size-[15px] shrink-0 text-[#34D399]"
+                                            strokeWidth={1.8}
+                                            aria-hidden="true"
+                                        />
+
+                                        <span className="text-[11px] font-medium text-white">
+                                            Electrical telemetry
+                                        </span>
+
+                                        <span className="ml-auto text-[9px] uppercase tracking-[0.14em] text-[#80928A]">
+                                            Live
+                                        </span>
+
+                                    </div>
+
+                                    {/* PROTECTION */}
+
+                                    <div className="flex items-center gap-3 border-b border-white/[0.07] py-3.5">
+
+                                        <Cpu
+                                            className="size-[15px] shrink-0 text-[#34D399]"
+                                            strokeWidth={1.8}
+                                            aria-hidden="true"
+                                        />
+
+                                        <span className="text-[11px] font-medium text-white">
+                                            Hardware-side protection
+                                        </span>
+
+                                        <span className="ml-auto text-[9px] uppercase tracking-[0.14em] text-[#80928A]">
+                                            Local
+                                        </span>
+
+                                    </div>
+
+                                    {/* CONNECTIVITY */}
+
+                                    <div className="flex items-center gap-3 py-3.5">
+
+                                        <Wifi
+                                            className="size-[15px] shrink-0 text-[#34D399]"
+                                            strokeWidth={1.8}
+                                            aria-hidden="true"
+                                        />
+
+                                        <span className="text-[11px] font-medium text-white">
+                                            Secure device connectivity
+                                        </span>
+
+                                        <span className="ml-auto text-[9px] uppercase tracking-[0.14em] text-[#80928A]">
+                                            SmartGuard
+                                        </span>
+
+                                    </div>
+
+                                </div>
+
+                            </div>
+                        </div>
+                    </div>
+
+                    {/* FOOTER */}
+
+                    <footer className="relative z-20 flex items-center justify-between px-12 pb-9 text-[10px] text-[#82938C] xl:px-16">
+                        <span>
+                            SmartGuard / Xzynetic
+                        </span>
+
+                        <span className="tracking-[0.02em]">
+                            Power • Protect • Monitor
+                        </span>
+                    </footer>
+
+                </section>
+
+                {/* =================================================
+            RIGHT SIDE
+            SIGNUP
+            ================================================= */}
+
+                <section className="flex min-h-screen bg-[#F7F9F8]">
+
+                    <div
+                        className="
+              mx-auto
+              flex
+              w-full
+              max-w-[440px]
+              flex-col
+              justify-center
+              px-6
+              py-10
+              sm:px-8
+              lg:px-4
+            "
+                    >
+
+                        {/* MOBILE BRAND */}
+
+                        <div className="mb-10 flex items-center gap-3 lg:hidden">
+
+                            <div className="flex size-10 items-center justify-center rounded-[10px] bg-[#007A58] text-white">
+                                <ShieldCheck
+                                    className="size-5"
+                                    strokeWidth={2}
+                                    aria-hidden="true"
+                                />
+                            </div>
+
+                            <div>
+                                <div className="text-[16px] font-semibold tracking-[-0.02em] text-[#17211D]">
+                                    Smart
+                                    <span className="text-[#007A58]">
+                                        Guard
+                                    </span>
+                                </div>
+
+                                <div className="mt-0.5 text-[9px] font-medium uppercase tracking-[0.19em] text-[#66736E]">
+                                    Intelligent Smart Plug
+                                </div>
+                            </div>
+
                         </div>
 
-                        <h1 className="mt-7 text-5xl font-bold leading-[1.05] tracking-tight text-white xl:text-6xl">
-                            Your devices.
-                            <br />
+                        {/* HEADER */}
 
-                            <span className="text-emerald-400">
-                                Your protection.
-                            </span>
-                        </h1>
+                        <div className="mb-7">
 
-                        <p className="mt-7 max-w-lg text-base leading-7 text-slate-400">
-                            Create your SmartGuard
-                            account to securely access
-                            assigned devices, electrical
-                            telemetry, safety alerts and
-                            remote controls.
-                        </p>
+                            <p className="mb-2 text-[12px] font-semibold text-[#007A58]">
+                                Get started
+                            </p>
 
-                        <div className="mt-12 grid grid-cols-3 gap-3">
-                            <Feature
-                                icon={
-                                    <Wifi className="h-5 w-5" />
-                                }
-                                title="Connected"
-                                text="Realtime monitoring"
-                            />
+                            <h2 className="text-[32px] font-semibold leading-tight tracking-[-0.04em] text-[#17211D]">
+                                Create your account
+                            </h2>
 
-                            <Feature
-                                icon={
-                                    <ShieldCheck className="h-5 w-5" />
-                                }
-                                title="Protected"
-                                text="Device-level safety"
-                            />
+                            <p className="mt-3 text-[14px] leading-6 text-[#66736E]">
+                                Create a SmartGuard account to access your
+                                devices, telemetry and electrical monitoring.
+                            </p>
 
-                            <Feature
-                                icon={
-                                    <LockKeyhole className="h-5 w-5" />
-                                }
-                                title="Private"
-                                text="Secured access"
-                            />
                         </div>
 
-                        <div className="mt-10 flex items-center gap-2 text-xs text-slate-600">
-                            <Activity className="h-4 w-4" />
+                        {/* SIGNUP FORM */}
 
-                            Realtime electrical monitoring
+                        <SignupForm />
 
-                            <span className="mx-2">
-                                ·
-                            </span>
+                        {/* LOGIN LINK */}
 
-                            <Zap className="h-4 w-4" />
+                        <div className="mt-7 border-t border-[#E2E8E5] pt-6">
 
-                            Smart protection
+                            <p className="text-center text-[13px] text-[#66736E]">
+                                Already have an account?{" "}
+
+                                <Link
+                                    href="/login"
+                                    className="
+                    font-semibold
+                    text-[#007A58]
+                    transition-colors
+                    hover:text-[#00664A]
+                    hover:underline
+                    hover:underline-offset-4
+                  "
+                                >
+                                    Sign in
+                                </Link>
+                            </p>
+
                         </div>
-                    </div>
-                </div>
 
-                <div className="absolute bottom-10 left-14 z-10 text-xs text-slate-600">
-                    SmartGuard IoT-Based
-                    Smart Plug
-                </div>
-            </section>
-
-            {/* RIGHT */}
-
-            <section className="relative flex min-h-screen items-center justify-center overflow-hidden bg-slate-50 px-6 py-12">
-                <div className="absolute right-0 top-0 h-72 w-72 rounded-full bg-emerald-100/40 blur-3xl" />
-
-                <div className="relative w-full max-w-md">
-                    <div className="mb-10 lg:hidden">
-                        <SmartGuardLogo />
                     </div>
 
-                    <p className="text-sm font-bold text-emerald-600">
-                        Get started
-                    </p>
+                </section>
 
-                    <h2 className="mt-2 text-3xl font-bold tracking-tight text-slate-950">
-                        Create your account
-                    </h2>
-
-                    <p className="mt-3 text-sm leading-6 text-slate-500">
-                        Register for secure
-                        SmartGuard monitoring and
-                        device access.
-                    </p>
-
-                    <SignupForm />
-
-                    <div className="mt-7 text-center text-sm text-slate-500">
-                        Already have an
-                        account?{" "}
-
-                        <Link
-                            href="/login"
-                            className="font-bold text-emerald-600 transition hover:text-emerald-700"
-                        >
-                            Sign in
-                        </Link>
-                    </div>
-
-                    <div className="mt-6 flex items-center justify-center gap-2 text-xs text-slate-400">
-                        <ShieldCheck className="h-4 w-4 text-emerald-500" />
-
-                        Protected by SmartGuard
-                        authentication
-                    </div>
-                </div>
-            </section>
-        </main>
-    );
-}
-
-function Feature({
-    icon,
-    title,
-    text,
-}: {
-    icon: React.ReactNode;
-    title: string;
-    text: string;
-}) {
-    return (
-        <div className="rounded-2xl border border-white/10 bg-white/[0.04] p-4 backdrop-blur-md transition hover:bg-white/[0.07]">
-            <div className="text-emerald-400">
-                {icon}
             </div>
-
-            <p className="mt-3 text-sm font-bold text-white">
-                {title}
-            </p>
-
-            <p className="mt-1 text-xs text-slate-500">
-                {text}
-            </p>
-        </div>
+        </main>
     );
 }

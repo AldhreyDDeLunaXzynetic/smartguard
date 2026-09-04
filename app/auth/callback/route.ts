@@ -1,70 +1,96 @@
-import {
-    NextRequest,
-    NextResponse,
-} from "next/server";
+import { NextResponse } from "next/server";
 
-import {
-    createClient,
-} from "@/lib/supabase/server";
+import { createClient } from "@/lib/supabase/server";
+
+const SITE_URL =
+    process.env.NEXT_PUBLIC_SITE_URL ||
+    "https://smartguard.xzynetic.engineer";
+
+function getSafeNext(
+    value: string | null,
+) {
+    if (!value) {
+        return "/dashboard";
+    }
+
+    /*
+     * Only allow internal application paths.
+     * Prevent open redirects such as:
+     *
+     * //evil.com
+     * https://evil.com
+     */
+    if (
+        !value.startsWith("/") ||
+        value.startsWith("//") ||
+        value.startsWith("/\\")
+    ) {
+        return "/dashboard";
+    }
+
+    return value;
+}
 
 export async function GET(
-    request: NextRequest
+    request: Request,
 ) {
     const requestUrl =
         new URL(request.url);
 
     const code =
-        requestUrl.searchParams.get(
-            "code"
-        );
-
-    const requestedNext =
-        requestUrl.searchParams.get(
-            "next"
-        );
+        requestUrl.searchParams.get("code");
 
     const next =
-        requestedNext?.startsWith("/")
-            ? requestedNext
-            : "/dashboard";
+        getSafeNext(
+            requestUrl.searchParams.get("next"),
+        );
 
     if (!code) {
-        return NextResponse.redirect(
-            new URL(
-                "/login?error=auth_callback",
-                requestUrl.origin
-            )
-        );
-    }
-
-    const supabase =
-        await createClient();
-
-    const {
-        error,
-    } =
-        await supabase.auth.exchangeCodeForSession(
-            code
-        );
-
-    if (error) {
-        console.warn(
-            "[SmartGuard] Auth callback error:",
-            error
+        console.error(
+            "SmartGuard callback: missing authorization code",
         );
 
         return NextResponse.redirect(
-            new URL(
-                "/login?error=auth_callback",
-                requestUrl.origin
-            )
+            `${SITE_URL}/login?confirmation=failed`,
         );
     }
 
-    return NextResponse.redirect(
-        new URL(
-            next,
-            requestUrl.origin
-        )
-    );
+    try {
+        const supabase =
+            await createClient();
+
+        /*
+         * PKCE flow:
+         * Exchange the authorization code from the
+         * confirmation/recovery email for a Supabase session.
+         */
+        const { error } =
+            await supabase.auth.exchangeCodeForSession(
+                code,
+            );
+
+        if (error) {
+            console.error(
+                "SmartGuard auth callback error:",
+                error,
+            );
+
+            return NextResponse.redirect(
+                `${SITE_URL}/login?confirmation=failed`,
+            );
+        }
+
+        return NextResponse.redirect(
+            `${SITE_URL}${next}`,
+        );
+    } catch (error) {
+        console.error(
+            "SmartGuard callback exception:",
+            error,
+        );
+
+        return NextResponse.redirect(
+            `${SITE_URL}/login?confirmation=failed`,
+        );
+    }
 }

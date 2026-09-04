@@ -1,35 +1,144 @@
-import {
-    NextRequest,
-    NextResponse,
-} from "next/server";
+import { NextResponse } from "next/server";
+import { createClient } from "@supabase/supabase-js";
 
-import {
-    createClient,
-} from "@supabase/supabase-js";
+export const runtime = "nodejs";
+export const dynamic = "force-dynamic";
+
+const RATE_LIMIT_WINDOW_MS = 60_000;
+const RATE_LIMIT_MAX_REQUESTS = 10;
+
+const rateLimits = new Map<
+    string,
+    {
+        count: number;
+        resetAt: number;
+    }
+>();
+
+function getClientIp(request: Request) {
+    const cfIp =
+        request.headers.get("cf-connecting-ip");
+
+    if (cfIp) {
+        return cfIp;
+    }
+
+    const forwarded =
+        request.headers.get("x-forwarded-for");
+
+    if (forwarded) {
+        return (
+            forwarded.split(",")[0]?.trim() ||
+            "unknown"
+        );
+    }
+
+    return "unknown";
+}
+
+function checkRateLimit(ip: string) {
+    const now = Date.now();
+
+    const current =
+        rateLimits.get(ip);
+
+    if (
+        !current ||
+        current.resetAt <= now
+    ) {
+        rateLimits.set(ip, {
+            count: 1,
+            resetAt:
+                now +
+                RATE_LIMIT_WINDOW_MS,
+        });
+
+        return true;
+    }
+
+    if (
+        current.count >=
+        RATE_LIMIT_MAX_REQUESTS
+    ) {
+        return false;
+    }
+
+    current.count += 1;
+
+    rateLimits.set(
+        ip,
+        current,
+    );
+
+    return true;
+}
+
+function normalizeEmail(value: unknown) {
+    if (
+        typeof value !== "string"
+    ) {
+        return "";
+    }
+
+    return value
+        .trim()
+        .toLowerCase();
+}
+
+function looksLikeEmail(
+    email: string,
+) {
+    return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(
+        email,
+    );
+}
 
 export async function POST(
-    request: NextRequest
+    request: Request,
 ) {
+    const headers = {
+        "Cache-Control":
+            "no-store, max-age=0",
+    };
+
     try {
+        const ip =
+            getClientIp(request);
+
+        if (!checkRateLimit(ip)) {
+            return NextResponse.json(
+                {
+                    error:
+                        "Too many account checks. Please wait a minute and try again.",
+                },
+                {
+                    status: 429,
+                    headers,
+                },
+            );
+        }
+
         const body =
             await request.json();
 
         const email =
-            typeof body?.email === "string"
-                ? body.email
-                    .trim()
-                    .toLowerCase()
-                : "";
+            normalizeEmail(
+                body?.email,
+            );
 
-        if (!email) {
+        if (
+            !email ||
+            !looksLikeEmail(email)
+        ) {
             return NextResponse.json(
                 {
                     error:
-                        "Email address is required.",
+                        "Enter a valid email address.",
                 },
                 {
                     status: 400,
-                }
+                    headers,
+                },
             );
         }
 
@@ -46,27 +155,26 @@ export async function POST(
             !serviceRoleKey
         ) {
             console.error(
-                "[SmartGuard] Missing Supabase server configuration."
+                "SmartGuard check-email: Supabase server configuration is missing.",
             );
 
             return NextResponse.json(
                 {
                     error:
-                        "Server configuration error.",
+                        "Account verification service is unavailable.",
                 },
                 {
                     status: 500,
-                }
+                    headers,
+                },
             );
         }
 
         /*
-         * IMPORTANT:
+         * SERVICE ROLE CLIENT.
          *
-         * This client exists ONLY on the server.
-         *
-         * Never move this service-role client
-         * into a Client Component.
+         * This file executes only on the server.
+         * Never move this key into client/browser code.
          */
         const admin =
             createClient(
@@ -74,88 +182,134 @@ export async function POST(
                 serviceRoleKey,
                 {
                     auth: {
-                        autoRefreshToken:
-                            false,
-
-                        persistSession:
-                            false,
+                        persistSession: false,
+                        autoRefreshToken: false,
+                        detectSessionInUrl: false,
                     },
-                }
+                },
             );
 
         /*
-         * Search Auth users.
+         * Supabase Admin listUsers currently
+         * provides pagination rather than an
+         * email-filter parameter.
          *
-         * For a small SmartGuard installation this is fine.
-         * If this grows significantly, we can improve the
-         * lookup architecture later.
+         * Scan pages until we find the user or
+         * reach the end.
          */
-        const {
-            data,
-            error,
-        } =
-            await admin.auth.admin
-                .listUsers({
-                    page: 1,
-                    perPage: 1000,
-                });
+        const perPage = 1000;
 
-        if (error) {
-            console.error(
-                "[SmartGuard] Unable to check registered email:",
-                error
-            );
+        let page = 1;
 
+        let matchedUser:
+            | Awaited<
+                ReturnType<
+                    typeof admin.auth.admin.listUsers
+                >
+            >["data"]["users"][number]
+            | null = null;
+
+        while (page <= 10) {
+            const {
+                data,
+                error,
+            } =
+                await admin.auth.admin.listUsers(
+                    {
+                        page,
+                        perPage,
+                    },
+                );
+
+            if (error) {
+                console.error(
+                    "SmartGuard check-email admin error:",
+                    error,
+                );
+
+                return NextResponse.json(
+                    {
+                        error:
+                            "Unable to verify account status.",
+                    },
+                    {
+                        status: 500,
+                        headers,
+                    },
+                );
+            }
+
+            matchedUser =
+                data.users.find(
+                    (user) =>
+                        user.email
+                            ?.trim()
+                            .toLowerCase() ===
+                        email,
+                ) || null;
+
+            if (matchedUser) {
+                break;
+            }
+
+            if (
+                data.users.length <
+                perPage
+            ) {
+                break;
+            }
+
+            page += 1;
+        }
+
+        if (!matchedUser) {
             return NextResponse.json(
                 {
-                    error:
-                        "Unable to validate the email address.",
+                    exists: false,
+                    verified: false,
                 },
                 {
-                    status: 500,
-                }
+                    status: 200,
+                    headers,
+                },
             );
         }
 
-        const existingUser =
-            data.users.find(
-                (user) =>
-                    user.email
-                        ?.trim()
-                        .toLowerCase() ===
-                    email
-            );
-
-        if (!existingUser) {
-            return NextResponse.json({
-                exists: false,
-                confirmed: false,
-            });
-        }
-
-        const confirmed =
+        const verified =
             Boolean(
-                existingUser.email_confirmed_at
+                matchedUser
+                    .email_confirmed_at ||
+                matchedUser.confirmed_at,
             );
 
-        return NextResponse.json({
-            exists: true,
-            confirmed,
-        });
+        return NextResponse.json(
+            {
+                exists: true,
+                verified,
+            },
+            {
+                status: 200,
+                headers,
+            },
+        );
     } catch (error) {
         console.error(
-            "[SmartGuard] Email lookup failed:",
-            error
+            "SmartGuard check-email exception:",
+            error,
         );
 
         return NextResponse.json(
             {
                 error:
-                    "Unable to validate the email address.",
+                    "Unable to verify account status.",
             },
             {
                 status: 500,
-            }
+                headers: {
+                    "Cache-Control":
+                        "no-store",
+                },
+            },
         );
     }
 }

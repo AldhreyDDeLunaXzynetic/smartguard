@@ -2,11 +2,15 @@
 
 import {
     FormEvent,
+    useMemo,
     useState,
 } from "react";
 
+import { useRouter } from "next/navigation";
+
 import {
     AlertCircle,
+    CheckCircle2,
     Eye,
     EyeOff,
     Loader2,
@@ -15,88 +19,77 @@ import {
     User,
 } from "lucide-react";
 
-import {
-    useRouter,
-} from "next/navigation";
+import { createClient } from "@/lib/supabase/client";
 
-import {
-    motion,
-} from "motion/react";
+const PENDING_EMAIL_KEY =
+    "smartguard_pending_email";
 
-import {
-    z,
-} from "zod";
+const VERIFICATION_RESEND_AT_KEY =
+    "smartguard_verification_resend_at";
 
-import {
-    createClient,
-} from "@/lib/supabase/client";
+const VERIFICATION_COOLDOWN_SECONDS =
+    60;
 
-const signupSchema = z
-    .object({
-        fullName: z
-            .string()
-            .trim()
-            .min(
-                2,
-                "Please enter your full name."
-            )
-            .max(
-                80,
-                "Name is too long."
-            ),
+const SITE_URL =
+    process.env
+        .NEXT_PUBLIC_SITE_URL ||
+    "https://smartguard.xzynetic.engineer";
 
-        email: z
-            .string()
-            .trim()
-            .email(
-                "Please enter a valid email address."
-            ),
-
-        password: z
-            .string()
-            .min(
-                8,
-                "Password must be at least 8 characters."
-            )
-            .regex(
-                /[a-z]/,
-                "Password must contain a lowercase letter."
-            )
-            .regex(
-                /[A-Z]/,
-                "Password must contain an uppercase letter."
-            )
-            .regex(
-                /[0-9]/,
-                "Password must contain a number."
-            ),
-
-        confirmPassword:
-            z.string(),
-    })
-    .refine(
-        (values) =>
-            values.password ===
-            values.confirmPassword,
-        {
-            message:
-                "Passwords do not match.",
-
-            path: [
-                "confirmPassword",
-            ],
-        }
-    );
-
-type EmailCheckResponse = {
-    exists?: boolean;
-    confirmed?: boolean;
-    error?: string;
+type AccountStatus = {
+    exists: boolean;
+    verified: boolean;
 };
 
-export function SignupForm() {
+async function checkAccountStatus(
+    email: string,
+): Promise<AccountStatus> {
+    const response =
+        await fetch(
+            "/api/auth/check-email",
+            {
+                method: "POST",
+
+                headers: {
+                    "Content-Type":
+                        "application/json",
+                },
+
+                body: JSON.stringify({
+                    email,
+                }),
+
+                cache: "no-store",
+            },
+        );
+
+    const data =
+        await response.json();
+
+    if (!response.ok) {
+        throw new Error(
+            data?.error ||
+            "Unable to verify account status.",
+        );
+    }
+
+    return {
+        exists:
+            Boolean(data.exists),
+
+        verified:
+            Boolean(data.verified),
+    };
+}
+
+export default function SignupForm() {
     const router =
         useRouter();
+
+    const supabase =
+        useMemo(
+            () => createClient(),
+            [],
+        );
 
     const [
         fullName,
@@ -124,342 +117,320 @@ export function SignupForm() {
     ] = useState(false);
 
     const [
-        showConfirmPassword,
-        setShowConfirmPassword,
+        isSubmitting,
+        setIsSubmitting,
     ] = useState(false);
 
     const [
-        loading,
-        setLoading,
-    ] = useState(false);
+        errorMessage,
+        setErrorMessage,
+    ] = useState("");
 
     const [
-        error,
-        setError,
-    ] =
-        useState<string | null>(
-            null
-        );
-
-    const [
-        existingUnverified,
-        setExistingUnverified,
-    ] = useState(false);
+        successMessage,
+        setSuccessMessage,
+    ] = useState("");
 
     async function handleSubmit(
-        event: FormEvent<HTMLFormElement>
+        event: FormEvent<HTMLFormElement>,
     ) {
         event.preventDefault();
 
-        if (loading) {
-            return;
-        }
+        setErrorMessage("");
+        setSuccessMessage("");
 
-        setError(null);
-        setExistingUnverified(
-            false
-        );
-
-        const validation =
-            signupSchema.safeParse({
-                fullName,
-                email,
-                password,
-                confirmPassword,
-            });
-
-        if (
-            !validation.success
-        ) {
-            setError(
-                validation.error
-                    .issues[0]
-                    ?.message ??
-                "Please check your information."
-            );
-
-            return;
-        }
-
-        setLoading(true);
+        const normalizedName =
+            fullName.trim();
 
         const normalizedEmail =
-            validation.data.email
+            email
                 .trim()
                 .toLowerCase();
 
+        if (!normalizedName) {
+            setErrorMessage(
+                "Enter your full name.",
+            );
+
+            return;
+        }
+
+        if (!normalizedEmail) {
+            setErrorMessage(
+                "Enter your email address.",
+            );
+
+            return;
+        }
+
+        if (
+            password.length < 8
+        ) {
+            setErrorMessage(
+                "Your password must contain at least 8 characters.",
+            );
+
+            return;
+        }
+
+        if (
+            password !==
+            confirmPassword
+        ) {
+            setErrorMessage(
+                "The passwords do not match.",
+            );
+
+            return;
+        }
+
+        setIsSubmitting(true);
+
         try {
             /*
-             * ======================================================
-             * STEP 1
-             * CHECK WHETHER ACCOUNT ALREADY EXISTS
-             * ======================================================
+             * FIRST:
+             * Check whether this email
+             * already exists.
              */
-
-            const checkResponse =
-                await fetch(
-                    "/api/auth/check-email",
-                    {
-                        method: "POST",
-
-                        headers: {
-                            "Content-Type":
-                                "application/json",
-                        },
-
-                        body:
-                            JSON.stringify({
-                                email:
-                                    normalizedEmail,
-                            }),
-                    }
+            const account =
+                await checkAccountStatus(
+                    normalizedEmail,
                 );
 
-            const checkData =
-                (await checkResponse.json()) as
-                EmailCheckResponse;
-
+            /*
+             * EXISTING + VERIFIED
+             *
+             * Never call signUp again.
+             * Never modify metadata/name.
+             * Never offer verification resend.
+             */
             if (
-                !checkResponse.ok
+                account.exists &&
+                account.verified
             ) {
-                setError(
-                    checkData.error ??
-                    "Unable to validate this email address."
+                window.sessionStorage.removeItem(
+                    PENDING_EMAIL_KEY,
+                );
+
+                window.sessionStorage.removeItem(
+                    VERIFICATION_RESEND_AT_KEY,
+                );
+
+                setErrorMessage(
+                    "An account with this email address already exists and is verified. Sign in or use Forgot password if you cannot access it.",
                 );
 
                 return;
             }
 
             /*
-             * ======================================================
-             * EXISTING CONFIRMED ACCOUNT
-             * ======================================================
+             * EXISTING + UNVERIFIED
+             *
+             * Do not create another signup
+             * and do not overwrite the name.
+             *
+             * Send the user to the existing
+             * verification flow.
              */
-
             if (
-                checkData.exists &&
-                checkData.confirmed
-            ) {
-                setError(
-                    "This email address is already registered with SmartGuard. Please sign in instead, or use Forgot Password if you no longer remember your password."
-                );
-
-                return;
-            }
-
-            /*
-             * ======================================================
-             * EXISTING BUT UNVERIFIED ACCOUNT
-             * ======================================================
-             */
-
-            if (
-                checkData.exists &&
-                !checkData.confirmed
+                account.exists &&
+                !account.verified
             ) {
                 window.sessionStorage.setItem(
-                    "smartguard_pending_verification_email",
-                    normalizedEmail
-                );
-
-                setExistingUnverified(
-                    true
-                );
-
-                setError(
-                    "This SmartGuard account is already registered but has not been verified yet. We already sent a verification email. Please return to Sign In and use Resend Verification if necessary."
-                );
-
-                return;
-            }
-
-            /*
-             * ======================================================
-             * STEP 2
-             * EMAIL IS NEW → CREATE ACCOUNT
-             * ======================================================
-             */
-
-            const supabase =
-                createClient();
-
-            const confirmationRedirect =
-                `${window.location.origin}/login?verified=true`;
-
-            const {
-                data,
-                error:
-                signupError,
-            } =
-                await supabase.auth
-                    .signUp({
-                        email:
-                            normalizedEmail,
-
-                        password:
-                            validation.data
-                                .password,
-
-                        options: {
-                            emailRedirectTo:
-                                confirmationRedirect,
-
-                            data: {
-                                full_name:
-                                    validation.data
-                                        .fullName,
-                            },
-                        },
-                    });
-
-            if (signupError) {
-                console.warn(
-                    "[SmartGuard Signup]",
-                    signupError.code,
-                    signupError.message
-                );
-
-                if (
-                    signupError.status ===
-                    429
-                ) {
-                    setError(
-                        "SmartGuard cannot send another authentication email right now because the email service is rate limited. Please wait and try again."
-                    );
-
-                    return;
-                }
-
-                setError(
-                    signupError.message ||
-                    "Unable to create your SmartGuard account."
-                );
-
-                return;
-            }
-
-            /*
-             * ======================================================
-             * EMAIL VERIFICATION REQUIRED
-             * ======================================================
-             */
-
-            if (
-                data.user &&
-                !data.session
-            ) {
-                window.sessionStorage.setItem(
-                    "smartguard_pending_verification_email",
-                    normalizedEmail
+                    PENDING_EMAIL_KEY,
+                    normalizedEmail,
                 );
 
                 /*
-                 * Successful signup means Supabase accepted
-                 * the confirmation-email request.
-                 *
-                 * Redirect immediately to login.
+                 * Do not invent a cooldown here.
+                 * Supabase will tell us the actual
+                 * remaining cooldown if the user
+                 * presses resend too soon.
                  */
-                window.location.replace(
-                    "/login?verification=sent"
-                );
-
-                return;
-            }
-
-            /*
-             * ======================================================
-             * EMAIL CONFIRMATION DISABLED
-             * ======================================================
-             */
-
-            if (data.session) {
                 window.sessionStorage.removeItem(
-                    "smartguard_pending_verification_email"
+                    VERIFICATION_RESEND_AT_KEY,
                 );
 
-                router.replace(
-                    "/dashboard"
+                setSuccessMessage(
+                    "This email already has an account awaiting verification. Continue verification instead of creating another account.",
                 );
 
-                router.refresh();
+                window.setTimeout(
+                    () => {
+                        router.push(
+                            "/login?verification=pending",
+                        );
+                    },
+                    900,
+                );
 
                 return;
             }
 
             /*
-             * Defensive fallback.
+             * BRAND-NEW EMAIL
              */
+            const {
+                data,
+                error,
+            } =
+                await supabase.auth.signUp(
+                    {
+                        email:
+                            normalizedEmail,
 
-            window.sessionStorage.setItem(
-                "smartguard_pending_verification_email",
-                normalizedEmail
+                        password,
+
+                        options: {
+                            /*
+                             * Email confirmation itself
+                             * will now use the TokenHash
+                             * /auth/confirm route.
+                             */
+                            emailRedirectTo:
+                                SITE_URL,
+
+                            data: {
+                                full_name:
+                                    normalizedName,
+                            },
+                        },
+                    },
+                );
+
+            if (error) {
+                console.warn(
+                    "SmartGuard signup response:",
+                    error.message,
+                );
+
+                setErrorMessage(
+                    error.message ||
+                    "Unable to create your SmartGuard account.",
+                );
+
+                return;
+            }
+
+            if (!data.session) {
+                window.sessionStorage.setItem(
+                    PENDING_EMAIL_KEY,
+                    normalizedEmail,
+                );
+
+                const resendAt =
+                    Date.now() +
+                    VERIFICATION_COOLDOWN_SECONDS *
+                    1000;
+
+                window.sessionStorage.setItem(
+                    VERIFICATION_RESEND_AT_KEY,
+                    String(resendAt),
+                );
+
+                setSuccessMessage(
+                    "Your account has been created. Check your email to verify your account.",
+                );
+
+                window.setTimeout(
+                    () => {
+                        router.push(
+                            "/login?verification=sent",
+                        );
+                    },
+                    800,
+                );
+
+                return;
+            }
+
+            router.replace(
+                "/dashboard",
             );
 
-            window.location.replace(
-                "/login?verification=sent"
-            );
-        } catch (
-        unknownError
-        ) {
-            console.warn(
-                "[SmartGuard] Signup failed:",
-                unknownError
+            router.refresh();
+        } catch (error) {
+            console.error(
+                "SmartGuard signup error:",
+                error,
             );
 
-            setError(
-                "SmartGuard could not complete registration. Please try again."
+            setErrorMessage(
+                error instanceof Error
+                    ? error.message
+                    : "Unable to create your account. Please try again.",
             );
         } finally {
-            setLoading(false);
+            setIsSubmitting(false);
         }
     }
 
     return (
-        <motion.form
-            initial={{
-                opacity: 0,
-                y: 12,
-            }}
-            animate={{
-                opacity: 1,
-                y: 0,
-            }}
-            transition={{
-                duration: 0.45,
-            }}
+        <form
             onSubmit={
                 handleSubmit
             }
-            className="mt-8 space-y-5"
+            className="space-y-5"
         >
-            {/* FULL NAME */}
+            {successMessage ? (
+                <div className="flex items-start gap-3 rounded-[10px] border border-[#A7F3D5] bg-[#ECFDF7] px-4 py-3.5 text-[#00664A]">
+                    <CheckCircle2 className="mt-0.5 size-[18px] shrink-0" />
+
+                    <p className="text-[13px] leading-5">
+                        {
+                            successMessage
+                        }
+                    </p>
+                </div>
+            ) : null}
+
+            {errorMessage ? (
+                <div
+                    role="alert"
+                    className="flex items-start gap-3 rounded-[10px] border border-[#F3B9B9] bg-[#FFF1F1] px-4 py-3.5 text-[#8B2020]"
+                >
+                    <AlertCircle className="mt-0.5 size-[18px] shrink-0" />
+
+                    <p className="text-[13px] leading-5">
+                        {
+                            errorMessage
+                        }
+                    </p>
+                </div>
+            ) : null}
+
+            {/* NAME */}
 
             <div>
                 <label
                     htmlFor="fullName"
-                    className="mb-2 block text-sm font-semibold text-slate-700"
+                    className="mb-2 block text-[13px] font-semibold text-[#17211D]"
                 >
                     Full name
                 </label>
 
                 <div className="relative">
-                    <User className="absolute left-4 top-1/2 h-5 w-5 -translate-y-1/2 text-slate-400" />
+                    <User className="pointer-events-none absolute left-3.5 top-1/2 size-[17px] -translate-y-1/2 text-[#66736E]" />
 
                     <input
                         id="fullName"
                         type="text"
                         required
                         autoComplete="name"
-                        value={fullName}
+                        value={
+                            fullName
+                        }
                         onChange={(
-                            event
+                            event,
                         ) =>
                             setFullName(
-                                event.target.value
+                                event
+                                    .target
+                                    .value,
                             )
                         }
-                        placeholder="Enter your full name"
-                        className="h-13 w-full rounded-xl border border-slate-200 bg-white pl-12 pr-4 text-sm text-slate-950 outline-none transition focus:border-emerald-500 focus:ring-4 focus:ring-emerald-500/10"
+                        placeholder="Your full name"
+                        className="h-[46px] w-full rounded-lg border border-[#D9E1DE] bg-white pl-10 pr-4 text-[14px] text-[#17211D] outline-none placeholder:text-[#89938F] focus:border-[#007A58] focus:ring-4 focus:ring-[#007A58]/10"
                     />
                 </div>
             </div>
@@ -468,30 +439,34 @@ export function SignupForm() {
 
             <div>
                 <label
-                    htmlFor="signup-email"
-                    className="mb-2 block text-sm font-semibold text-slate-700"
+                    htmlFor="email"
+                    className="mb-2 block text-[13px] font-semibold text-[#17211D]"
                 >
                     Email address
                 </label>
 
                 <div className="relative">
-                    <Mail className="absolute left-4 top-1/2 h-5 w-5 -translate-y-1/2 text-slate-400" />
+                    <Mail className="pointer-events-none absolute left-3.5 top-1/2 size-[17px] -translate-y-1/2 text-[#66736E]" />
 
                     <input
-                        id="signup-email"
+                        id="email"
                         type="email"
                         required
                         autoComplete="email"
-                        value={email}
+                        value={
+                            email
+                        }
                         onChange={(
-                            event
+                            event,
                         ) =>
                             setEmail(
-                                event.target.value
+                                event
+                                    .target
+                                    .value,
                             )
                         }
-                        placeholder="you@example.com"
-                        className="h-13 w-full rounded-xl border border-slate-200 bg-white pl-12 pr-4 text-sm text-slate-950 outline-none transition focus:border-emerald-500 focus:ring-4 focus:ring-emerald-500/10"
+                        placeholder="name@example.com"
+                        className="h-[46px] w-full rounded-lg border border-[#D9E1DE] bg-white pl-10 pr-4 text-[14px] text-[#17211D] outline-none placeholder:text-[#89938F] focus:border-[#007A58] focus:ring-4 focus:ring-[#007A58]/10"
                     />
                 </div>
             </div>
@@ -500,170 +475,128 @@ export function SignupForm() {
 
             <div>
                 <label
-                    htmlFor="signup-password"
-                    className="mb-2 block text-sm font-semibold text-slate-700"
+                    htmlFor="password"
+                    className="mb-2 block text-[13px] font-semibold text-[#17211D]"
                 >
                     Password
                 </label>
 
                 <div className="relative">
-                    <LockKeyhole className="absolute left-4 top-1/2 h-5 w-5 -translate-y-1/2 text-slate-400" />
+                    <LockKeyhole className="pointer-events-none absolute left-3.5 top-1/2 size-[17px] -translate-y-1/2 text-[#66736E]" />
 
                     <input
-                        id="signup-password"
+                        id="password"
                         type={
                             showPassword
                                 ? "text"
                                 : "password"
                         }
                         required
+                        minLength={8}
                         autoComplete="new-password"
-                        value={password}
+                        value={
+                            password
+                        }
                         onChange={(
-                            event
+                            event,
                         ) =>
                             setPassword(
-                                event.target.value
+                                event
+                                    .target
+                                    .value,
                             )
                         }
-                        placeholder="Create a strong password"
-                        className="h-13 w-full rounded-xl border border-slate-200 bg-white pl-12 pr-12 text-sm text-slate-950 outline-none transition focus:border-emerald-500 focus:ring-4 focus:ring-emerald-500/10"
+                        placeholder="Minimum 8 characters"
+                        className="h-[46px] w-full rounded-lg border border-[#D9E1DE] bg-white pl-10 pr-12 text-[14px] text-[#17211D] outline-none placeholder:text-[#89938F] focus:border-[#007A58] focus:ring-4 focus:ring-[#007A58]/10"
                     />
 
                     <button
                         type="button"
                         onClick={() =>
                             setShowPassword(
-                                (current) =>
-                                    !current
+                                (
+                                    current,
+                                ) =>
+                                    !current,
                             )
                         }
-                        className="absolute right-4 top-1/2 -translate-y-1/2 text-slate-400"
+                        className="absolute right-1.5 top-1/2 flex size-9 -translate-y-1/2 items-center justify-center rounded-md text-[#66736E] hover:bg-[#F2F5F4]"
                     >
                         {showPassword ? (
-                            <EyeOff className="h-5 w-5" />
+                            <EyeOff className="size-[17px]" />
                         ) : (
-                            <Eye className="h-5 w-5" />
+                            <Eye className="size-[17px]" />
                         )}
                     </button>
                 </div>
-
-                <p className="mt-2 text-xs leading-5 text-slate-400">
-                    At least 8 characters including
-                    uppercase, lowercase and a number.
-                </p>
             </div>
 
-            {/* CONFIRM PASSWORD */}
+            {/* CONFIRM */}
 
             <div>
                 <label
-                    htmlFor="confirm-password"
-                    className="mb-2 block text-sm font-semibold text-slate-700"
+                    htmlFor="confirmPassword"
+                    className="mb-2 block text-[13px] font-semibold text-[#17211D]"
                 >
                     Confirm password
                 </label>
 
                 <div className="relative">
-                    <LockKeyhole className="absolute left-4 top-1/2 h-5 w-5 -translate-y-1/2 text-slate-400" />
+                    <LockKeyhole className="pointer-events-none absolute left-3.5 top-1/2 size-[17px] -translate-y-1/2 text-[#66736E]" />
 
                     <input
-                        id="confirm-password"
+                        id="confirmPassword"
                         type={
-                            showConfirmPassword
+                            showPassword
                                 ? "text"
                                 : "password"
                         }
                         required
+                        minLength={8}
                         autoComplete="new-password"
                         value={
                             confirmPassword
                         }
                         onChange={(
-                            event
+                            event,
                         ) =>
                             setConfirmPassword(
-                                event.target.value
+                                event
+                                    .target
+                                    .value,
                             )
                         }
-                        placeholder="Enter password again"
-                        className="h-13 w-full rounded-xl border border-slate-200 bg-white pl-12 pr-12 text-sm text-slate-950 outline-none transition focus:border-emerald-500 focus:ring-4 focus:ring-emerald-500/10"
+                        placeholder="Enter your password again"
+                        className="h-[46px] w-full rounded-lg border border-[#D9E1DE] bg-white pl-10 pr-4 text-[14px] text-[#17211D] outline-none placeholder:text-[#89938F] focus:border-[#007A58] focus:ring-4 focus:ring-[#007A58]/10"
                     />
-
-                    <button
-                        type="button"
-                        onClick={() =>
-                            setShowConfirmPassword(
-                                (current) =>
-                                    !current
-                            )
-                        }
-                        className="absolute right-4 top-1/2 -translate-y-1/2 text-slate-400"
-                    >
-                        {showConfirmPassword ? (
-                            <EyeOff className="h-5 w-5" />
-                        ) : (
-                            <Eye className="h-5 w-5" />
-                        )}
-                    </button>
                 </div>
             </div>
 
-            {/* ERROR */}
-
-            {error && (
-                <div className="rounded-xl border border-red-200 bg-red-50 p-4">
-                    <div className="flex gap-3">
-                        <AlertCircle className="mt-0.5 h-5 w-5 shrink-0 text-red-600" />
-
-                        <div>
-                            <p className="text-sm font-semibold text-red-800">
-                                {error}
-                            </p>
-
-                            {existingUnverified && (
-                                <button
-                                    type="button"
-                                    onClick={() =>
-                                        router.push(
-                                            "/login?verification=sent"
-                                        )
-                                    }
-                                    className="mt-3 text-sm font-bold text-emerald-700 hover:text-emerald-800"
-                                >
-                                    Go to verification →
-                                </button>
-                            )}
-                        </div>
-                    </div>
-                </div>
-            )}
-
-            {/* SUBMIT */}
-
-            <motion.button
-                disabled={
-                    loading
-                }
+            <button
                 type="submit"
-                whileHover={{
-                    y: -1,
-                }}
-                whileTap={{
-                    scale: 0.985,
-                }}
-                className="flex h-13 w-full items-center justify-center gap-2 rounded-xl bg-emerald-600 px-5 text-sm font-bold text-white shadow-lg shadow-emerald-600/20 transition hover:bg-emerald-700 disabled:opacity-60"
+                disabled={
+                    isSubmitting
+                }
+                className="flex h-[46px] w-full items-center justify-center gap-2 rounded-lg bg-[#007A58] text-[14px] font-semibold text-white transition hover:bg-[#00664A] disabled:cursor-not-allowed disabled:opacity-60"
             >
-                {loading ? (
+                {isSubmitting ? (
                     <>
-                        <Loader2 className="h-4 w-4 animate-spin" />
-
-                        Checking account...
+                        <Loader2 className="size-4 animate-spin" />
+                        Checking account
                     </>
                 ) : (
-                    "Create SmartGuard Account"
+                    "Create account"
                 )}
-            </motion.button>
-        </motion.form>
+            </button>
+
+            {/*
+        Do NOT put:
+        "Already have an account?"
+        here.
+
+        app/signup/page.tsx already
+        owns that one link.
+      */}
+        </form>
     );
 }

@@ -1,21 +1,12 @@
 "use client";
 
+import Link from "next/link";
 import {
     FormEvent,
     useEffect,
+    useMemo,
     useState,
 } from "react";
-
-import {
-    CheckCircle2,
-    Eye,
-    EyeOff,
-    Loader2,
-    LockKeyhole,
-    Mail,
-    RefreshCw,
-    ShieldCheck,
-} from "lucide-react";
 
 import {
     useRouter,
@@ -23,950 +14,775 @@ import {
 } from "next/navigation";
 
 import {
-    AnimatePresence,
-    motion,
-} from "motion/react";
+    AlertCircle,
+    ArrowRight,
+    CheckCircle2,
+    Eye,
+    EyeOff,
+    Loader2,
+    LockKeyhole,
+    Mail,
+    RefreshCw,
+} from "lucide-react";
 
-import {
-    createClient,
-} from "@/lib/supabase/client";
+import { createClient } from "@/lib/supabase/client";
 
-export function LoginForm() {
-    const router =
-        useRouter();
+/* =========================================================
+   STORAGE
+   ========================================================= */
 
-    const searchParams =
-        useSearchParams();
+const PENDING_EMAIL_KEY =
+    "smartguard_pending_email";
 
-    const [
+function readPendingEmail() {
+    if (typeof window === "undefined") {
+        return "";
+    }
+
+    return (
+        window.sessionStorage.getItem(
+            PENDING_EMAIL_KEY,
+        ) || ""
+    );
+}
+
+function savePendingEmail(email: string) {
+    if (typeof window === "undefined") {
+        return;
+    }
+
+    window.sessionStorage.setItem(
+        PENDING_EMAIL_KEY,
         email,
-        setEmail,
+    );
+}
+
+function removePendingEmail() {
+    if (typeof window === "undefined") {
+        return;
+    }
+
+    window.sessionStorage.removeItem(
+        PENDING_EMAIL_KEY,
+    );
+}
+
+/* =========================================================
+   COMPONENT
+   ========================================================= */
+
+export default function LoginForm() {
+    const router = useRouter();
+    const searchParams = useSearchParams();
+
+    const supabase = useMemo(
+        () => createClient(),
+        [],
+    );
+
+    const [email, setEmail] =
+        useState("");
+
+    const [password, setPassword] =
+        useState("");
+
+    const [showPassword, setShowPassword] =
+        useState(false);
+
+    const [isSubmitting, setIsSubmitting] =
+        useState(false);
+
+    const [isResending, setIsResending] =
+        useState(false);
+
+    const [errorMessage, setErrorMessage] =
+        useState("");
+
+    const [
+        successMessage,
+        setSuccessMessage,
     ] = useState("");
 
     const [
-        password,
-        setPassword,
+        showVerification,
+        setShowVerification,
+    ] = useState(false);
+
+    const [
+        verificationEmail,
+        setVerificationEmail,
     ] = useState("");
-
-    const [
-        showPassword,
-        setShowPassword,
-    ] = useState(false);
-
-    const [
-        loading,
-        setLoading,
-    ] = useState(false);
-
-    const [
-        resending,
-        setResending,
-    ] = useState(false);
-
-    const [
-        error,
-        setError,
-    ] =
-        useState<string | null>(
-            null
-        );
-
-    const [
-        infoMessage,
-        setInfoMessage,
-    ] =
-        useState<string | null>(
-            null
-        );
-
-    const [
-        verificationRequired,
-        setVerificationRequired,
-    ] = useState(false);
-
-    const [
-        resendSuccess,
-        setResendSuccess,
-    ] = useState(false);
 
     const [
         resendCooldown,
         setResendCooldown,
     ] = useState(0);
 
-    /*
-     * ==========================================================
-     * LOAD PENDING VERIFICATION STATE
-     * ==========================================================
-     *
-     * IMPORTANT:
-     *
-     * We do NOT require ?verification=sent for this.
-     *
-     * If signup happened earlier in this browser, the login
-     * page immediately recognizes that the account is waiting
-     * for email verification.
-     */
+    /* =======================================================
+       URL STATE
+       ======================================================= */
 
     useEffect(() => {
-        const pendingEmail =
-            window.sessionStorage.getItem(
-                "smartguard_pending_verification_email"
-            );
-
         const verification =
-            searchParams.get(
-                "verification"
-            );
+            searchParams.get("verification");
 
-        const verified =
-            searchParams.get(
-                "verified"
-            );
+        const passwordState =
+            searchParams.get("password");
 
-        const passwordStatus =
-            searchParams.get(
-                "password"
-            );
+        const confirmation =
+            searchParams.get("confirmation");
 
-        /*
-         * Successful verification overrides
-         * pending verification state.
-         */
-        if (
-            verified === "true"
-        ) {
-            window.sessionStorage.removeItem(
-                "smartguard_pending_verification_email"
-            );
+        const pendingEmail =
+            readPendingEmail();
 
-            setVerificationRequired(
-                false
-            );
-
-            setInfoMessage(
-                "Your email has been verified successfully. You can now sign in to SmartGuard."
-            );
-
-            return;
-        }
-
-        /*
-         * Password successfully updated.
-         */
-        if (
-            passwordStatus ===
-            "updated"
-        ) {
-            setVerificationRequired(
-                false
-            );
-
-            setInfoMessage(
-                "Your password was updated successfully. Sign in using your new password."
-            );
-
-            return;
-        }
-
-        /*
-         * Pending signup exists in this browser.
-         */
         if (pendingEmail) {
-            setEmail(
-                pendingEmail
-            );
-
-            setVerificationRequired(
-                true
-            );
-
-            setInfoMessage(
-                "We already sent a SmartGuard verification email to this address. Please confirm your email before signing in. Check your inbox and your spam or junk folder."
-            );
-
-            return;
-        }
-
-        /*
-         * Signup explicitly redirected here.
-         */
-        if (
-            verification ===
-            "sent"
-        ) {
-            setVerificationRequired(
-                true
-            );
-
-            setInfoMessage(
-                "We sent your SmartGuard verification email. Please confirm your email before signing in. Check your inbox and your spam or junk folder."
+            setEmail(pendingEmail);
+            setVerificationEmail(
+                pendingEmail,
             );
         }
-    }, [
-        searchParams,
-    ]);
 
-    /*
-     * ==========================================================
-     * RESEND COUNTDOWN
-     * ==========================================================
-     */
+        if (verification === "sent") {
+            setShowVerification(true);
+
+            setSuccessMessage(
+                "A verification link has been sent to your email address.",
+            );
+        }
+
+        if (passwordState === "updated") {
+            setSuccessMessage(
+                "Your password has been updated. You can now sign in using your new password.",
+            );
+        }
+
+        if (confirmation === "failed") {
+            setShowVerification(true);
+
+            setErrorMessage(
+                "The verification link is invalid or has expired. Request a new verification email below.",
+            );
+        }
+    }, [searchParams]);
+
+    /* =======================================================
+       COOLDOWN
+       ======================================================= */
 
     useEffect(() => {
-        if (
-            resendCooldown <= 0
-        ) {
+        if (resendCooldown <= 0) {
             return;
         }
 
-        const timer =
-            window.setInterval(() => {
+        const timeout =
+            window.setTimeout(() => {
                 setResendCooldown(
                     (current) =>
                         Math.max(
                             0,
-                            current - 1
-                        )
+                            current - 1,
+                        ),
                 );
             }, 1000);
 
         return () => {
-            window.clearInterval(
-                timer
-            );
+            window.clearTimeout(timeout);
         };
-    }, [
-        resendCooldown,
-    ]);
+    }, [resendCooldown]);
 
-    /*
-     * ==========================================================
-     * LOGIN
-     * ==========================================================
-     */
+    /* =======================================================
+       LOGIN
+       ======================================================= */
 
     async function handleSubmit(
-        event: FormEvent<HTMLFormElement>
+        event: FormEvent<HTMLFormElement>,
     ) {
         event.preventDefault();
 
-        if (loading) {
-            return;
-        }
-
-        setLoading(true);
-
-        setError(null);
-        setResendSuccess(false);
+        setErrorMessage("");
+        setSuccessMessage("");
 
         const normalizedEmail =
             email
                 .trim()
                 .toLowerCase();
 
-        if (!normalizedEmail) {
-            setError(
-                "Please enter your email address."
+        if (
+            !normalizedEmail ||
+            !password
+        ) {
+            setErrorMessage(
+                "Enter your email address and password.",
             );
-
-            setLoading(false);
 
             return;
         }
 
-        if (!password) {
-            setError(
-                "Please enter your password."
-            );
-
-            setLoading(false);
-
-            return;
-        }
+        setIsSubmitting(true);
 
         try {
-            const supabase =
-                createClient();
-
             const {
                 data,
-                error:
-                signInError,
+                error,
             } =
-                await supabase.auth
-                    .signInWithPassword({
-                        email:
-                            normalizedEmail,
+                await supabase.auth.signInWithPassword({
+                    email: normalizedEmail,
+                    password,
+                });
 
-                        password,
-                    });
+            if (error) {
+                const errorCode =
+                    typeof error.code === "string"
+                        ? error.code
+                        : "";
 
-            /*
-             * ======================================================
-             * SIGN IN ERROR
-             * ======================================================
-             */
+                const errorText =
+                    error.message.toLowerCase();
 
-            if (signInError) {
-                console.warn(
-                    "[SmartGuard Auth]",
-                    {
-                        code:
-                            signInError.code,
-                        status:
-                            signInError.status,
-                        message:
-                            signInError.message,
-                    }
+                /* -----------------------------------------------
+                   UNVERIFIED EMAIL
+                   ----------------------------------------------- */
+
+                if (
+                    errorCode ===
+                    "email_not_confirmed" ||
+                    errorText.includes(
+                        "email not confirmed",
+                    )
+                ) {
+                    savePendingEmail(
+                        normalizedEmail,
+                    );
+
+                    setVerificationEmail(
+                        normalizedEmail,
+                    );
+
+                    setShowVerification(true);
+
+                    setErrorMessage(
+                        "Your account has not been verified yet. Check your email or request another verification link.",
+                    );
+
+                    return;
+                }
+
+                /* -----------------------------------------------
+                   WRONG PASSWORD / EMAIL
+                   ----------------------------------------------- */
+
+                if (
+                    errorCode ===
+                    "invalid_credentials" ||
+                    errorText.includes(
+                        "invalid login credentials",
+                    )
+                ) {
+                    setErrorMessage(
+                        "The email address or password you entered is incorrect.",
+                    );
+
+                    return;
+                }
+
+                console.error(
+                    "SmartGuard login error:",
+                    error,
                 );
 
-                /*
-                 * ----------------------------------------------------
-                 * SUPABASE CONFIRMS:
-                 * THIS ACCOUNT IS NOT EMAIL VERIFIED
-                 * ----------------------------------------------------
-                 */
-
-                if (
-                    signInError.code ===
-                    "email_not_confirmed"
-                ) {
-                    window.sessionStorage.setItem(
-                        "smartguard_pending_verification_email",
-                        normalizedEmail
-                    );
-
-                    setEmail(
-                        normalizedEmail
-                    );
-
-                    setVerificationRequired(
-                        true
-                    );
-
-                    setInfoMessage(
-                        "Your SmartGuard account exists, but your email is not verified yet. We already sent a verification email. Please check your inbox and your spam or junk folder. If you did not receive it, you can resend it below."
-                    );
-
-                    setError(null);
-
-                    setPassword("");
-
-                    return;
-                }
-
-                /*
-                 * ----------------------------------------------------
-                 * IMPORTANT FALLBACK
-                 * ----------------------------------------------------
-                 *
-                 * If this browser KNOWS this account just signed up
-                 * and is still pending verification, do not replace
-                 * the useful verification message with generic
-                 * "incorrect credentials".
-                 *
-                 * This directly addresses the behavior you saw.
-                 */
-
-                const pendingEmail =
-                    window.sessionStorage.getItem(
-                        "smartguard_pending_verification_email"
-                    );
-
-                if (
-                    pendingEmail &&
-                    pendingEmail.toLowerCase() ===
-                    normalizedEmail
-                ) {
-                    setVerificationRequired(
-                        true
-                    );
-
-                    setInfoMessage(
-                        "Your SmartGuard account is still awaiting email verification. We already sent a verification email to this address. Check your inbox and spam or junk folder, or resend the verification email below."
-                    );
-
-                    setError(null);
-
-                    return;
-                }
-
-                /*
-                 * ----------------------------------------------------
-                 * ACTUAL INVALID CREDENTIALS
-                 * ----------------------------------------------------
-                 *
-                 * If Supabase does not tell us the account is
-                 * unconfirmed and there is no pending signup state,
-                 * we keep the response generic for security.
-                 */
-
-                if (
-                    signInError.code ===
-                    "invalid_credentials"
-                ) {
-                    setVerificationRequired(
-                        false
-                    );
-
-                    setInfoMessage(
-                        null
-                    );
-
-                    setError(
-                        "The email or password you entered is incorrect."
-                    );
-
-                    return;
-                }
-
-                /*
-                 * Rate limiting.
-                 */
-
-                if (
-                    signInError.status ===
-                    429
-                ) {
-                    setError(
-                        "Too many sign-in attempts. Please wait before trying again."
-                    );
-
-                    return;
-                }
-
-                setError(
-                    signInError.message ||
-                    "Unable to sign in to SmartGuard."
+                setErrorMessage(
+                    "Unable to sign in right now. Please try again.",
                 );
 
                 return;
             }
 
-            /*
-             * ======================================================
-             * LOGIN SUCCESS
-             * ======================================================
-             */
+            /* -----------------------------------------------
+               SESSION CHECK
+               ----------------------------------------------- */
 
-            if (
-                data.session &&
-                data.user
-            ) {
-                window.sessionStorage.removeItem(
-                    "smartguard_pending_verification_email"
+            if (!data.session) {
+                setErrorMessage(
+                    "A secure session could not be created. Please sign in again.",
                 );
 
-                setVerificationRequired(
-                    false
-                );
-
-                setInfoMessage(
-                    null
-                );
-
-                router.replace(
-                    "/dashboard"
-                );
-
-                router.refresh();
+                return;
             }
-        } catch (
-        unknownError
-        ) {
-            console.warn(
-                "[SmartGuard] Sign-in failed:",
-                unknownError
+
+            removePendingEmail();
+
+            router.replace(
+                "/dashboard",
             );
 
-            setError(
-                "SmartGuard could not complete the sign-in request. Please try again."
+            router.refresh();
+        } catch (error) {
+            console.error(
+                "SmartGuard login error:",
+                error,
+            );
+
+            setErrorMessage(
+                "Something went wrong while signing in. Please try again.",
             );
         } finally {
-            setLoading(false);
+            setIsSubmitting(false);
         }
     }
 
-    /*
-     * ==========================================================
-     * RESEND VERIFICATION EMAIL
-     * ==========================================================
-     */
+    /* =======================================================
+       RESEND VERIFICATION
+       ======================================================= */
 
-    async function handleResendVerification() {
-        if (
-            resending ||
-            resendCooldown > 0
-        ) {
-            return;
-        }
-
-        const normalizedEmail =
-            email
+    async function handleResend() {
+        const targetEmail =
+            (
+                verificationEmail ||
+                email ||
+                readPendingEmail()
+            )
                 .trim()
                 .toLowerCase();
 
-        if (!normalizedEmail) {
-            setError(
-                "Enter your registered email address above first."
+        setErrorMessage("");
+        setSuccessMessage("");
+
+        if (!targetEmail) {
+            setErrorMessage(
+                "Enter your email address first.",
             );
 
             return;
         }
 
-        setResending(true);
+        if (resendCooldown > 0) {
+            return;
+        }
 
-        setError(null);
-        setResendSuccess(false);
+        setIsResending(true);
 
         try {
-            const supabase =
-                createClient();
-
-            const confirmationRedirect =
-                `${window.location.origin}/login?verified=true`;
-
             const {
-                error:
-                resendError,
+                error,
             } =
                 await supabase.auth.resend({
-                    type:
-                        "signup",
-
-                    email:
-                        normalizedEmail,
-
-                    options: {
-                        emailRedirectTo:
-                            confirmationRedirect,
-                    },
+                    type: "signup",
+                    email: targetEmail,
                 });
 
-            if (resendError) {
-                console.warn(
-                    "[SmartGuard Resend]",
-                    {
-                        code:
-                            resendError.code,
-                        status:
-                            resendError.status,
-                        message:
-                            resendError.message,
-                    }
+            if (error) {
+                console.error(
+                    "Verification resend error:",
+                    error,
                 );
 
-                if (
-                    resendError.status ===
-                    429
-                ) {
-                    setError(
-                        "A verification email was sent recently. Please wait before requesting another one."
-                    );
-
-                    return;
-                }
-
-                setError(
-                    resendError.message ||
-                    "Unable to resend the verification email."
+                setErrorMessage(
+                    "Unable to send another verification email right now. Please try again shortly.",
                 );
 
                 return;
             }
 
-            window.sessionStorage.setItem(
-                "smartguard_pending_verification_email",
-                normalizedEmail
+            savePendingEmail(
+                targetEmail,
             );
 
-            setVerificationRequired(
-                true
+            setVerificationEmail(
+                targetEmail,
             );
 
-            setResendSuccess(
-                true
+            setShowVerification(true);
+
+            setSuccessMessage(
+                "A new verification email has been sent. Check your inbox and spam folder.",
             );
 
-            setResendCooldown(
-                60
+            setResendCooldown(60);
+        } catch (error) {
+            console.error(
+                "Verification resend error:",
+                error,
             );
 
-            setInfoMessage(
-                "We sent another SmartGuard verification email. Please check your inbox and your spam or junk folder."
-            );
-        } catch (
-        unknownError
-        ) {
-            console.warn(
-                "[SmartGuard] Verification resend failed:",
-                unknownError
-            );
-
-            setError(
-                "Unable to resend the verification email right now."
+            setErrorMessage(
+                "Unable to send another verification email right now.",
             );
         } finally {
-            setResending(false);
+            setIsResending(false);
         }
     }
 
-    /*
-     * ==========================================================
-     * UI
-     * ==========================================================
-     */
+    /* =======================================================
+       UI
+       ======================================================= */
 
     return (
-        <motion.form
-            initial={{
-                opacity: 0,
-                y: 10,
-            }}
-            animate={{
-                opacity: 1,
-                y: 0,
-            }}
-            transition={{
-                duration: 0.4,
-            }}
-            onSubmit={
-                handleSubmit
-            }
-            className="mt-8 space-y-5"
-        >
-            {/* EMAIL */}
+        <div>
 
-            <div>
-                <label
-                    htmlFor="login-email"
-                    className="mb-2 block text-sm font-semibold text-slate-700"
+            {/* SUCCESS MESSAGE */}
+
+            {successMessage ? (
+                <div
+                    role="status"
+                    className="mb-5 flex items-start gap-3 rounded-[10px] border border-[#A7F3D5] bg-[#ECFDF7] px-4 py-3.5 text-[#00664A]"
                 >
-                    Email address
-                </label>
-
-                <div className="relative">
-                    <Mail className="absolute left-4 top-1/2 h-5 w-5 -translate-y-1/2 text-slate-400" />
-
-                    <input
-                        id="login-email"
-                        type="email"
-                        required
-                        autoComplete="email"
-                        value={email}
-                        onChange={(
-                            event
-                        ) => {
-                            setEmail(
-                                event.target.value
-                            );
-
-                            setResendSuccess(
-                                false
-                            );
-                        }}
-                        placeholder="you@example.com"
-                        className="h-13 w-full rounded-xl border border-slate-200 bg-white pl-12 pr-4 text-sm text-slate-950 outline-none transition placeholder:text-slate-400 focus:border-emerald-500 focus:ring-4 focus:ring-emerald-500/10"
+                    <CheckCircle2
+                        className="mt-0.5 size-[18px] shrink-0"
+                        strokeWidth={2}
                     />
+
+                    <p className="text-[13px] leading-5">
+                        {successMessage}
+                    </p>
                 </div>
-            </div>
+            ) : null}
 
-            {/* PASSWORD */}
+            {/* ERROR MESSAGE */}
 
-            <div>
-                <div className="mb-2 flex items-center justify-between">
+            {errorMessage ? (
+                <div
+                    role="alert"
+                    className="mb-5 flex items-start gap-3 rounded-[10px] border border-[#F3B9B9] bg-[#FFF1F1] px-4 py-3.5 text-[#8B2020]"
+                >
+                    <AlertCircle
+                        className="mt-0.5 size-[18px] shrink-0"
+                        strokeWidth={2}
+                    />
+
+                    <p className="text-[13px] leading-5">
+                        {errorMessage}
+                    </p>
+                </div>
+            ) : null}
+
+            {/* ===================================================
+          EMAIL VERIFICATION
+          =================================================== */}
+
+            {showVerification ? (
+                <div className="mb-6 rounded-[12px] border border-[#A7F3D5] bg-[#ECFDF7] px-5 py-4">
+
+                    <div className="flex items-start gap-3">
+
+                        <div className="mt-0.5 flex size-8 shrink-0 items-center justify-center rounded-lg bg-[#D1FAE9] text-[#007A58]">
+                            <Mail
+                                className="size-4"
+                                strokeWidth={2}
+                            />
+                        </div>
+
+                        <div className="min-w-0 flex-1">
+
+                            <h3 className="text-[14px] font-semibold text-[#17211D]">
+                                Verify your email
+                            </h3>
+
+                            <p className="mt-1 text-[13px] leading-5 text-[#33413C]">
+                                Verify your email address before signing in to your SmartGuard account.
+                            </p>
+
+                            {verificationEmail ? (
+                                <p className="mt-2 truncate text-[12px] font-semibold text-[#00664A]">
+                                    {verificationEmail}
+                                </p>
+                            ) : null}
+
+                            <button
+                                type="button"
+                                onClick={
+                                    handleResend
+                                }
+                                disabled={
+                                    isResending ||
+                                    resendCooldown > 0
+                                }
+                                className="mt-3 inline-flex min-h-8 items-center gap-2 text-[12px] font-semibold text-[#007A58] transition-colors hover:text-[#00664A] disabled:cursor-not-allowed disabled:text-[#84908B]"
+                            >
+
+                                {isResending ? (
+                                    <Loader2
+                                        className="size-3.5 animate-spin"
+                                    />
+                                ) : (
+                                    <RefreshCw
+                                        className="size-3.5"
+                                    />
+                                )}
+
+                                {isResending
+                                    ? "Sending..."
+                                    : resendCooldown >
+                                        0
+                                        ? `Send again in ${resendCooldown}s`
+                                        : "Resend verification email"}
+
+                            </button>
+
+                        </div>
+                    </div>
+                </div>
+            ) : null}
+
+            {/* ===================================================
+          FORM
+          =================================================== */}
+
+            <form
+                onSubmit={
+                    handleSubmit
+                }
+                className="space-y-5"
+            >
+
+                {/* EMAIL */}
+
+                <div>
+
                     <label
-                        htmlFor="login-password"
-                        className="block text-sm font-semibold text-slate-700"
+                        htmlFor="email"
+                        className="mb-2 block text-[13px] font-semibold text-[#17211D]"
                     >
-                        Password
+                        Email address
                     </label>
 
-                    <button
-                        type="button"
-                        onClick={() =>
-                            router.push(
-                                "/forgot-password"
-                            )
-                        }
-                        className="text-xs font-semibold text-emerald-600 transition hover:text-emerald-700"
-                    >
-                        Forgot password?
-                    </button>
+                    <div className="relative">
+
+                        <Mail
+                            className="pointer-events-none absolute left-3.5 top-1/2 size-[17px] -translate-y-1/2 text-[#66736E]"
+                            strokeWidth={1.8}
+                        />
+
+                        <input
+                            id="email"
+                            name="email"
+                            type="email"
+                            required
+                            autoComplete="email"
+                            value={email}
+                            onChange={(event) =>
+                                setEmail(
+                                    event.target.value,
+                                )
+                            }
+                            placeholder="name@example.com"
+                            className="
+                h-[46px]
+                w-full
+                rounded-lg
+                border
+                border-[#D9E1DE]
+                bg-white
+                pl-10
+                pr-4
+                text-[14px]
+                text-[#17211D]
+                outline-none
+                transition
+                placeholder:text-[#89938F]
+                hover:border-[#B7C3BE]
+                focus:border-[#007A58]
+                focus:ring-4
+                focus:ring-[#007A58]/10
+              "
+                        />
+
+                    </div>
+
                 </div>
 
-                <div className="relative">
-                    <LockKeyhole className="absolute left-4 top-1/2 h-5 w-5 -translate-y-1/2 text-slate-400" />
+                {/* PASSWORD */}
 
-                    <input
-                        id="login-password"
-                        type={
-                            showPassword
-                                ? "text"
-                                : "password"
-                        }
-                        required
-                        autoComplete="current-password"
-                        value={password}
-                        onChange={(
-                            event
-                        ) =>
-                            setPassword(
-                                event.target.value
-                            )
-                        }
-                        placeholder="Enter your password"
-                        className="h-13 w-full rounded-xl border border-slate-200 bg-white pl-12 pr-12 text-sm text-slate-950 outline-none transition placeholder:text-slate-400 focus:border-emerald-500 focus:ring-4 focus:ring-emerald-500/10"
-                    />
+                <div>
 
-                    <button
-                        type="button"
-                        aria-label={
-                            showPassword
-                                ? "Hide password"
-                                : "Show password"
-                        }
-                        onClick={() =>
-                            setShowPassword(
-                                (current) =>
-                                    !current
-                            )
-                        }
-                        className="absolute right-4 top-1/2 -translate-y-1/2 text-slate-400 transition hover:text-slate-700"
-                    >
-                        {showPassword ? (
-                            <EyeOff className="h-5 w-5" />
-                        ) : (
-                            <Eye className="h-5 w-5" />
-                        )}
-                    </button>
+                    <div className="mb-2 flex items-center justify-between gap-4">
+
+                        <label
+                            htmlFor="password"
+                            className="text-[13px] font-semibold text-[#17211D]"
+                        >
+                            Password
+                        </label>
+
+                        <Link
+                            href="/forgot-password"
+                            className="text-[12px] font-semibold text-[#007A58] transition-colors hover:text-[#00664A] hover:underline"
+                        >
+                            Forgot password?
+                        </Link>
+
+                    </div>
+
+                    <div className="relative">
+
+                        <LockKeyhole
+                            className="pointer-events-none absolute left-3.5 top-1/2 size-[17px] -translate-y-1/2 text-[#66736E]"
+                            strokeWidth={1.8}
+                        />
+
+                        <input
+                            id="password"
+                            name="password"
+                            type={
+                                showPassword
+                                    ? "text"
+                                    : "password"
+                            }
+                            required
+                            autoComplete="current-password"
+                            value={password}
+                            onChange={(event) =>
+                                setPassword(
+                                    event.target.value,
+                                )
+                            }
+                            placeholder="Enter your password"
+                            className="
+                h-[46px]
+                w-full
+                rounded-lg
+                border
+                border-[#D9E1DE]
+                bg-white
+                pl-10
+                pr-12
+                text-[14px]
+                text-[#17211D]
+                outline-none
+                transition
+                placeholder:text-[#89938F]
+                hover:border-[#B7C3BE]
+                focus:border-[#007A58]
+                focus:ring-4
+                focus:ring-[#007A58]/10
+              "
+                        />
+
+                        <button
+                            type="button"
+                            onClick={() =>
+                                setShowPassword(
+                                    (current) =>
+                                        !current,
+                                )
+                            }
+                            className="absolute right-1.5 top-1/2 flex size-9 -translate-y-1/2 items-center justify-center rounded-md text-[#66736E] transition hover:bg-[#F2F5F4] hover:text-[#17211D]"
+                            aria-label={
+                                showPassword
+                                    ? "Hide password"
+                                    : "Show password"
+                            }
+                        >
+
+                            {showPassword ? (
+                                <EyeOff
+                                    className="size-[17px]"
+                                    strokeWidth={1.8}
+                                />
+                            ) : (
+                                <Eye
+                                    className="size-[17px]"
+                                    strokeWidth={1.8}
+                                />
+                            )}
+
+                        </button>
+
+                    </div>
+
                 </div>
-            </div>
 
-            {/* VERIFICATION PANEL */}
-
-            <AnimatePresence>
-                {verificationRequired &&
-                    infoMessage && (
-                        <motion.div
-                            initial={{
-                                opacity: 0,
-                                y: -6,
-                            }}
-                            animate={{
-                                opacity: 1,
-                                y: 0,
-                            }}
-                            exit={{
-                                opacity: 0,
-                            }}
-                            className="rounded-2xl border border-amber-200 bg-amber-50 p-4"
-                        >
-                            <div className="flex gap-3">
-                                <Mail className="mt-0.5 h-5 w-5 shrink-0 text-amber-600" />
-
-                                <div className="flex-1">
-                                    <p className="text-sm font-bold text-amber-900">
-                                        Verify your email
-                                    </p>
-
-                                    <p className="mt-1 text-sm leading-6 text-amber-800">
-                                        {infoMessage}
-                                    </p>
-
-                                    <div className="mt-4 border-t border-amber-200 pt-4">
-                                        <p className="text-xs text-amber-700">
-                                            Didn&apos;t receive the email?
-                                        </p>
-
-                                        <button
-                                            type="button"
-                                            disabled={
-                                                resending ||
-                                                resendCooldown >
-                                                0
-                                            }
-                                            onClick={
-                                                handleResendVerification
-                                            }
-                                            className="mt-2 inline-flex items-center gap-2 text-sm font-bold text-amber-900 transition hover:text-emerald-700 disabled:cursor-not-allowed disabled:opacity-50"
-                                        >
-                                            {resending ? (
-                                                <>
-                                                    <Loader2 className="h-4 w-4 animate-spin" />
-
-                                                    Sending...
-                                                </>
-                                            ) : resendCooldown >
-                                                0 ? (
-                                                <>
-                                                    <RefreshCw className="h-4 w-4" />
-
-                                                    Resend in{" "}
-                                                    {
-                                                        resendCooldown
-                                                    }
-                                                    s
-                                                </>
-                                            ) : (
-                                                <>
-                                                    <RefreshCw className="h-4 w-4" />
-
-                                                    Resend verification email
-                                                </>
-                                            )}
-                                        </button>
-                                    </div>
-                                </div>
-                            </div>
-                        </motion.div>
-                    )}
-            </AnimatePresence>
-
-            {/* SUCCESS INFO */}
-
-            <AnimatePresence>
-                {!verificationRequired &&
-                    infoMessage && (
-                        <motion.div
-                            initial={{
-                                opacity: 0,
-                                y: -6,
-                            }}
-                            animate={{
-                                opacity: 1,
-                                y: 0,
-                            }}
-                            className="flex gap-3 rounded-xl border border-emerald-200 bg-emerald-50 p-4"
-                        >
-                            <CheckCircle2 className="mt-0.5 h-5 w-5 shrink-0 text-emerald-600" />
-
-                            <p className="text-sm leading-6 text-emerald-700">
-                                {infoMessage}
-                            </p>
-                        </motion.div>
-                    )}
-            </AnimatePresence>
-
-            {/* ERROR */}
-
-            <AnimatePresence>
-                {error && (
-                    <motion.div
-                        initial={{
-                            opacity: 0,
-                            y: -6,
-                        }}
-                        animate={{
-                            opacity: 1,
-                            y: 0,
-                        }}
-                        exit={{
-                            opacity: 0,
-                        }}
-                        role="alert"
-                        className="rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm font-medium text-red-700"
-                    >
-                        {error}
-                    </motion.div>
-                )}
-            </AnimatePresence>
-
-            {/* SIGN IN */}
-
-            <motion.button
-                type="submit"
-                disabled={
-                    loading
-                }
-                whileHover={{
-                    y: -1,
-                }}
-                whileTap={{
-                    scale: 0.985,
-                }}
-                className="flex h-13 w-full items-center justify-center gap-2 rounded-xl bg-emerald-600 px-5 text-sm font-bold text-white shadow-lg shadow-emerald-600/20 transition hover:bg-emerald-700 disabled:cursor-not-allowed disabled:opacity-60"
-            >
-                {loading ? (
-                    <>
-                        <Loader2 className="h-4 w-4 animate-spin" />
-
-                        Signing in...
-                    </>
-                ) : (
-                    <>
-                        <ShieldCheck className="h-4 w-4" />
-
-                        Sign in to SmartGuard
-                    </>
-                )}
-            </motion.button>
-
-            {/* ALWAYS-VISIBLE RESEND ACCESS */}
-
-            <div className="rounded-xl border border-slate-200 bg-slate-50 p-4 text-center">
-                <p className="text-xs leading-5 text-slate-500">
-                    Already registered but haven&apos;t
-                    confirmed your email?
-                </p>
+                {/* SUBMIT */}
 
                 <button
-                    type="button"
+                    type="submit"
                     disabled={
-                        resending ||
-                        resendCooldown > 0
+                        isSubmitting
                     }
-                    onClick={
-                        handleResendVerification
-                    }
-                    className="mt-2 inline-flex items-center justify-center gap-2 text-sm font-bold text-emerald-600 transition hover:text-emerald-700 disabled:cursor-not-allowed disabled:opacity-50"
+                    className="
+            mt-1
+            flex
+            h-[46px]
+            w-full
+            items-center
+            justify-center
+            gap-2
+            rounded-lg
+            border
+            border-[#007A58]
+            bg-[#007A58]
+            px-5
+            text-[14px]
+            font-semibold
+            text-white
+            transition
+            hover:border-[#00664A]
+            hover:bg-[#00664A]
+            active:border-[#00523C]
+            active:bg-[#00523C]
+            disabled:cursor-not-allowed
+            disabled:opacity-60
+          "
                 >
-                    {resending ? (
-                        <>
-                            <Loader2 className="h-4 w-4 animate-spin" />
 
-                            Sending...
-                        </>
-                    ) : resendCooldown >
-                        0 ? (
+                    {isSubmitting ? (
                         <>
-                            <RefreshCw className="h-4 w-4" />
+                            <Loader2
+                                className="size-4 animate-spin"
+                            />
 
-                            Resend available in{" "}
-                            {resendCooldown}s
+                            Signing in
                         </>
                     ) : (
                         <>
-                            <RefreshCw className="h-4 w-4" />
+                            Sign in
 
-                            Resend verification email
+                            <ArrowRight
+                                className="size-4"
+                                strokeWidth={2}
+                            />
                         </>
                     )}
+
                 </button>
+
+            </form>
+
+            {/* ===================================================
+          SIGNUP
+          =================================================== */}
+
+            <div className="mt-8 border-t border-[#E7ECEA] pt-6">
+
+                <p className="text-center text-[13px] text-[#66736E]">
+                    Don&apos;t have an account?{" "}
+
+                    <Link
+                        href="/signup"
+                        className="font-semibold text-[#007A58] transition-colors hover:text-[#00664A] hover:underline"
+                    >
+                        Create account
+                    </Link>
+                </p>
+
             </div>
 
-            {/* RESEND SUCCESS */}
+            {/* ===================================================
+          SECURITY
+          =================================================== */}
 
-            <AnimatePresence>
-                {resendSuccess && (
-                    <motion.div
-                        initial={{
-                            opacity: 0,
-                            y: -3,
-                        }}
-                        animate={{
-                            opacity: 1,
-                            y: 0,
-                        }}
-                        className="flex items-center justify-center gap-2 text-xs font-semibold text-emerald-600"
-                    >
-                        <CheckCircle2 className="h-4 w-4" />
+            <div className="mt-6 flex items-center justify-center gap-2 text-[11px] text-[#84908B]">
 
-                        Verification email sent.
-                    </motion.div>
-                )}
-            </AnimatePresence>
-        </motion.form>
+                <LockKeyhole
+                    className="size-3.5"
+                    strokeWidth={1.8}
+                />
+
+                <span>
+                    Secure authenticated session
+                </span>
+
+            </div>
+
+        </div>
     );
 }
