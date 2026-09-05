@@ -92,6 +92,9 @@ export async function proxy(
         "/history",
         "/audit",
         "/settings",
+        "/monitoring",
+        "/commands",
+        "/profile",
     ];
 
     const isProtected =

@@ -1,534 +1,478 @@
+import Link from "next/link";
 import { redirect } from "next/navigation";
 
-import {
-  AlertTriangle,
-  CheckCircle2,
-  Cpu,
-  Link2Off,
-  ShieldCheck,
-} from "lucide-react";
+import LiveDashboard, {
+  type SmartGuardDevice,
+  type TelemetryRow,
+} from "@/components/dashboard/live-dashboard";
 
 import { createClient } from "@/lib/supabase/server";
 
-import { LogoutButton } from "@/components/auth/logout-button";
-import { SmartGuardLogo } from "@/components/smartguard-logo";
-import { LiveDashboard } from "@/components/dashboard/live-dashboard";
-
-export const dynamic = "force-dynamic";
-
-type SupabaseErrorLike = {
-  message?: string;
-  code?: string;
-  details?: string;
-  hint?: string;
-};
-
-function logDatabaseWarning(
-  label: string,
-  error: SupabaseErrorLike | null,
-) {
-  if (!error) {
-    return;
-  }
+export default async function DashboardPage() {
+  const supabase =
+    await createClient();
 
   /*
-   * Use console.warn instead of console.error.
-   *
-   * Next.js development mode can display console.error()
-   * as a large development overlay even when the page
-   * itself can recover safely.
+   * =========================================================
+   * 1. AUTHENTICATION
+   * =========================================================
    */
-  console.warn(label, {
-    message: error.message ?? "Unknown database error",
-    code: error.code ?? null,
-    details: error.details ?? null,
-    hint: error.hint ?? null,
-  });
-}
-
-export default async function DashboardPage() {
-  const supabase = await createClient();
-
-  /* =========================================================
-     1. AUTHENTICATION
-     ========================================================= */
 
   const {
     data: { user },
     error: userError,
-  } = await supabase.auth.getUser();
+  } =
+    await supabase.auth.getUser();
 
-  if (userError || !user) {
+  if (
+    userError ||
+    !user
+  ) {
     redirect("/login");
   }
 
-  /* =========================================================
-     2. LOAD SMARTGUARD PROFILE
-     ========================================================= */
-
-  const {
-    data: profile,
-    error: profileError,
-  } = await supabase
-    .from("profiles")
-    .select(`
-      id,
-      full_name,
-      role
-    `)
-    .eq("id", user.id)
-    .maybeSingle();
-
-  logDatabaseWarning(
-    "Profile query failed:",
-    profileError,
-  );
-
   /*
-   * A verified SmartGuard user should normally
-   * have a profile.
+   * =========================================================
+   * 2. LOAD ALL DEVICE ASSIGNMENTS
    *
-   * If something is wrong with the trigger or RLS,
-   * show a controlled state instead of crashing.
+   * IMPORTANT:
+   * Do NOT use .limit(1).
+   *
+   * A user may now have:
+   *
+   * SG-001
+   * SG-002
+   * SG-003
+   * ...
+   *
+   * =========================================================
    */
-  if (profileError) {
-    return (
-      <DashboardShell
-        email={user.email}
-        fullName={undefined}
-      >
-        <DatabaseState
-          title="Unable to load your SmartGuard profile"
-          description="SmartGuard could not read your account profile. Your login is valid, but the application profile is currently unavailable."
-        />
-      </DashboardShell>
-    );
-  }
-
-  if (!profile) {
-    return (
-      <DashboardShell
-        email={user.email}
-        fullName={undefined}
-      >
-        <DatabaseState
-          title="SmartGuard profile not ready"
-          description="Your account is authenticated, but its SmartGuard profile has not been created yet."
-        />
-      </DashboardShell>
-    );
-  }
-
-  /* =========================================================
-     3. CHECK DEVICE ASSIGNMENT
-     =========================================================
-     
-     IMPORTANT:
-     
-     We do NOT query every row from public.devices anymore.
-     
-     First determine whether this exact user has a row in:
-     
-       public.user_devices
-     
-     This is the proper relationship:
-     
-       auth.users.id
-            ↓
-       profiles.id
-            ↓
-       user_devices.user_id
-            ↓
-       user_devices.device_id
-            ↓
-       devices.id
-     
-     A new user with no assignment is completely valid.
-     ========================================================= */
 
   const {
     data: assignments,
     error: assignmentError,
-  } = await supabase
-    .from("user_devices")
-    .select("device_id")
-    .eq("user_id", user.id)
-    .limit(1);
-
-  logDatabaseWarning(
-    "Device assignment query failed:",
-    assignmentError,
-  );
+  } =
+    await supabase
+      .from("user_devices")
+      .select(
+        `
+                device_id,
+                access_role
+                `,
+      )
+      .eq(
+        "user_id",
+        user.id,
+      );
 
   if (assignmentError) {
-    return (
-      <DashboardShell
-        email={user.email}
-        fullName={profile.full_name ?? undefined}
-      >
-        <DatabaseState
-          title="Unable to check device assignment"
-          description="Your account loaded successfully, but SmartGuard could not read its device assignment."
-        />
-      </DashboardShell>
+    console.warn(
+      "SmartGuard dashboard device assignment query:",
+      assignmentError,
     );
-  }
 
-  const assignedDeviceId =
-    assignments?.[0]?.device_id ?? null;
-
-  /* =========================================================
-     4. VALID NO-DEVICE STATE
-     ========================================================= */
-
-  if (!assignedDeviceId) {
     return (
-      <DashboardShell
-        email={user.email}
-        fullName={profile.full_name ?? undefined}
-      >
-        <NoDeviceState
-          fullName={profile.full_name ?? undefined}
-        />
-      </DashboardShell>
-    );
-  }
-
-  /* =========================================================
-     5. LOAD THE SPECIFIC ASSIGNED DEVICE
-     ========================================================= */
-
-  const {
-    data: device,
-    error: deviceError,
-  } = await supabase
-    .from("devices")
-    .select(`
-      id,
-      device_code,
-      name,
-      location,
-      remote_on_allowed,
-      relay_on,
-      safety_state,
-      trip_reason,
-      last_seen
-    `)
-    .eq("id", assignedDeviceId)
-    .maybeSingle();
-
-  logDatabaseWarning(
-    "Assigned device query failed:",
-    deviceError,
-  );
-
-  if (deviceError) {
-    return (
-      <DashboardShell
-        email={user.email}
-        fullName={profile.full_name ?? undefined}
-      >
-        <DatabaseState
-          title="Unable to load assigned device"
-          description="A SmartGuard device is assigned to this account, but its device record could not be loaded."
-        />
-      </DashboardShell>
+      <DashboardMessage
+        title="Unable to load your devices"
+        description="SmartGuard could not read the devices assigned to your account."
+      />
     );
   }
 
   /*
-   * An assignment exists but the actual device row
-   * cannot be seen/found.
-   *
-   * This is different from simply having no device.
+   * =========================================================
+   * 3. NO-DEVICE STATE
+   * =========================================================
    */
-  if (!device) {
+
+  if (
+    !assignments ||
+    assignments.length === 0
+  ) {
     return (
-      <DashboardShell
-        email={user.email}
-        fullName={profile.full_name ?? undefined}
-      >
-        <BrokenAssignmentState />
-      </DashboardShell>
+      <NoDeviceDashboard
+        email={
+          user.email ??
+          ""
+        }
+        fullName={
+          getUserName(
+            user.user_metadata,
+          )
+        }
+      />
     );
   }
 
-  /* =========================================================
-     6. INITIAL TELEMETRY
-     ========================================================= */
+  /*
+   * =========================================================
+   * 4. DEVICE IDS
+   * =========================================================
+   */
+
+  const deviceIds =
+    assignments
+      .map(
+        (
+          assignment,
+        ) =>
+          assignment.device_id,
+      )
+      .filter(
+        (
+          deviceId,
+        ): deviceId is string =>
+          typeof deviceId ===
+          "string" &&
+          deviceId.length > 0,
+      );
+
+  if (
+    deviceIds.length === 0
+  ) {
+    return (
+      <NoDeviceDashboard
+        email={
+          user.email ??
+          ""
+        }
+        fullName={
+          getUserName(
+            user.user_metadata,
+          )
+        }
+      />
+    );
+  }
+
+  /*
+   * =========================================================
+   * 5. LOAD ALL ASSIGNED DEVICES
+   *
+   * RLS remains responsible for ensuring the current
+   * authenticated user can only see authorized devices.
+   * =========================================================
+   */
 
   const {
-    data: telemetry,
+    data: deviceData,
+    error: devicesError,
+  } =
+    await supabase
+      .from("devices")
+      .select(
+        `
+                id,
+                device_code,
+                name,
+                location,
+                remote_on_allowed,
+                rated_current,
+                relay_on,
+                safety_state,
+                trip_reason,
+                last_seen,
+                firmware_version,
+                created_at,
+                updated_at
+                `,
+      )
+      .in(
+        "id",
+        deviceIds,
+      )
+      .order(
+        "created_at",
+        {
+          ascending:
+            true,
+        },
+      );
+
+  if (devicesError) {
+    console.warn(
+      "SmartGuard dashboard devices query:",
+      devicesError,
+    );
+
+    return (
+      <DashboardMessage
+        title="Unable to load assigned devices"
+        description="Your account has SmartGuard device assignments, but the device records could not be loaded."
+      />
+    );
+  }
+
+  const devices =
+    (
+      deviceData ??
+      []
+    ) as unknown as SmartGuardDevice[];
+
+  if (
+    devices.length === 0
+  ) {
+    return (
+      <DashboardMessage
+        title="Assigned devices unavailable"
+        description="SmartGuard found device assignments for this account, but no corresponding device records were available."
+      />
+    );
+  }
+
+  /*
+   * =========================================================
+   * 6. INITIAL SELECTED DEVICE
+   *
+   * For now the first assigned device becomes the initial
+   * selected device.
+   *
+   * The browser dashboard provides a selector when the user
+   * has more than one device.
+   * =========================================================
+   */
+
+  const initialDevice =
+    devices[0];
+
+  /*
+   * =========================================================
+   * 7. LOAD INITIAL TELEMETRY
+   *
+   * Only telemetry for the currently selected device is
+   * required initially.
+   *
+   * The browser loads another device's telemetry when the
+   * user switches devices.
+   * =========================================================
+   */
+
+  const {
+    data: telemetryData,
     error: telemetryError,
-  } = await supabase
-    .from("telemetry")
-    .select(`
-      voltage_v,
-      current_a,
-      temp_c,
-      power_w,
-      energy_wh,
-      relay_on,
-      safety_state,
-      uptime_s,
-      ts
-    `)
-    .eq("device_id", device.id)
-    .order("ts", {
-      ascending: false,
-    })
-    .limit(60);
+  } =
+    await supabase
+      .from("telemetry")
+      .select("*")
+      .eq(
+        "device_id",
+        initialDevice.id,
+      )
+      .order(
+        "ts",
+        {
+          ascending:
+            false,
+        },
+      )
+      .limit(60);
 
-  logDatabaseWarning(
-    "Telemetry query failed:",
-    telemetryError,
-  );
+  if (telemetryError) {
+    console.warn(
+      "SmartGuard dashboard telemetry query:",
+      telemetryError,
+    );
+  }
 
-  /* =========================================================
-     7. INITIAL ACTIVE ALERT COUNT
-     ========================================================= */
+  /*
+   * Database returns newest first.
+   *
+   * Reverse it so charts run oldest -> newest.
+   */
+  const initialTelemetry =
+    (
+      (
+        telemetryData ??
+        []
+      ) as unknown as TelemetryRow[]
+    ).reverse();
+
+  /*
+   * =========================================================
+   * 8. ACTIVE ALERT COUNT
+   *
+   * IMPORTANT:
+   * This counts alerts across ALL devices assigned to the
+   * current user.
+   * =========================================================
+   */
 
   const {
     count: activeAlertCount,
     error: alertsError,
-  } = await supabase
-    .from("alerts")
-    .select("id", {
-      count: "exact",
-      head: true,
-    })
-    .eq("device_id", device.id)
-    .is("acknowledged_at", null)
-    .in("severity", [
-      "WARNING",
-      "CRITICAL",
-    ]);
+  } =
+    await supabase
+      .from("alerts")
+      .select(
+        "id",
+        {
+          count:
+            "exact",
+          head: true,
+        },
+      )
+      .in(
+        "device_id",
+        deviceIds,
+      )
+      .is(
+        "acknowledged_at",
+        null,
+      )
+      .in(
+        "severity",
+        [
+          "WARNING",
+          "CRITICAL",
+        ],
+      );
 
-  logDatabaseWarning(
-    "Alert count query failed:",
-    alertsError,
-  );
+  if (alertsError) {
+    console.warn(
+      "SmartGuard dashboard alert count query:",
+      alertsError,
+    );
+  }
 
-  /* =========================================================
-     8. LIVE DASHBOARD
-     ========================================================= */
+  /*
+   * =========================================================
+   * 9. LIVE DASHBOARD
+   * =========================================================
+   */
 
   return (
-    <DashboardShell
-      email={user.email}
-      fullName={profile.full_name ?? undefined}
+    <LiveDashboard
+      initialDevices={
+        devices
+      }
+      initialSelectedDeviceId={
+        initialDevice.id
+      }
+      initialTelemetry={
+        initialTelemetry
+      }
+      initialActiveAlerts={
+        alertsError
+          ? 0
+          : activeAlertCount ??
+          0
+      }
+      accountEmail={
+        user.email ??
+        ""
+      }
+      accountName={
+        getUserName(
+          user.user_metadata,
+        )
+      }
+    />
+  );
+}
+
+/*
+ * ============================================================
+ * HELPERS
+ * ============================================================
+ */
+
+function getUserName(
+  metadata:
+    | Record<
+      string,
+      unknown
     >
-      <LiveDashboard
-        device={device}
-        initialTelemetry={
-          telemetryError
-            ? []
-            : telemetry ?? []
-        }
-        initialActiveAlerts={
-          alertsError
-            ? 0
-            : activeAlertCount ?? 0
-        }
-      />
-    </DashboardShell>
-  );
+    | undefined,
+) {
+  if (!metadata) {
+    return "";
+  }
+
+  const fullName =
+    metadata.full_name;
+
+  if (
+    typeof fullName ===
+    "string"
+  ) {
+    return fullName;
+  }
+
+  const name =
+    metadata.name;
+
+  if (
+    typeof name ===
+    "string"
+  ) {
+    return name;
+  }
+
+  return "";
 }
 
-/* ===========================================================
-   DASHBOARD SHELL
-   =========================================================== */
+/*
+ * ============================================================
+ * NO DEVICE
+ * ============================================================
+ */
 
-function DashboardShell({
-  email,
-  fullName,
-  children,
-}: {
-  email?: string;
-  fullName?: string;
-  children: React.ReactNode;
-}) {
-  return (
-    <main className="min-h-screen bg-[#F7F9F8]">
-      <Header
-        email={email}
-        fullName={fullName}
-      />
-
-      <div className="mx-auto max-w-7xl px-5 py-8 sm:px-6 lg:px-8">
-        {children}
-      </div>
-    </main>
-  );
-}
-
-/* ===========================================================
-   HEADER
-   =========================================================== */
-
-function Header({
+function NoDeviceDashboard({
   email,
   fullName,
 }: {
-  email?: string;
-  fullName?: string;
+  email: string;
+  fullName: string;
 }) {
   return (
-    <header className="border-b border-[#D9E1DE] bg-white">
-      <div className="mx-auto flex max-w-7xl items-center justify-between px-5 py-4 sm:px-6 lg:px-8">
+    <div className="space-y-6">
 
-        <SmartGuardLogo />
-
-        <div className="flex items-center gap-4">
-
-          <div className="hidden text-right sm:block">
-            {fullName ? (
-              <p className="text-[13px] font-semibold text-[#17211D]">
-                {fullName}
-              </p>
-            ) : (
-              <p className="text-[12px] font-medium text-[#66736E]">
-                SmartGuard account
-              </p>
-            )}
-
-            <p className="mt-0.5 text-[11px] text-[#82938C]">
-              {email}
-            </p>
-          </div>
-
-          <LogoutButton />
-
-        </div>
-      </div>
-    </header>
-  );
-}
-
-/* ===========================================================
-   NO DEVICE
-   =========================================================== */
-
-function NoDeviceState({
-  fullName,
-}: {
-  fullName?: string;
-}) {
-  return (
-    <section>
-      <div className="mb-8">
-        <p className="text-[12px] font-semibold uppercase tracking-[0.12em] text-[#007A58]">
-          SmartGuard Dashboard
+      <header>
+        <p className="text-[13px] font-medium text-[#007A58]">
+          SmartGuard
         </p>
 
-        <h1 className="mt-2 text-[30px] font-semibold tracking-[-0.04em] text-[#17211D]">
+        <h1 className="mt-1 text-2xl font-semibold text-[#17211D]">
           {fullName
             ? `Welcome, ${fullName}`
-            : "Welcome to SmartGuard"}
+            : "Dashboard"}
         </h1>
 
-        <p className="mt-2 max-w-2xl text-[14px] leading-6 text-[#66736E]">
-          Your account is ready. Connect a SmartGuard device to
-          begin monitoring electrical conditions and device activity.
+        <p className="mt-2 text-sm text-[#66736E]">
+          {email}
         </p>
-      </div>
+      </header>
 
-      <div className="overflow-hidden rounded-[14px] border border-[#D9E1DE] bg-white">
+      <section className="rounded-xl border border-[#D9E1DE] bg-white p-6">
 
-        <div className="flex flex-col items-center px-6 py-14 text-center sm:px-10">
+        <h2 className="text-lg font-semibold text-[#17211D]">
+          No SmartGuard device paired yet
+        </h2>
 
-          <div className="flex size-14 items-center justify-center rounded-[12px] border border-[#A7F3D5] bg-[#ECFDF7] text-[#007A58]">
-            <Link2Off
-              className="size-6"
-              strokeWidth={1.8}
-            />
-          </div>
+        <p className="mt-2 max-w-2xl text-sm leading-6 text-[#66736E]">
+          Your account is ready, but no SmartGuard device is currently assigned to it.
+        </p>
 
-          <h2 className="mt-5 text-[20px] font-semibold tracking-[-0.02em] text-[#17211D]">
-            No SmartGuard device connected yet
-          </h2>
+        <Link
+          href="/devices"
+          className="mt-5 inline-flex h-10 items-center justify-center rounded-lg bg-[#007A58] px-4 text-sm font-semibold text-white hover:bg-[#00664A]"
+        >
+          Pair a SmartGuard device
+        </Link>
 
-          <p className="mt-2 max-w-[520px] text-[14px] leading-6 text-[#66736E]">
-            This account does not currently have a SmartGuard device
-            assigned. Once a device is paired or assigned, its live
-            telemetry, protection state and alerts will appear here.
-          </p>
-
-          <div className="mt-8 grid w-full max-w-[620px] gap-3 text-left sm:grid-cols-3">
-
-            <StatusItem
-              icon={
-                <CheckCircle2 className="size-[17px]" />
-              }
-              title="Account"
-              value="Ready"
-            />
-
-            <StatusItem
-              icon={
-                <ShieldCheck className="size-[17px]" />
-              }
-              title="Protection"
-              value="Device required"
-            />
-
-            <StatusItem
-              icon={
-                <Cpu className="size-[17px]" />
-              }
-              title="Hardware"
-              value="Not assigned"
-            />
-
-          </div>
-
-        </div>
-
-        <div className="border-t border-[#E2E8E5] bg-[#FAFBFA] px-6 py-4 text-center">
-          <p className="text-[11px] leading-5 text-[#82938C]">
-            Device pairing and assignment will be available from your
-            SmartGuard device management area.
-          </p>
-        </div>
-
-      </div>
-    </section>
-  );
-}
-
-function StatusItem({
-  icon,
-  title,
-  value,
-}: {
-  icon: React.ReactNode;
-  title: string;
-  value: string;
-}) {
-  return (
-    <div className="rounded-[10px] border border-[#E2E8E5] bg-[#F7F9F8] px-4 py-3.5">
-
-      <div className="flex items-center gap-2 text-[#007A58]">
-        {icon}
-
-        <span className="text-[11px] font-semibold text-[#33413C]">
-          {title}
-        </span>
-      </div>
-
-      <p className="mt-2 text-[12px] text-[#66736E]">
-        {value}
-      </p>
+      </section>
 
     </div>
   );
 }
 
-/* ===========================================================
-   DATABASE ERROR STATE
-   =========================================================== */
+/*
+ * ============================================================
+ * ERROR / DATABASE STATE
+ * ============================================================
+ */
 
-function DatabaseState({
+function DashboardMessage({
   title,
   description,
 }: {
@@ -536,66 +480,26 @@ function DatabaseState({
   description: string;
 }) {
   return (
-    <section>
-      <div className="rounded-[14px] border border-[#F1D5A5] bg-white p-8 sm:p-10">
+    <div className="space-y-5">
 
-        <div className="flex size-11 items-center justify-center rounded-[10px] bg-[#FFF7E8] text-[#B26A00]">
-          <AlertTriangle
-            className="size-5"
-            strokeWidth={1.8}
-          />
-        </div>
+      <h1 className="text-2xl font-semibold text-[#17211D]">
+        Dashboard
+      </h1>
 
-        <h1 className="mt-5 text-[22px] font-semibold tracking-[-0.03em] text-[#17211D]">
+      <div className="rounded-xl border border-[#D9E1DE] bg-white p-6">
+
+        <h2 className="font-semibold text-[#17211D]">
           {title}
-        </h1>
+        </h2>
 
-        <p className="mt-2 max-w-2xl text-[14px] leading-6 text-[#66736E]">
-          {description}
-        </p>
-
-        <p className="mt-5 text-[12px] leading-5 text-[#82938C]">
-          Your SmartGuard account remains signed in. This is an
-          application data-access issue rather than an authentication
-          failure.
+        <p className="mt-2 text-sm leading-6 text-[#66736E]">
+          {
+            description
+          }
         </p>
 
       </div>
-    </section>
-  );
-}
 
-/* ===========================================================
-   BROKEN DEVICE ASSIGNMENT
-   =========================================================== */
-
-function BrokenAssignmentState() {
-  return (
-    <section>
-      <div className="rounded-[14px] border border-[#F1D5A5] bg-white p-8 sm:p-10">
-
-        <div className="flex size-11 items-center justify-center rounded-[10px] bg-[#FFF7E8] text-[#B26A00]">
-          <AlertTriangle
-            className="size-5"
-            strokeWidth={1.8}
-          />
-        </div>
-
-        <h1 className="mt-5 text-[22px] font-semibold tracking-[-0.03em] text-[#17211D]">
-          Device assignment needs attention
-        </h1>
-
-        <p className="mt-2 max-w-2xl text-[14px] leading-6 text-[#66736E]">
-          A device assignment exists for this account, but the
-          corresponding SmartGuard device could not be loaded.
-        </p>
-
-        <p className="mt-5 text-[12px] leading-5 text-[#82938C]">
-          This usually indicates a missing device record or a database
-          access-policy issue.
-        </p>
-
-      </div>
-    </section>
+    </div>
   );
 }

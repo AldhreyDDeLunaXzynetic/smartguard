@@ -1,14 +1,34 @@
 "use client";
 
+import type { ReactNode } from "react";
+
+import {
+    useCallback,
+    useEffect,
+    useMemo,
+    useState,
+} from "react";
+
 import {
     Activity,
-    BellRing,
+    AlertTriangle,
+    Bolt,
+    CheckCircle2,
+    ChevronDown,
+    CirclePower,
+    Clock3,
+    Cpu,
     Gauge,
+    MapPin,
+    Plug,
     PlugZap,
-    Power,
+    RefreshCw,
+    Server,
     ShieldCheck,
     Thermometer,
     Wifi,
+    WifiOff,
+    Zap,
 } from "lucide-react";
 
 import {
@@ -22,1700 +42,2734 @@ import {
 } from "recharts";
 
 import {
-    AnimatePresence,
-    motion,
-} from "motion/react";
+    createClient,
+} from "@/lib/supabase/client";
 
-import {
-    useEffect,
-    useMemo,
-    useState,
-} from "react";
+/*
+ * ============================================================
+ * TYPES
+ * ============================================================
+ */
 
-import { createClient } from "@/lib/supabase/client";
-
-/* ============================================================
-   TYPES
-============================================================ */
-
-type Device = {
+export type SmartGuardDevice = {
     id: string;
+
     device_code: string;
+
     name: string;
-    location: string | null;
-    remote_on_allowed: boolean;
-    relay_on: boolean;
-    safety_state: string;
-    trip_reason: string | null;
-    last_seen: string | null;
+
+    location:
+    | string
+    | null;
+
+    remote_on_allowed:
+    boolean;
+
+    rated_current:
+    | number
+    | string
+    | null;
+
+    relay_on:
+    boolean;
+
+    safety_state:
+    string;
+
+    trip_reason:
+    | string
+    | null;
+
+    last_seen:
+    | string
+    | null;
+
+    firmware_version:
+    | string
+    | null;
+
+    created_at?:
+    | string
+    | null;
+
+    updated_at?:
+    | string
+    | null;
 };
 
-type TelemetryRow = {
-    voltage_v: number | string | null;
-    current_a: number | string | null;
-    temp_c: number | string | null;
-    power_w: number | string | null;
-    energy_wh: number | string | null;
-    relay_on: boolean;
-    safety_state: string;
-    uptime_s: number | null;
-    ts: string;
+export type TelemetryRow = {
+    id?:
+    | string
+    | number;
+
+    device_id:
+    string;
+
+    voltage_v?:
+    | number
+    | string
+    | null;
+
+    voltage?:
+    | number
+    | string
+    | null;
+
+    current_a?:
+    | number
+    | string
+    | null;
+
+    current?:
+    | number
+    | string
+    | null;
+
+    power_w?:
+    | number
+    | string
+    | null;
+
+    power?:
+    | number
+    | string
+    | null;
+
+    temperature_c?:
+    | number
+    | string
+    | null;
+
+    temperature?:
+    | number
+    | string
+    | null;
+
+    energy_wh?:
+    | number
+    | string
+    | null;
+
+    energy_kwh?:
+    | number
+    | string
+    | null;
+
+    relay_on?:
+    | boolean
+    | null;
+
+    safety_state?:
+    | string
+    | null;
+
+    uptime_s?:
+    | number
+    | string
+    | null;
+
+    ts:
+    string;
+
+    [key: string]:
+    unknown;
 };
 
-type Props = {
-    device: Device;
-    initialTelemetry: TelemetryRow[];
-    initialActiveAlerts: number;
+type LiveDashboardProps = {
+    initialDevices:
+    SmartGuardDevice[];
+
+    initialSelectedDeviceId:
+    string;
+
+    initialTelemetry:
+    TelemetryRow[];
+
+    initialActiveAlerts:
+    number;
+
+    accountEmail:
+    string;
+
+    accountName:
+    string;
 };
 
-/* ============================================================
-   MAIN COMPONENT
-============================================================ */
+const ONLINE_THRESHOLD_MS =
+    30_000;
 
-export function LiveDashboard({
-    device: initialDevice,
+const FALLBACK_SYNC_MS =
+    5_000;
+
+/*
+ * ============================================================
+ * DASHBOARD
+ * ============================================================
+ */
+
+export default function LiveDashboard({
+    initialDevices,
+    initialSelectedDeviceId,
     initialTelemetry,
     initialActiveAlerts,
-}: Props) {
-    const [device, setDevice] =
-        useState<Device>(initialDevice);
-
-    const [telemetry, setTelemetry] =
-        useState<TelemetryRow[]>(
-            normalizeTelemetry(initialTelemetry)
+    accountEmail,
+    accountName,
+}: LiveDashboardProps) {
+    const supabase =
+        useMemo(
+            () =>
+                createClient(),
+            [],
         );
 
-    const [activeAlerts] =
-        useState(initialActiveAlerts);
+    const [
+        devices,
+        setDevices,
+    ] =
+        useState<
+            SmartGuardDevice[]
+        >(
+            initialDevices,
+        );
 
-    const [realtimeStatus, setRealtimeStatus] =
-        useState("CONNECTING");
+    const [
+        selectedDeviceId,
+        setSelectedDeviceId,
+    ] =
+        useState(
+            initialSelectedDeviceId,
+        );
 
-    const [now, setNow] =
-        useState(Date.now());
+    const [
+        telemetry,
+        setTelemetry,
+    ] =
+        useState<
+            TelemetryRow[]
+        >(
+            initialTelemetry,
+        );
 
-    /* ==========================================================
-       CLOCK
-  
-       Re-evaluates the device heartbeat every second so an old
-       telemetry timestamp automatically changes ONLINE → OFFLINE.
-    ========================================================== */
+    const [
+        activeAlerts,
+        setActiveAlerts,
+    ] =
+        useState(
+            initialActiveAlerts,
+        );
+
+    const [
+        nowMs,
+        setNowMs,
+    ] =
+        useState(0);
+
+    const [
+        realtimeState,
+        setRealtimeState,
+    ] =
+        useState<
+            | "CONNECTING"
+            | "CONNECTED"
+            | "DISCONNECTED"
+        >(
+            "CONNECTING",
+        );
+
+    const [
+        syncing,
+        setSyncing,
+    ] =
+        useState(false);
+
+    /*
+     * =========================================================
+     * SELECTED DEVICE
+     * =========================================================
+     */
+
+    const selectedDevice =
+        useMemo(
+            () =>
+                devices.find(
+                    (
+                        device,
+                    ) =>
+                        device.id ===
+                        selectedDeviceId,
+                ) ??
+                devices[0] ??
+                null,
+            [
+                devices,
+                selectedDeviceId,
+            ],
+        );
+
+    /*
+     * =========================================================
+     * CLOCK
+     * =========================================================
+     */
 
     useEffect(() => {
-        const timer = window.setInterval(() => {
-            setNow(Date.now());
-        }, 1000);
+        setNowMs(
+            Date.now(),
+        );
+
+        const timer =
+            window.setInterval(
+                () => {
+                    setNowMs(
+                        Date.now(),
+                    );
+                },
+                1000,
+            );
 
         return () => {
-            window.clearInterval(timer);
+            window.clearInterval(
+                timer,
+            );
         };
     }, []);
 
-    /* ==========================================================
-       SUPABASE REALTIME
-    ========================================================== */
+    /*
+     * =========================================================
+     * TELEMETRY LOADER
+     * =========================================================
+     */
+
+    const loadSelectedTelemetry =
+        useCallback(
+            async (
+                deviceId:
+                    string,
+            ) => {
+                const {
+                    data,
+                    error,
+                } =
+                    await supabase
+                        .from(
+                            "telemetry",
+                        )
+                        .select(
+                            "*",
+                        )
+                        .eq(
+                            "device_id",
+                            deviceId,
+                        )
+                        .order(
+                            "ts",
+                            {
+                                ascending:
+                                    false,
+                            },
+                        )
+                        .limit(
+                            60,
+                        );
+
+                if (
+                    error
+                ) {
+                    console.warn(
+                        "SmartGuard telemetry sync:",
+                        error,
+                    );
+
+                    return;
+                }
+
+                const rows =
+                    (
+                        (
+                            data ??
+                            []
+                        ) as unknown as TelemetryRow[]
+                    ).reverse();
+
+                setTelemetry(
+                    rows,
+                );
+            },
+            [
+                supabase,
+            ],
+        );
+
+    /*
+     * =========================================================
+     * DEVICE REFRESH
+     * =========================================================
+     */
+
+    const loadDevices =
+        useCallback(
+            async () => {
+                const ids =
+                    devices.map(
+                        (
+                            device,
+                        ) =>
+                            device.id,
+                    );
+
+                if (
+                    ids.length ===
+                    0
+                ) {
+                    return;
+                }
+
+                const {
+                    data,
+                    error,
+                } =
+                    await supabase
+                        .from(
+                            "devices",
+                        )
+                        .select(
+                            `
+                            id,
+                            device_code,
+                            name,
+                            location,
+                            remote_on_allowed,
+                            rated_current,
+                            relay_on,
+                            safety_state,
+                            trip_reason,
+                            last_seen,
+                            firmware_version,
+                            created_at,
+                            updated_at
+                            `,
+                        )
+                        .in(
+                            "id",
+                            ids,
+                        )
+                        .order(
+                            "created_at",
+                            {
+                                ascending:
+                                    true,
+                            },
+                        );
+
+                if (
+                    error
+                ) {
+                    console.warn(
+                        "SmartGuard device sync:",
+                        error,
+                    );
+
+                    return;
+                }
+
+                setDevices(
+                    (
+                        data ??
+                        []
+                    ) as unknown as SmartGuardDevice[],
+                );
+            },
+            [
+                devices,
+                supabase,
+            ],
+        );
+
+    /*
+     * =========================================================
+     * ALERT COUNT
+     * =========================================================
+     */
+
+    const loadActiveAlerts =
+        useCallback(
+            async () => {
+                const ids =
+                    devices.map(
+                        (
+                            device,
+                        ) =>
+                            device.id,
+                    );
+
+                if (
+                    ids.length ===
+                    0
+                ) {
+                    setActiveAlerts(
+                        0,
+                    );
+
+                    return;
+                }
+
+                const {
+                    count,
+                    error,
+                } =
+                    await supabase
+                        .from(
+                            "alerts",
+                        )
+                        .select(
+                            "id",
+                            {
+                                count:
+                                    "exact",
+
+                                head:
+                                    true,
+                            },
+                        )
+                        .in(
+                            "device_id",
+                            ids,
+                        )
+                        .is(
+                            "acknowledged_at",
+                            null,
+                        )
+                        .in(
+                            "severity",
+                            [
+                                "WARNING",
+                                "CRITICAL",
+                            ],
+                        );
+
+                if (
+                    error
+                ) {
+                    console.warn(
+                        "SmartGuard alert sync:",
+                        error,
+                    );
+
+                    return;
+                }
+
+                setActiveAlerts(
+                    count ??
+                    0,
+                );
+            },
+            [
+                devices,
+                supabase,
+            ],
+        );
+
+    /*
+     * =========================================================
+     * FULL SYNC
+     * =========================================================
+     */
+
+    const syncDashboard =
+        useCallback(
+            async () => {
+                if (
+                    !selectedDeviceId
+                ) {
+                    return;
+                }
+
+                setSyncing(
+                    true,
+                );
+
+                try {
+                    await Promise.all(
+                        [
+                            loadSelectedTelemetry(
+                                selectedDeviceId,
+                            ),
+
+                            loadDevices(),
+
+                            loadActiveAlerts(),
+                        ],
+                    );
+                } finally {
+                    setSyncing(
+                        false,
+                    );
+                }
+            },
+            [
+                selectedDeviceId,
+                loadSelectedTelemetry,
+                loadDevices,
+                loadActiveAlerts,
+            ],
+        );
+
+    /*
+     * =========================================================
+     * DEVICE SWITCHING
+     * =========================================================
+     */
+
+    function handleDeviceChange(
+        deviceId:
+            string,
+    ) {
+        setSelectedDeviceId(
+            deviceId,
+        );
+
+        setTelemetry(
+            [],
+        );
+    }
 
     useEffect(() => {
-        const supabase = createClient();
+        if (
+            !selectedDeviceId
+        ) {
+            return;
+        }
 
-        let cancelled = false;
+        void loadSelectedTelemetry(
+            selectedDeviceId,
+        );
+    }, [
+        selectedDeviceId,
+        loadSelectedTelemetry,
+    ]);
 
-        let channel:
-            | ReturnType<typeof supabase.channel>
-            | null = null;
+    /*
+     * =========================================================
+     * REALTIME
+     * =========================================================
+     */
+
+    useEffect(() => {
+        if (
+            !selectedDeviceId
+        ) {
+            return;
+        }
+
+        let cancelled =
+            false;
+
+        const channel =
+            supabase.channel(
+                `smartguard-dashboard-${selectedDeviceId}`,
+            );
 
         async function startRealtime() {
-            setRealtimeStatus(
-                "AUTHENTICATING"
+            setRealtimeState(
+                "CONNECTING",
             );
 
             const {
-                data: { session },
-                error: sessionError,
+                data: {
+                    session,
+                },
             } =
                 await supabase.auth.getSession();
 
-            if (cancelled) {
-                return;
+            if (
+                session?.access_token
+            ) {
+                supabase.realtime.setAuth(
+                    session.access_token,
+                );
             }
 
             if (
-                sessionError ||
-                !session?.access_token
+                cancelled
             ) {
-                console.warn(
-                    "[SmartGuard] Realtime authentication unavailable:",
-                    sessionError
-                );
-
-                setRealtimeStatus(
-                    "AUTH_MISSING"
-                );
-
                 return;
             }
 
-            /*
-             * Give Supabase Realtime the authenticated
-             * user's JWT so RLS works for Postgres Changes.
-             */
-            try {
-                await supabase.realtime.setAuth(
-                    session.access_token
-                );
-            } catch (error) {
-                console.warn(
-                    "[SmartGuard] Unable to authenticate Realtime:",
-                    error
-                );
+            channel
+                .on(
+                    "postgres_changes",
+                    {
+                        event:
+                            "INSERT",
 
-                setRealtimeStatus(
-                    "AUTH_MISSING"
-                );
+                        schema:
+                            "public",
 
-                return;
-            }
+                        table:
+                            "telemetry",
 
-            if (cancelled) {
-                return;
-            }
+                        filter:
+                            `device_id=eq.${selectedDeviceId}`,
+                    },
+                    (
+                        payload,
+                    ) => {
+                        const row =
+                            payload.new as unknown as TelemetryRow;
 
-            setRealtimeStatus(
-                "CONNECTING"
-            );
+                        setTelemetry(
+                            (
+                                current,
+                            ) => {
+                                const next =
+                                    [
+                                        ...current,
+                                        row,
+                                    ];
 
-            channel = supabase
-                .channel(
-                    `smartguard-device-${device.id}`
+                                return next.slice(
+                                    -60,
+                                );
+                            },
+                        );
+
+                        setDevices(
+                            (
+                                current,
+                            ) =>
+                                current.map(
+                                    (
+                                        device,
+                                    ) =>
+                                        device.id ===
+                                            selectedDeviceId
+                                            ? {
+                                                ...device,
+
+                                                last_seen:
+                                                    row.ts ??
+                                                    device.last_seen,
+
+                                                relay_on:
+                                                    typeof row.relay_on ===
+                                                        "boolean"
+                                                        ? row.relay_on
+                                                        : device.relay_on,
+
+                                                safety_state:
+                                                    typeof row.safety_state ===
+                                                        "string"
+                                                        ? row.safety_state
+                                                        : device.safety_state,
+                                            }
+                                            : device,
+                                ),
+                        );
+                    },
                 )
-
-                /* ----------------------------------------------------
-                   TELEMETRY INSERT
-                ---------------------------------------------------- */
 
                 .on(
                     "postgres_changes",
                     {
-                        event: "INSERT",
-                        schema: "public",
-                        table: "telemetry",
-                        filter: `device_id=eq.${device.id}`,
+                        event:
+                            "UPDATE",
+
+                        schema:
+                            "public",
+
+                        table:
+                            "devices",
+
+                        filter:
+                            `id=eq.${selectedDeviceId}`,
                     },
-                    (payload) => {
-                        console.log(
-                            "[SmartGuard] Realtime telemetry received",
-                            payload.new
-                        );
-
-                        const next =
-                            normalizeTelemetryRow(
-                                payload.new as TelemetryRow
-                            );
-
-                        applyTelemetry(
-                            next,
-                            setTelemetry,
-                            setDevice
-                        );
-
-                        setNow(Date.now());
-                    }
-                )
-
-                /* ----------------------------------------------------
-                   DEVICE UPDATE
-                ---------------------------------------------------- */
-
-                .on(
-                    "postgres_changes",
-                    {
-                        event: "UPDATE",
-                        schema: "public",
-                        table: "devices",
-                        filter: `id=eq.${device.id}`,
-                    },
-                    (payload) => {
-                        console.log(
-                            "[SmartGuard] Device state updated",
-                            payload.new
-                        );
-
+                    (
+                        payload,
+                    ) => {
                         const updated =
-                            payload.new as Device;
+                            payload.new as unknown as SmartGuardDevice;
 
-                        setDevice((current) => ({
-                            ...current,
-                            ...updated,
-                        }));
-
-                        setNow(Date.now());
-                    }
+                        setDevices(
+                            (
+                                current,
+                            ) =>
+                                current.map(
+                                    (
+                                        device,
+                                    ) =>
+                                        device.id ===
+                                            updated.id
+                                            ? {
+                                                ...device,
+                                                ...updated,
+                                            }
+                                            : device,
+                                ),
+                        );
+                    },
                 )
 
-                /* ----------------------------------------------------
-                   CONNECTION STATUS
-                ---------------------------------------------------- */
+                .on(
+                    "postgres_changes",
+                    {
+                        event:
+                            "*",
+
+                        schema:
+                            "public",
+
+                        table:
+                            "alerts",
+                    },
+                    () => {
+                        void loadActiveAlerts();
+                    },
+                )
 
                 .subscribe(
                     (
                         status,
-                        error
                     ) => {
-                        console.log(
-                            "[SmartGuard Realtime]",
-                            status
-                        );
-
-                        setRealtimeStatus(
-                            status
-                        );
-
-                        /*
-                         * IMPORTANT:
-                         *
-                         * Do not use console.error here.
-                         *
-                         * Next.js development mode can display a large red
-                         * overlay for recoverable WebSocket transport
-                         * interruptions.
-                         */
-                        if (
-                            status ===
-                            "CHANNEL_ERROR" ||
-                            status ===
-                            "TIMED_OUT"
-                        ) {
-                            console.warn(
-                                "[SmartGuard] Realtime transport temporarily unavailable. Fallback synchronization remains active.",
-                                error
-                            );
-                        }
-
                         if (
                             status ===
                             "SUBSCRIBED"
                         ) {
-                            console.log(
-                                "[SmartGuard] Realtime connected."
+                            setRealtimeState(
+                                "CONNECTED",
+                            );
+
+                            return;
+                        }
+
+                        if (
+                            status ===
+                            "CHANNEL_ERROR" ||
+                            status ===
+                            "TIMED_OUT" ||
+                            status ===
+                            "CLOSED"
+                        ) {
+                            setRealtimeState(
+                                "DISCONNECTED",
                             );
                         }
-                    }
+                    },
                 );
         }
 
         void startRealtime();
 
         return () => {
-            cancelled = true;
+            cancelled =
+                true;
 
-            if (channel) {
-                void supabase.removeChannel(
-                    channel
-                );
-            }
+            void supabase.removeChannel(
+                channel,
+            );
         };
-    }, [device.id]);
+    }, [
+        selectedDeviceId,
+        supabase,
+        loadActiveAlerts,
+    ]);
 
-    /* ==========================================================
-       FALLBACK DATABASE SYNCHRONIZATION
-  
-       Realtime remains the primary mechanism.
-  
-       Every 5 seconds we also check the latest telemetry/device
-       record.
-  
-       This means a temporary WebSocket failure does not make the
-       SmartGuard dashboard unusable.
-    ========================================================== */
+    /*
+     * =========================================================
+     * FALLBACK POLLING
+     * =========================================================
+     */
 
     useEffect(() => {
-        const supabase = createClient();
-
-        let cancelled = false;
-        let running = false;
-
-        async function fallbackSync() {
-            /*
-             * Prevent overlapping requests.
-             */
-            if (
-                cancelled ||
-                running
-            ) {
-                return;
-            }
-
-            running = true;
-
-            try {
-                /* ----------------------------------------
-                   Latest telemetry
-                ---------------------------------------- */
-
-                const {
-                    data: latestTelemetry,
-                    error: telemetryError,
-                } = await supabase
-                    .from("telemetry")
-                    .select(`
-            voltage_v,
-            current_a,
-            temp_c,
-            power_w,
-            energy_wh,
-            relay_on,
-            safety_state,
-            uptime_s,
-            ts
-          `)
-                    .eq(
-                        "device_id",
-                        device.id
-                    )
-                    .order("ts", {
-                        ascending: false,
-                    })
-                    .limit(1)
-                    .maybeSingle();
-
-                if (
-                    telemetryError
-                ) {
-                    console.warn(
-                        "[SmartGuard] Fallback telemetry synchronization failed:",
-                        telemetryError
-                    );
-                }
-
-                if (
-                    !cancelled &&
-                    latestTelemetry
-                ) {
-                    const next =
-                        normalizeTelemetryRow(
-                            latestTelemetry as TelemetryRow
-                        );
-
-                    applyTelemetry(
-                        next,
-                        setTelemetry,
-                        setDevice
-                    );
-
-                    setNow(Date.now());
-                }
-
-                /* ----------------------------------------
-                   Latest device state
-                ---------------------------------------- */
-
-                const {
-                    data: latestDevice,
-                    error: deviceError,
-                } = await supabase
-                    .from("devices")
-                    .select(`
-            id,
-            device_code,
-            name,
-            location,
-            remote_on_allowed,
-            relay_on,
-            safety_state,
-            trip_reason,
-            last_seen
-          `)
-                    .eq(
-                        "id",
-                        device.id
-                    )
-                    .maybeSingle();
-
-                if (
-                    deviceError
-                ) {
-                    console.warn(
-                        "[SmartGuard] Fallback device synchronization failed:",
-                        deviceError
-                    );
-                }
-
-                if (
-                    !cancelled &&
-                    latestDevice
-                ) {
-                    setDevice(
-                        (current) => ({
-                            ...current,
-                            ...(latestDevice as Device),
-                        })
-                    );
-                }
-            } catch (error) {
-                console.warn(
-                    "[SmartGuard] Temporary fallback synchronization problem:",
-                    error
-                );
-            } finally {
-                running = false;
-            }
-        }
-
-        /*
-         * Run once shortly after component starts.
-         */
-        const initialTimer =
-            window.setTimeout(() => {
-                void fallbackSync();
-            }, 1000);
-
-        /*
-         * Continue every 5 seconds.
-         */
-        const interval =
-            window.setInterval(() => {
-                void fallbackSync();
-            }, 5000);
+        const timer =
+            window.setInterval(
+                () => {
+                    void syncDashboard();
+                },
+                FALLBACK_SYNC_MS,
+            );
 
         return () => {
-            cancelled = true;
-
-            window.clearTimeout(
-                initialTimer
-            );
-
             window.clearInterval(
-                interval
+                timer,
             );
         };
-    }, [device.id]);
+    }, [
+        syncDashboard,
+    ]);
 
-    /* ==========================================================
-       CURRENT TELEMETRY
-    ========================================================== */
+    /*
+     * =========================================================
+     * CURRENT DATA
+     * =========================================================
+     */
 
-    const latest =
-        telemetry.length > 0
+    const latestTelemetry =
+        telemetry.length >
+            0
             ? telemetry[
-            telemetry.length - 1
+            telemetry.length -
+            1
             ]
             : null;
 
+    const voltage =
+        getNumber(
+            latestTelemetry,
+            [
+                "voltage_v",
+                "voltage",
+            ],
+        );
+
+    const current =
+        getNumber(
+            latestTelemetry,
+            [
+                "current_a",
+                "current",
+            ],
+        );
+
+    const power =
+        getNumber(
+            latestTelemetry,
+            [
+                "power_w",
+                "power",
+            ],
+        );
+
+    const temperature =
+        getNumber(
+            latestTelemetry,
+            [
+                "temperature_c",
+                "temperature",
+            ],
+        );
+
+    const energyWh =
+        getEnergyWh(
+            latestTelemetry,
+        );
+
     /*
-     * Telemetry itself acts as heartbeat.
-     *
-     * If no telemetry exists, device.last_seen is fallback.
+     * =========================================================
+     * ONLINE STATE
+     * =========================================================
      */
-    const heartbeatTimestamp =
-        latest?.ts ??
-        device.last_seen;
 
-    /* ==========================================================
-       ONLINE / OFFLINE
-    ========================================================== */
+    const latestHeartbeat =
+        getLatestHeartbeat(
+            selectedDevice,
+            latestTelemetry,
+        );
 
-    const isOnline =
-        useMemo(() => {
-            if (
-                !heartbeatTimestamp
-            ) {
-                return false;
-            }
+    const selectedOnline =
+        nowMs > 0 &&
+        latestHeartbeat >
+        0 &&
+        nowMs -
+        latestHeartbeat <=
+        ONLINE_THRESHOLD_MS;
 
-            const lastSeen =
-                new Date(
-                    heartbeatTimestamp
-                ).getTime();
+    const onlineDeviceCount =
+        nowMs > 0
+            ? devices.filter(
+                (
+                    device,
+                ) => {
+                    const timestamp =
+                        parseTimestamp(
+                            device.last_seen,
+                        );
 
-            if (
-                Number.isNaN(
-                    lastSeen
-                )
-            ) {
-                return false;
-            }
+                    return (
+                        timestamp >
+                        0 &&
+                        nowMs -
+                        timestamp <=
+                        ONLINE_THRESHOLD_MS
+                    );
+                },
+            ).length
+            : 0;
 
-            /*
-             * Development threshold:
-             * 30 seconds without telemetry = OFFLINE.
-             */
-            return (
-                now -
-                lastSeen <
-                30_000
-            );
-        }, [
-            heartbeatTimestamp,
-            now,
-        ]);
-
-    /* ==========================================================
-       SAFETY DISPLAY STATE
-    ========================================================== */
-
-    const visibleSafetyState =
-        !isOnline
-            ? "OFFLINE"
-            : latest?.safety_state ??
-            device.safety_state ??
-            "OFFLINE";
-
-    /* ==========================================================
-       CHART DATA
-    ========================================================== */
+    /*
+     * =========================================================
+     * CHART
+     * =========================================================
+     */
 
     const chartData =
         telemetry.map(
-            (row) => ({
+            (
+                row,
+            ) => ({
                 time:
                     formatChartTime(
-                        row.ts
+                        row.ts,
                     ),
 
                 power:
-                    row.power_w != null
-                        ? Number(
-                            row.power_w
-                        )
-                        : 0,
-
-                voltage:
-                    row.voltage_v != null
-                        ? Number(
-                            row.voltage_v
-                        )
-                        : 0,
-
-                current:
-                    row.current_a != null
-                        ? Number(
-                            row.current_a
-                        )
-                        : 0,
-
-                temperature:
-                    row.temp_c != null
-                        ? Number(
-                            row.temp_c
-                        )
-                        : 0,
-            })
+                    getNumber(
+                        row,
+                        [
+                            "power_w",
+                            "power",
+                        ],
+                    ),
+            }),
         );
 
-    const lastUpdated =
-        latest?.ts ??
-        device.last_seen;
+    if (
+        !selectedDevice
+    ) {
+        return (
+            <div className="rounded-[14px] border border-[#D9E1DE] bg-white p-8 text-center">
+                No SmartGuard device is available.
+            </div>
+        );
+    }
 
-    const realtimeConnected =
-        realtimeStatus ===
-        "SUBSCRIBED";
+    const displaySafetyState =
+        selectedOnline
+            ? selectedDevice.safety_state ||
+            "UNKNOWN"
+            : "OFFLINE";
 
-    /* ==========================================================
-       UI
-    ========================================================== */
+    const safetyTone =
+        getSafetyTone(
+            displaySafetyState,
+        );
+
+    /*
+     * =========================================================
+     * UI
+     * =========================================================
+     */
 
     return (
-        <>
-            {/* =====================================================
-          PAGE HEADING
-      ===================================================== */}
+        <div className="space-y-6 pb-8">
 
-            <div className="flex flex-col justify-between gap-4 md:flex-row md:items-end">
-                <div>
-                    <p className="text-sm font-bold text-emerald-600">
-                        System Overview
-                    </p>
+            {/* ==================================================
+                PAGE HEADER
+            ================================================== */}
 
-                    <h1 className="mt-1 text-3xl font-bold tracking-tight text-slate-950">
-                        SmartGuard Dashboard
-                    </h1>
+            <header className="rounded-[16px] border border-[#D9E1DE] bg-white px-5 py-5 sm:px-6 lg:px-7">
 
-                    <p className="mt-2 text-sm text-slate-500">
-                        Live monitoring and
-                        electrical safety control.
-                    </p>
-                </div>
+                <div className="flex flex-col gap-5 xl:flex-row xl:items-center xl:justify-between">
 
-                <SystemStatus
-                    online={isOnline}
-                    lastSeen={
-                        lastUpdated
-                    }
-                />
-            </div>
+                    <div className="min-w-0">
 
-            {/* =====================================================
-          TOP STATUS CARDS
-      ===================================================== */}
+                        <div className="mb-2 flex flex-wrap items-center gap-2">
 
-            <section className="mt-8 grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
-                <StatusCard
-                    label="Devices"
-                    value="1"
-                    helper="Assigned device"
-                    icon={
-                        <PlugZap className="h-5 w-5" />
-                    }
-                />
+                            <span className="inline-flex items-center gap-1.5 rounded-full bg-[#ECFDF7] px-2.5 py-1 text-[10px] font-semibold uppercase tracking-[0.1em] text-[#007A58]">
+                                <ShieldCheck className="size-3.5" />
 
-                <StatusCard
-                    label="Online"
-                    value={
-                        isOnline
-                            ? "1"
-                            : "0"
-                    }
-                    helper={
-                        isOnline
-                            ? "Receiving telemetry"
-                            : "No recent telemetry"
-                    }
-                    icon={
-                        <Wifi className="h-5 w-5" />
-                    }
-                />
+                                System Overview
+                            </span>
 
-                <StatusCard
-                    label="Live Power"
-                    value={formatReading(
-                        latest?.power_w,
-                        "W",
-                        1
-                    )}
-                    helper={
-                        lastUpdated
-                            ? `Updated ${formatLastSeen(
-                                lastUpdated,
-                                now
-                            )}`
-                            : "Waiting for telemetry"
-                    }
-                    icon={
-                        <Power className="h-5 w-5" />
-                    }
-                />
-
-                <StatusCard
-                    label="Active Alerts"
-                    value={String(
-                        activeAlerts
-                    )}
-                    helper={
-                        activeAlerts === 0
-                            ? "No active faults"
-                            : "Requires attention"
-                    }
-                    icon={
-                        <BellRing className="h-5 w-5" />
-                    }
-                />
-            </section>
-
-            {/* =====================================================
-          MAIN GRID
-      ===================================================== */}
-
-            <section className="mt-6 grid gap-6 xl:grid-cols-[1.4fr_0.6fr]">
-                {/* ===================================================
-            LEFT PANEL
-        =================================================== */}
-
-                <div className="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm">
-                    <div className="flex flex-wrap items-center justify-between gap-4">
-                        <div>
-                            <h2 className="font-bold text-slate-950">
-                                Live Electrical Status
-                            </h2>
-
-                            <p className="mt-1 text-sm text-slate-500">
-                                {device.device_code}
-                                {" · "}
-                                {device.name}
-                            </p>
-                        </div>
-
-                        <SafetyBadge
-                            state={
-                                visibleSafetyState
-                            }
-                        />
-                    </div>
-
-                    {/* ===============================================
-              MEASUREMENTS
-          =============================================== */}
-
-                    <div className="mt-6 grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
-                        <Measurement
-                            icon={
-                                <Gauge className="h-5 w-5" />
-                            }
-                            label="Voltage"
-                            value={formatReading(
-                                latest?.voltage_v,
-                                "V",
-                                1
-                            )}
-                        />
-
-                        <Measurement
-                            icon={
-                                <Activity className="h-5 w-5" />
-                            }
-                            label="Current"
-                            value={formatReading(
-                                latest?.current_a,
-                                "A",
-                                2
-                            )}
-                        />
-
-                        <Measurement
-                            icon={
-                                <Power className="h-5 w-5" />
-                            }
-                            label="Power"
-                            value={formatReading(
-                                latest?.power_w,
-                                "W",
-                                1
-                            )}
-                        />
-
-                        <Measurement
-                            icon={
-                                <Thermometer className="h-5 w-5" />
-                            }
-                            label="Temperature"
-                            value={formatReading(
-                                latest?.temp_c,
-                                "°C",
-                                1
-                            )}
-                        />
-                    </div>
-
-                    {/* ===============================================
-              LIVE POWER CHART
-          =============================================== */}
-
-                    <div className="mt-6 rounded-2xl border border-slate-200 bg-white p-4 sm:p-5">
-                        <div className="mb-5 flex flex-wrap items-center justify-between gap-3">
-                            <div>
-                                <h3 className="text-sm font-bold text-slate-900">
-                                    Live Power
-                                </h3>
-
-                                <p className="mt-1 text-xs text-slate-400">
-                                    Latest 60 telemetry
-                                    samples
-                                </p>
-                            </div>
-
-                            <RealtimeIndicator
-                                status={
-                                    realtimeStatus
-                                }
-                                online={
-                                    isOnline
+                            <ConnectionBadge
+                                connected={
+                                    realtimeState ===
+                                    "CONNECTED"
                                 }
                             />
+
                         </div>
 
-                        {chartData.length >
-                            1 ? (
-                            <div className="h-72 w-full">
-                                <ResponsiveContainer
-                                    width="100%"
-                                    height="100%"
-                                >
-                                    <AreaChart
-                                        data={
-                                            chartData
-                                        }
-                                        margin={{
-                                            top: 8,
-                                            right: 8,
-                                            left: -20,
-                                            bottom: 0,
-                                        }}
-                                    >
-                                        <defs>
-                                            <linearGradient
-                                                id="powerGradient"
-                                                x1="0"
-                                                y1="0"
-                                                x2="0"
-                                                y2="1"
-                                            >
-                                                <stop
-                                                    offset="5%"
-                                                    stopColor="#10b981"
-                                                    stopOpacity={
-                                                        0.25
-                                                    }
-                                                />
+                        <h1 className="text-[26px] font-semibold tracking-[-0.035em] text-[#17211D] sm:text-[30px]">
 
-                                                <stop
-                                                    offset="95%"
-                                                    stopColor="#10b981"
-                                                    stopOpacity={
-                                                        0
-                                                    }
-                                                />
-                                            </linearGradient>
-                                        </defs>
+                            {accountName
+                                ? `Welcome back, ${getFirstName(
+                                    accountName,
+                                )}`
+                                : "SmartGuard Dashboard"}
 
-                                        <CartesianGrid
-                                            strokeDasharray="3 3"
-                                            stroke="#e2e8f0"
-                                            vertical={
-                                                false
-                                            }
-                                        />
+                        </h1>
 
-                                        <XAxis
-                                            dataKey="time"
-                                            tick={{
-                                                fontSize: 11,
-                                                fill:
-                                                    "#94a3b8",
-                                            }}
-                                            tickLine={
-                                                false
-                                            }
-                                            axisLine={
-                                                false
-                                            }
-                                            minTickGap={
-                                                24
-                                            }
-                                        />
+                        <p className="mt-2 max-w-2xl text-[13px] leading-6 text-[#66736E]">
+                            Monitor your connected SmartGuard devices, electrical measurements and protection status.
+                        </p>
 
-                                        <YAxis
-                                            tick={{
-                                                fontSize: 11,
-                                                fill:
-                                                    "#94a3b8",
-                                            }}
-                                            tickLine={
-                                                false
-                                            }
-                                            axisLine={
-                                                false
-                                            }
-                                            width={58}
-                                            unit=" W"
-                                        />
-
-                                        <Tooltip
-                                            contentStyle={{
-                                                borderRadius:
-                                                    "12px",
-                                                border:
-                                                    "1px solid #e2e8f0",
-                                                boxShadow:
-                                                    "0 10px 30px rgba(15,23,42,0.08)",
-                                            }}
-                                            formatter={(
-                                                value
-                                            ) => [
-                                                    `${Number(
-                                                        value
-                                                    ).toFixed(
-                                                        1
-                                                    )} W`,
-                                                    "Power",
-                                                ]}
-                                        />
-
-                                        <Area
-                                            type="monotone"
-                                            dataKey="power"
-                                            stroke="#10b981"
-                                            strokeWidth={
-                                                2.5
-                                            }
-                                            fill="url(#powerGradient)"
-                                            isAnimationActive
-                                            animationDuration={
-                                                350
-                                            }
-                                        />
-                                    </AreaChart>
-                                </ResponsiveContainer>
-                            </div>
-                        ) : (
-                            <div className="flex h-72 items-center justify-center rounded-xl bg-slate-50">
-                                <div className="text-center">
-                                    <Activity className="mx-auto h-8 w-8 text-slate-300" />
-
-                                    <p className="mt-3 text-sm font-semibold text-slate-600">
-                                        Waiting for more
-                                        telemetry
-                                    </p>
-
-                                    <p className="mt-1 text-xs text-slate-400">
-                                        Two or more samples
-                                        are required for the
-                                        chart.
-                                    </p>
-                                </div>
-                            </div>
-                        )}
                     </div>
+
+                    <div className="flex flex-col gap-3 sm:flex-row sm:items-end">
+
+                        {/* DEVICE SELECTOR */}
+
+                        <div className="min-w-0 sm:min-w-[280px]">
+
+                            <label
+                                htmlFor="dashboard-device"
+                                className="mb-1.5 block text-[10px] font-semibold uppercase tracking-[0.1em] text-[#82938C]"
+                            >
+                                Active device
+                            </label>
+
+                            <div className="relative">
+
+                                <select
+                                    id="dashboard-device"
+                                    value={
+                                        selectedDeviceId
+                                    }
+                                    onChange={(
+                                        event,
+                                    ) =>
+                                        handleDeviceChange(
+                                            event
+                                                .target
+                                                .value,
+                                        )
+                                    }
+                                    className="h-[44px] w-full appearance-none rounded-[9px] border border-[#D9E1DE] bg-[#F9FBFA] pl-3.5 pr-10 text-[13px] font-medium text-[#17211D] outline-none transition hover:border-[#B8C3BF] focus:border-[#007A58] focus:ring-4 focus:ring-[#007A58]/10"
+                                >
+                                    {devices.map(
+                                        (
+                                            device,
+                                        ) => (
+                                            <option
+                                                key={
+                                                    device.id
+                                                }
+                                                value={
+                                                    device.id
+                                                }
+                                            >
+                                                {
+                                                    device.device_code
+                                                }{" "}
+                                                —{" "}
+                                                {
+                                                    device.name
+                                                }
+                                            </option>
+                                        ),
+                                    )}
+                                </select>
+
+                                <ChevronDown className="pointer-events-none absolute right-3.5 top-1/2 size-4 -translate-y-1/2 text-[#66736E]" />
+
+                            </div>
+
+                        </div>
+
+                        <button
+                            type="button"
+                            onClick={() =>
+                                void syncDashboard()
+                            }
+                            disabled={
+                                syncing
+                            }
+                            className="flex h-[44px] items-center justify-center gap-2 rounded-[9px] border border-[#D9E1DE] bg-white px-4 text-[12px] font-semibold text-[#33413C] transition hover:bg-[#F2F5F4] disabled:cursor-not-allowed disabled:opacity-50"
+                        >
+                            <RefreshCw
+                                className={`size-4 ${syncing
+                                        ? "animate-spin"
+                                        : ""
+                                    }`}
+                            />
+
+                            Refresh
+                        </button>
+
+                    </div>
+
                 </div>
 
-                {/* ===================================================
-            RIGHT SAFETY PANEL
-        =================================================== */}
+            </header>
 
-                <div className="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm">
-                    <h2 className="font-bold text-slate-950">
-                        Safety Status
-                    </h2>
+            {/* ==================================================
+                TOP SUMMARY
+            ================================================== */}
 
-                    <p className="mt-1 text-sm text-slate-500">
-                        Current local protection
-                        state
-                    </p>
+            <section className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
 
-                    <div className="flex min-h-80 items-center justify-center">
-                        <AnimatePresence mode="wait">
-                            <motion.div
-                                key={
-                                    visibleSafetyState
-                                }
-                                initial={{
-                                    opacity: 0,
-                                    scale: 0.96,
-                                }}
-                                animate={{
-                                    opacity: 1,
-                                    scale: 1,
-                                }}
-                                exit={{
-                                    opacity: 0,
-                                    scale: 0.96,
-                                }}
-                                transition={{
-                                    duration: 0.2,
-                                }}
-                            >
-                                <SafetyState
-                                    state={
-                                        visibleSafetyState
+                <SummaryCard
+                    icon={
+                        <PlugZap className="size-[19px]" />
+                    }
+                    label="Total Devices"
+                    value={
+                        String(
+                            devices.length,
+                        )
+                    }
+                    description="Assigned to your account"
+                    tone="green"
+                />
+
+                <SummaryCard
+                    icon={
+                        selectedOnline ? (
+                            <Wifi className="size-[19px]" />
+                        ) : (
+                            <WifiOff className="size-[19px]" />
+                        )
+                    }
+                    label="Online Devices"
+                    value={
+                        String(
+                            onlineDeviceCount,
+                        )
+                    }
+                    description={`${devices.length - onlineDeviceCount} currently offline`}
+                    tone={
+                        onlineDeviceCount >
+                            0
+                            ? "green"
+                            : "neutral"
+                    }
+                />
+
+                <SummaryCard
+                    icon={
+                        <AlertTriangle className="size-[19px]" />
+                    }
+                    label="Active Alerts"
+                    value={
+                        String(
+                            activeAlerts,
+                        )
+                    }
+                    description={
+                        activeAlerts >
+                            0
+                            ? "Requires attention"
+                            : "No active warnings"
+                    }
+                    tone={
+                        activeAlerts >
+                            0
+                            ? "amber"
+                            : "green"
+                    }
+                />
+
+                <SummaryCard
+                    icon={
+                        <ShieldCheck className="size-[19px]" />
+                    }
+                    label="Protection State"
+                    value={
+                        displaySafetyState
+                    }
+                    description={
+                        selectedDevice.device_code
+                    }
+                    tone={
+                        safetyTone
+                    }
+                    compactValue
+                />
+
+            </section>
+
+            {/* ==================================================
+                SELECTED DEVICE OVERVIEW
+            ================================================== */}
+
+            <section className="overflow-hidden rounded-[16px] border border-[#D9E1DE] bg-white">
+
+                <div className="flex flex-col gap-5 border-b border-[#E6ECE9] px-5 py-5 sm:px-6 lg:flex-row lg:items-center lg:justify-between">
+
+                    <div className="flex min-w-0 items-start gap-4">
+
+                        <div className="flex size-11 shrink-0 items-center justify-center rounded-[11px] bg-[#ECFDF7] text-[#007A58]">
+                            <Plug className="size-5" />
+                        </div>
+
+                        <div className="min-w-0">
+
+                            <div className="flex flex-wrap items-center gap-2">
+
+                                <h2 className="truncate text-[17px] font-semibold text-[#17211D]">
+                                    {
+                                        selectedDevice.name
+                                    }
+                                </h2>
+
+                                <StatusBadge
+                                    online={
+                                        selectedOnline
                                     }
                                 />
-                            </motion.div>
-                        </AnimatePresence>
+
+                            </div>
+
+                            <p className="mt-1 font-mono text-[11px] font-medium text-[#66736E]">
+                                {
+                                    selectedDevice.device_code
+                                }
+                            </p>
+
+                        </div>
+
                     </div>
 
-                    <div className="border-t border-slate-100 pt-5">
-                        <InfoRow
+                    <div className="flex flex-wrap gap-2">
+
+                        <MiniStatus
                             label="Relay"
                             value={
-                                (
-                                    latest?.relay_on ??
-                                    device.relay_on
-                                )
+                                selectedDevice.relay_on
                                     ? "ON"
                                     : "OFF"
                             }
+                            active={
+                                selectedDevice.relay_on
+                            }
                         />
 
-                        <InfoRow
+                        <MiniStatus
                             label="Remote ON"
                             value={
-                                device.remote_on_allowed
-                                    ? "Allowed"
+                                selectedDevice.remote_on_allowed
+                                    ? "Enabled"
                                     : "Disabled"
                             }
-                        />
-
-                        <InfoRow
-                            label="Realtime"
-                            value={
-                                realtimeConnected
-                                    ? "Connected"
-                                    : realtimeStatus
+                            active={
+                                selectedDevice.remote_on_allowed
                             }
                         />
 
-                        <InfoRow
-                            label="Last telemetry"
-                            value={
-                                lastUpdated
-                                    ? formatLastSeen(
-                                        lastUpdated,
-                                        now
-                                    )
-                                    : "Never"
-                            }
-                        />
                     </div>
+
                 </div>
+
+                <div className="grid divide-y divide-[#E6ECE9] sm:grid-cols-2 sm:divide-x sm:divide-y-0 lg:grid-cols-4">
+
+                    <DeviceDetail
+                        icon={
+                            <MapPin className="size-4" />
+                        }
+                        label="Location"
+                        value={
+                            selectedDevice.location ||
+                            "Not configured"
+                        }
+                    />
+
+                    <DeviceDetail
+                        icon={
+                            <Cpu className="size-4" />
+                        }
+                        label="Firmware"
+                        value={
+                            selectedDevice.firmware_version ||
+                            "Not reported"
+                        }
+                    />
+
+                    <DeviceDetail
+                        icon={
+                            <Gauge className="size-4" />
+                        }
+                        label="Rated Current"
+                        value={
+                            selectedDevice.rated_current
+                                ? `${selectedDevice.rated_current} A`
+                                : "Not configured"
+                        }
+                    />
+
+                    <DeviceDetail
+                        icon={
+                            <Clock3 className="size-4" />
+                        }
+                        label="Last Seen"
+                        value={
+                            formatLastSeen(
+                                selectedDevice.last_seen,
+                            )
+                        }
+                    />
+
+                </div>
+
+                {selectedDevice.trip_reason ? (
+                    <div className="border-t border-[#F2CECE] bg-[#FFF6F6] px-5 py-3.5 sm:px-6">
+
+                        <div className="flex items-start gap-2.5 text-[#8B2020]">
+
+                            <AlertTriangle className="mt-0.5 size-4 shrink-0" />
+
+                            <p className="text-[12px] leading-5">
+                                <span className="font-semibold">
+                                    Protection trip:
+                                </span>{" "}
+                                {
+                                    selectedDevice.trip_reason
+                                }
+                            </p>
+
+                        </div>
+
+                    </div>
+                ) : null}
+
             </section>
-        </>
+
+            {/* ==================================================
+                MEASUREMENT CARDS
+            ================================================== */}
+
+            <section>
+
+                <div className="mb-3 flex flex-wrap items-end justify-between gap-3">
+
+                    <div>
+
+                        <h2 className="text-[16px] font-semibold text-[#17211D]">
+                            Live Electrical Measurements
+                        </h2>
+
+                        <p className="mt-1 text-[12px] text-[#66736E]">
+                            Latest reported readings from{" "}
+                            {
+                                selectedDevice.device_code
+                            }
+                        </p>
+
+                    </div>
+
+                    {!selectedOnline ? (
+                        <span className="rounded-full bg-[#F2F5F4] px-2.5 py-1 text-[10px] font-semibold text-[#66736E]">
+                            Showing last known values
+                        </span>
+                    ) : null}
+
+                </div>
+
+                <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-5">
+
+                    <MeasurementCard
+                        icon={
+                            <Bolt className="size-5" />
+                        }
+                        label="Voltage"
+                        value={
+                            formatNumber(
+                                voltage,
+                                1,
+                            )
+                        }
+                        unit="V"
+                        hint="Line voltage"
+                    />
+
+                    <MeasurementCard
+                        icon={
+                            <Gauge className="size-5" />
+                        }
+                        label="Current"
+                        value={
+                            formatNumber(
+                                current,
+                                3,
+                            )
+                        }
+                        unit="A"
+                        hint="Load current"
+                    />
+
+                    <MeasurementCard
+                        icon={
+                            <Zap className="size-5" />
+                        }
+                        label="Power"
+                        value={
+                            formatNumber(
+                                power,
+                                1,
+                            )
+                        }
+                        unit="W"
+                        hint="Active power"
+                        emphasized
+                    />
+
+                    <MeasurementCard
+                        icon={
+                            <Thermometer className="size-5" />
+                        }
+                        label="Temperature"
+                        value={
+                            formatNumber(
+                                temperature,
+                                1,
+                            )
+                        }
+                        unit="°C"
+                        hint="Device temperature"
+                    />
+
+                    <MeasurementCard
+                        icon={
+                            <CirclePower className="size-5" />
+                        }
+                        label="Energy"
+                        value={
+                            formatNumber(
+                                energyWh,
+                                2,
+                            )
+                        }
+                        unit="Wh"
+                        hint="Accumulated energy"
+                    />
+
+                </div>
+
+            </section>
+
+            {/* ==================================================
+                CHART + SYSTEM HEALTH
+            ================================================== */}
+
+            <section className="grid gap-4 xl:grid-cols-[minmax(0,1.65fr)_minmax(300px,0.75fr)]">
+
+                {/* GRAPH */}
+
+                <div className="overflow-hidden rounded-[16px] border border-[#D9E1DE] bg-white">
+
+                    <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#E6ECE9] px-5 py-4 sm:px-6">
+
+                        <div>
+
+                            <h2 className="text-[15px] font-semibold text-[#17211D]">
+                                Power Consumption
+                            </h2>
+
+                            <p className="mt-1 text-[11px] text-[#82938C]">
+                                Latest 60 telemetry samples
+                            </p>
+
+                        </div>
+
+                        <div className="flex items-center gap-2 rounded-full bg-[#F7F9F8] px-2.5 py-1.5">
+
+                            <span
+                                className={`size-2 rounded-full ${realtimeState ===
+                                        "CONNECTED"
+                                        ? "bg-[#10B981]"
+                                        : realtimeState ===
+                                            "CONNECTING"
+                                            ? "bg-[#F59E0B]"
+                                            : "bg-[#9CA3AF]"
+                                    }`}
+                            />
+
+                            <span className="text-[10px] font-semibold text-[#66736E]">
+                                {realtimeState ===
+                                    "CONNECTED"
+                                    ? "Live"
+                                    : realtimeState ===
+                                        "CONNECTING"
+                                        ? "Connecting"
+                                        : "Fallback sync"}
+                            </span>
+
+                        </div>
+
+                    </div>
+
+                    <div className="h-[330px] p-4 sm:p-5">
+
+                        {chartData.length >
+                            0 ? (
+                            <ResponsiveContainer
+                                width="100%"
+                                height="100%"
+                            >
+                                <AreaChart
+                                    data={
+                                        chartData
+                                    }
+                                    margin={{
+                                        top: 10,
+                                        right: 8,
+                                        left: -10,
+                                        bottom: 0,
+                                    }}
+                                >
+                                    <defs>
+                                        <linearGradient
+                                            id="powerFill"
+                                            x1="0"
+                                            y1="0"
+                                            x2="0"
+                                            y2="1"
+                                        >
+                                            <stop
+                                                offset="0%"
+                                                stopColor="#10B981"
+                                                stopOpacity={
+                                                    0.24
+                                                }
+                                            />
+
+                                            <stop
+                                                offset="100%"
+                                                stopColor="#10B981"
+                                                stopOpacity={
+                                                    0.01
+                                                }
+                                            />
+                                        </linearGradient>
+                                    </defs>
+
+                                    <CartesianGrid
+                                        vertical={
+                                            false
+                                        }
+                                        stroke="#E8EEEB"
+                                        strokeDasharray="3 3"
+                                    />
+
+                                    <XAxis
+                                        dataKey="time"
+                                        axisLine={
+                                            false
+                                        }
+                                        tickLine={
+                                            false
+                                        }
+                                        tick={{
+                                            fontSize: 10,
+                                            fill: "#82938C",
+                                        }}
+                                        minTickGap={
+                                            28
+                                        }
+                                    />
+
+                                    <YAxis
+                                        axisLine={
+                                            false
+                                        }
+                                        tickLine={
+                                            false
+                                        }
+                                        tick={{
+                                            fontSize: 10,
+                                            fill: "#82938C",
+                                        }}
+                                        width={
+                                            48
+                                        }
+                                        unit="W"
+                                    />
+
+                                    <Tooltip
+                                        content={
+                                            <PowerTooltip />
+                                        }
+                                    />
+
+                                    <Area
+                                        type="monotone"
+                                        dataKey="power"
+                                        stroke="#007A58"
+                                        fill="url(#powerFill)"
+                                        strokeWidth={
+                                            2.2
+                                        }
+                                        dot={
+                                            false
+                                        }
+                                        activeDot={{
+                                            r: 4,
+                                            fill: "#007A58",
+                                        }}
+                                    />
+
+                                </AreaChart>
+                            </ResponsiveContainer>
+                        ) : (
+                            <div className="flex h-full flex-col items-center justify-center text-center">
+
+                                <div className="flex size-11 items-center justify-center rounded-full bg-[#F2F5F4] text-[#82938C]">
+                                    <Activity className="size-5" />
+                                </div>
+
+                                <p className="mt-3 text-[13px] font-semibold text-[#33413C]">
+                                    No telemetry yet
+                                </p>
+
+                                <p className="mt-1 max-w-[260px] text-[11px] leading-5 text-[#82938C]">
+                                    Power history will appear when this SmartGuard begins sending telemetry.
+                                </p>
+
+                            </div>
+                        )}
+
+                    </div>
+
+                </div>
+
+                {/* HEALTH */}
+
+                <div className="rounded-[16px] border border-[#D9E1DE] bg-white">
+
+                    <div className="border-b border-[#E6ECE9] px-5 py-4">
+
+                        <h2 className="text-[15px] font-semibold text-[#17211D]">
+                            System Health
+                        </h2>
+
+                        <p className="mt-1 text-[11px] text-[#82938C]">
+                            Current device and cloud status
+                        </p>
+
+                    </div>
+
+                    <div className="space-y-1 p-3">
+
+                        <HealthRow
+                            icon={
+                                selectedOnline ? (
+                                    <Wifi className="size-4" />
+                                ) : (
+                                    <WifiOff className="size-4" />
+                                )
+                            }
+                            label="Device Connection"
+                            value={
+                                selectedOnline
+                                    ? "Online"
+                                    : "Offline"
+                            }
+                            state={
+                                selectedOnline
+                                    ? "good"
+                                    : "neutral"
+                            }
+                        />
+
+                        <HealthRow
+                            icon={
+                                <Server className="size-4" />
+                            }
+                            label="Realtime Service"
+                            value={
+                                realtimeState
+                            }
+                            state={
+                                realtimeState ===
+                                    "CONNECTED"
+                                    ? "good"
+                                    : realtimeState ===
+                                        "CONNECTING"
+                                        ? "warning"
+                                        : "neutral"
+                            }
+                        />
+
+                        <HealthRow
+                            icon={
+                                <ShieldCheck className="size-4" />
+                            }
+                            label="Protection"
+                            value={
+                                displaySafetyState
+                            }
+                            state={
+                                getHealthState(
+                                    displaySafetyState,
+                                )
+                            }
+                        />
+
+                        <HealthRow
+                            icon={
+                                <Plug className="size-4" />
+                            }
+                            label="Relay Output"
+                            value={
+                                selectedDevice.relay_on
+                                    ? "ON"
+                                    : "OFF"
+                            }
+                            state={
+                                selectedDevice.relay_on
+                                    ? "good"
+                                    : "neutral"
+                            }
+                        />
+
+                        <HealthRow
+                            icon={
+                                <AlertTriangle className="size-4" />
+                            }
+                            label="Active Alerts"
+                            value={
+                                String(
+                                    activeAlerts,
+                                )
+                            }
+                            state={
+                                activeAlerts >
+                                    0
+                                    ? "warning"
+                                    : "good"
+                            }
+                        />
+
+                    </div>
+
+                </div>
+
+            </section>
+
+            {/* ==================================================
+                BOTTOM INFORMATION
+            ================================================== */}
+
+            <section className="grid gap-4 md:grid-cols-3">
+
+                <CompactInfoCard
+                    icon={
+                        <Wifi className="size-4" />
+                    }
+                    title="Connectivity"
+                    rows={[
+                        [
+                            "Status",
+                            selectedOnline
+                                ? "Online"
+                                : "Offline",
+                        ],
+
+                        [
+                            "Realtime",
+                            realtimeState,
+                        ],
+
+                        [
+                            "Last telemetry",
+                            latestTelemetry
+                                ? formatLastSeen(
+                                    latestTelemetry.ts,
+                                )
+                                : "Never",
+                        ],
+                    ]}
+                />
+
+                <CompactInfoCard
+                    icon={
+                        <ShieldCheck className="size-4" />
+                    }
+                    title="Protection"
+                    rows={[
+                        [
+                            "Safety",
+                            displaySafetyState,
+                        ],
+
+                        [
+                            "Trip reason",
+                            selectedDevice.trip_reason ||
+                            "None",
+                        ],
+
+                        [
+                            "Remote ON",
+                            selectedDevice.remote_on_allowed
+                                ? "Allowed"
+                                : "Disabled",
+                        ],
+                    ]}
+                />
+
+                <CompactInfoCard
+                    icon={
+                        <Cpu className="size-4" />
+                    }
+                    title="Device Information"
+                    rows={[
+                        [
+                            "Device ID",
+                            selectedDevice.device_code,
+                        ],
+
+                        [
+                            "Firmware",
+                            selectedDevice.firmware_version ||
+                            "Unknown",
+                        ],
+
+                        [
+                            "Location",
+                            selectedDevice.location ||
+                            "Not set",
+                        ],
+                    ]}
+                />
+
+            </section>
+
+            <footer className="flex flex-col gap-1 border-t border-[#E3E9E6] pt-4 text-[10px] text-[#9AA5A0] sm:flex-row sm:items-center sm:justify-between">
+
+                <span>
+                    SmartGuard / Xzynetic
+                </span>
+
+                <span>
+                    Signed in as{" "}
+                    {
+                        accountEmail
+                    }
+                </span>
+
+            </footer>
+
+        </div>
     );
 }
 
-/* ============================================================
-   TELEMETRY APPLY HELPER
-============================================================ */
+/*
+ * ============================================================
+ * SUMMARY CARD
+ * ============================================================
+ */
 
-function applyTelemetry(
-    next: TelemetryRow,
-    setTelemetry: React.Dispatch<
-        React.SetStateAction<
-            TelemetryRow[]
+function SummaryCard({
+    icon,
+    label,
+    value,
+    description,
+    tone,
+    compactValue = false,
+}: {
+    icon:
+    ReactNode;
+
+    label:
+    string;
+
+    value:
+    string;
+
+    description:
+    string;
+
+    tone:
+    | "green"
+    | "amber"
+    | "red"
+    | "neutral";
+
+    compactValue?:
+    boolean;
+}) {
+    const toneClasses = {
+        green:
+            "bg-[#ECFDF7] text-[#007A58]",
+
+        amber:
+            "bg-[#FFF8E8] text-[#A36200]",
+
+        red:
+            "bg-[#FFF1F1] text-[#A12A2A]",
+
+        neutral:
+            "bg-[#F2F5F4] text-[#66736E]",
+    };
+
+    return (
+        <div className="rounded-[14px] border border-[#D9E1DE] bg-white p-5 transition hover:border-[#C7D2CE]">
+
+            <div className="flex items-start justify-between gap-3">
+
+                <div
+                    className={`flex size-10 items-center justify-center rounded-[10px] ${toneClasses[tone]}`}
+                >
+                    {
+                        icon
+                    }
+                </div>
+
+                <span className="mt-1 size-2 rounded-full bg-[#D8E2DE]" />
+
+            </div>
+
+            <p className="mt-4 text-[11px] font-semibold uppercase tracking-[0.08em] text-[#82938C]">
+                {
+                    label
+                }
+            </p>
+
+            <p
+                className={`mt-1 font-semibold tracking-[-0.035em] text-[#17211D] ${compactValue
+                        ? "text-[22px]"
+                        : "text-[30px]"
+                    }`}
+            >
+                {
+                    value
+                }
+            </p>
+
+            <p className="mt-1 text-[11px] text-[#82938C]">
+                {
+                    description
+                }
+            </p>
+
+        </div>
+    );
+}
+
+/*
+ * ============================================================
+ * MEASUREMENT CARD
+ * ============================================================
+ */
+
+function MeasurementCard({
+    icon,
+    label,
+    value,
+    unit,
+    hint,
+    emphasized = false,
+}: {
+    icon:
+    ReactNode;
+
+    label:
+    string;
+
+    value:
+    string;
+
+    unit:
+    string;
+
+    hint:
+    string;
+
+    emphasized?:
+    boolean;
+}) {
+    return (
+        <div
+            className={`rounded-[14px] border p-5 ${emphasized
+                    ? "border-[#A7E4CF] bg-[#FBFFFD]"
+                    : "border-[#D9E1DE] bg-white"
+                }`}
         >
-    >,
-    setDevice: React.Dispatch<
-        React.SetStateAction<Device>
-    >
+
+            <div className="flex items-center justify-between">
+
+                <div className="flex size-9 items-center justify-center rounded-[9px] bg-[#ECFDF7] text-[#007A58]">
+                    {
+                        icon
+                    }
+                </div>
+
+                <span className="text-[10px] font-medium text-[#9AA5A0]">
+                    {
+                        hint
+                    }
+                </span>
+
+            </div>
+
+            <p className="mt-4 text-[11px] font-semibold uppercase tracking-[0.08em] text-[#82938C]">
+                {
+                    label
+                }
+            </p>
+
+            <div className="mt-1 flex items-baseline gap-1.5">
+
+                <span className="text-[25px] font-semibold tracking-[-0.035em] text-[#17211D]">
+                    {
+                        value
+                    }
+                </span>
+
+                <span className="text-[11px] font-medium text-[#66736E]">
+                    {
+                        unit
+                    }
+                </span>
+
+            </div>
+
+        </div>
+    );
+}
+
+/*
+ * ============================================================
+ * DEVICE DETAIL
+ * ============================================================
+ */
+
+function DeviceDetail({
+    icon,
+    label,
+    value,
+}: {
+    icon:
+    ReactNode;
+
+    label:
+    string;
+
+    value:
+    string;
+}) {
+    return (
+        <div className="px-5 py-4 sm:px-6">
+
+            <div className="flex items-center gap-2 text-[#82938C]">
+
+                {
+                    icon
+                }
+
+                <span className="text-[10px] font-semibold uppercase tracking-[0.08em]">
+                    {
+                        label
+                    }
+                </span>
+
+            </div>
+
+            <p className="mt-2 truncate text-[12px] font-semibold text-[#33413C]">
+                {
+                    value
+                }
+            </p>
+
+        </div>
+    );
+}
+
+/*
+ * ============================================================
+ * STATUS BADGES
+ * ============================================================
+ */
+
+function StatusBadge({
+    online,
+}: {
+    online:
+    boolean;
+}) {
+    return (
+        <span
+            className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[10px] font-semibold ${online
+                    ? "bg-[#ECFDF7] text-[#007A58]"
+                    : "bg-[#F2F5F4] text-[#66736E]"
+                }`}
+        >
+            <span
+                className={`size-1.5 rounded-full ${online
+                        ? "bg-[#10B981]"
+                        : "bg-[#9CA3AF]"
+                    }`}
+            />
+
+            {online
+                ? "Online"
+                : "Offline"}
+        </span>
+    );
+}
+
+function ConnectionBadge({
+    connected,
+}: {
+    connected:
+    boolean;
+}) {
+    return (
+        <span className="inline-flex items-center gap-1.5 text-[10px] font-medium text-[#82938C]">
+
+            <span
+                className={`size-1.5 rounded-full ${connected
+                        ? "bg-[#10B981]"
+                        : "bg-[#F59E0B]"
+                    }`}
+            />
+
+            {connected
+                ? "Realtime connected"
+                : "Realtime reconnecting"}
+
+        </span>
+    );
+}
+
+function MiniStatus({
+    label,
+    value,
+    active,
+}: {
+    label:
+    string;
+
+    value:
+    string;
+
+    active:
+    boolean;
+}) {
+    return (
+        <div className="rounded-[9px] border border-[#E0E7E4] bg-[#F9FBFA] px-3 py-2">
+
+            <p className="text-[9px] font-semibold uppercase tracking-[0.08em] text-[#8B9692]">
+                {
+                    label
+                }
+            </p>
+
+            <div className="mt-1 flex items-center gap-1.5">
+
+                <span
+                    className={`size-1.5 rounded-full ${active
+                            ? "bg-[#10B981]"
+                            : "bg-[#AAB3AF]"
+                        }`}
+                />
+
+                <span className="text-[11px] font-semibold text-[#33413C]">
+                    {
+                        value
+                    }
+                </span>
+
+            </div>
+
+        </div>
+    );
+}
+
+/*
+ * ============================================================
+ * SYSTEM HEALTH
+ * ============================================================
+ */
+
+function HealthRow({
+    icon,
+    label,
+    value,
+    state,
+}: {
+    icon:
+    ReactNode;
+
+    label:
+    string;
+
+    value:
+    string;
+
+    state:
+    | "good"
+    | "warning"
+    | "danger"
+    | "neutral";
+}) {
+    const stateClass = {
+        good:
+            "bg-[#ECFDF7] text-[#007A58]",
+
+        warning:
+            "bg-[#FFF8E8] text-[#9A6200]",
+
+        danger:
+            "bg-[#FFF1F1] text-[#A12A2A]",
+
+        neutral:
+            "bg-[#F2F5F4] text-[#66736E]",
+    };
+
+    return (
+        <div className="flex items-center justify-between gap-3 rounded-[9px] px-3 py-3 transition hover:bg-[#F7F9F8]">
+
+            <div className="flex min-w-0 items-center gap-3">
+
+                <div className="flex size-8 shrink-0 items-center justify-center rounded-[8px] bg-[#F2F5F4] text-[#66736E]">
+                    {
+                        icon
+                    }
+                </div>
+
+                <span className="truncate text-[11px] font-medium text-[#66736E]">
+                    {
+                        label
+                    }
+                </span>
+
+            </div>
+
+            <span
+                className={`shrink-0 rounded-full px-2 py-1 text-[9px] font-semibold uppercase tracking-[0.05em] ${stateClass[state]}`}
+            >
+                {
+                    value
+                }
+            </span>
+
+        </div>
+    );
+}
+
+/*
+ * ============================================================
+ * BOTTOM CARD
+ * ============================================================
+ */
+
+function CompactInfoCard({
+    icon,
+    title,
+    rows,
+}: {
+    icon:
+    ReactNode;
+
+    title:
+    string;
+
+    rows:
+    Array<
+        [
+            string,
+            string,
+        ]
+    >;
+}) {
+    return (
+        <div className="rounded-[14px] border border-[#D9E1DE] bg-white p-5">
+
+            <div className="flex items-center gap-2.5">
+
+                <div className="flex size-8 items-center justify-center rounded-[8px] bg-[#ECFDF7] text-[#007A58]">
+                    {
+                        icon
+                    }
+                </div>
+
+                <h3 className="text-[13px] font-semibold text-[#17211D]">
+                    {
+                        title
+                    }
+                </h3>
+
+            </div>
+
+            <div className="mt-4 divide-y divide-[#EDF1EF]">
+
+                {rows.map(
+                    (
+                        [
+                            label,
+                            value,
+                        ],
+                    ) => (
+                        <div
+                            key={
+                                label
+                            }
+                            className="flex items-center justify-between gap-4 py-2.5 first:pt-0 last:pb-0"
+                        >
+                            <span className="text-[10px] text-[#82938C]">
+                                {
+                                    label
+                                }
+                            </span>
+
+                            <span className="max-w-[60%] truncate text-right text-[11px] font-semibold text-[#33413C]">
+                                {
+                                    value
+                                }
+                            </span>
+
+                        </div>
+                    ),
+                )}
+
+            </div>
+
+        </div>
+    );
+}
+
+/*
+ * ============================================================
+ * CUSTOM TOOLTIP
+ * ============================================================
+ */
+
+function PowerTooltip({
+    active,
+    payload,
+    label,
+}: {
+    active?:
+    boolean;
+
+    payload?:
+    Array<{
+        value?:
+        number;
+    }>;
+
+    label?:
+    string;
+}) {
+    if (
+        !active ||
+        !payload ||
+        payload.length ===
+        0
+    ) {
+        return null;
+    }
+
+    return (
+        <div className="rounded-[9px] border border-[#D9E1DE] bg-white px-3 py-2 shadow-lg">
+
+            <p className="text-[9px] font-medium text-[#82938C]">
+                {
+                    label
+                }
+            </p>
+
+            <p className="mt-1 text-[12px] font-semibold text-[#17211D]">
+                {Number(
+                    payload[0]
+                        ?.value ??
+                    0,
+                ).toFixed(
+                    1,
+                )}{" "}
+                W
+            </p>
+
+        </div>
+    );
+}
+
+/*
+ * ============================================================
+ * HELPERS
+ * ============================================================
+ */
+
+function getNumber(
+    row:
+        | TelemetryRow
+        | null,
+    keys:
+        string[],
 ) {
-    setTelemetry(
-        (current) => {
-            const exists =
-                current.some(
-                    (row) =>
-                        row.ts ===
-                        next.ts
+    if (!row) {
+        return 0;
+    }
+
+    for (
+        const key of keys
+    ) {
+        const value =
+            row[key];
+
+        if (
+            typeof value ===
+            "number"
+        ) {
+            return Number.isFinite(
+                value,
+            )
+                ? value
+                : 0;
+        }
+
+        if (
+            typeof value ===
+            "string"
+        ) {
+            const number =
+                Number(
+                    value,
                 );
 
-            if (exists) {
-                return current;
+            if (
+                Number.isFinite(
+                    number,
+                )
+            ) {
+                return number;
             }
-
-            return [
-                ...current,
-                next,
-            ]
-                .sort(
-                    (a, b) =>
-                        new Date(
-                            a.ts
-                        ).getTime() -
-                        new Date(
-                            b.ts
-                        ).getTime()
-                )
-                .slice(-60);
         }
-    );
+    }
 
-    setDevice(
-        (current) => ({
-            ...current,
-
-            last_seen:
-                next.ts,
-
-            relay_on:
-                next.relay_on,
-
-            safety_state:
-                next.safety_state,
-        })
-    );
+    return 0;
 }
 
-/* ============================================================
-   NORMALIZATION
-============================================================ */
-
-function normalizeTelemetry(
-    rows: TelemetryRow[]
+function getEnergyWh(
+    row:
+        | TelemetryRow
+        | null,
 ) {
-    return rows
-        .map(
-            normalizeTelemetryRow
-        )
-        .sort(
-            (a, b) =>
-                new Date(
-                    a.ts
-                ).getTime() -
-                new Date(
-                    b.ts
-                ).getTime()
+    if (!row) {
+        return 0;
+    }
+
+    const directWh =
+        getNumber(
+            row,
+            [
+                "energy_wh",
+            ],
         );
+
+    if (
+        directWh !==
+        0
+    ) {
+        return directWh;
+    }
+
+    const kwh =
+        getNumber(
+            row,
+            [
+                "energy_kwh",
+            ],
+        );
+
+    return (
+        kwh *
+        1000
+    );
 }
 
-function normalizeTelemetryRow(
-    row: TelemetryRow
-): TelemetryRow {
-    return {
-        ...row,
-
-        voltage_v:
-            row.voltage_v != null
-                ? Number(
-                    row.voltage_v
-                )
-                : null,
-
-        current_a:
-            row.current_a != null
-                ? Number(
-                    row.current_a
-                )
-                : null,
-
-        temp_c:
-            row.temp_c != null
-                ? Number(
-                    row.temp_c
-                )
-                : null,
-
-        power_w:
-            row.power_w != null
-                ? Number(
-                    row.power_w
-                )
-                : null,
-
-        energy_wh:
-            row.energy_wh != null
-                ? Number(
-                    row.energy_wh
-                )
-                : null,
-    };
-}
-
-/* ============================================================
-   FORMATTING
-============================================================ */
-
-function formatReading(
+function formatNumber(
     value:
-        | number
+        number,
+    decimals:
+        number,
+) {
+    if (
+        !Number.isFinite(
+            value,
+        )
+    ) {
+        return "0";
+    }
+
+    return value.toFixed(
+        decimals,
+    );
+}
+
+function parseTimestamp(
+    value:
         | string
         | null
         | undefined,
-    unit: string,
-    decimals: number
 ) {
-    if (value == null) {
-        return `-- ${unit}`;
+    if (!value) {
+        return 0;
     }
 
-    return `${Number(
-        value
-    ).toFixed(
-        decimals
-    )} ${unit}`;
+    const timestamp =
+        new Date(
+            value,
+        ).getTime();
+
+    return Number.isFinite(
+        timestamp,
+    )
+        ? timestamp
+        : 0;
 }
 
-function formatChartTime(
-    value: string
+function getLatestHeartbeat(
+    device:
+        | SmartGuardDevice
+        | null,
+    telemetry:
+        | TelemetryRow
+        | null,
 ) {
-    return new Intl.DateTimeFormat(
-        undefined,
-        {
-            hour: "2-digit",
-            minute: "2-digit",
-            second: "2-digit",
-        }
-    ).format(
-        new Date(value)
+    const deviceTime =
+        parseTimestamp(
+            device?.last_seen,
+        );
+
+    const telemetryTime =
+        parseTimestamp(
+            telemetry?.ts,
+        );
+
+    return Math.max(
+        deviceTime,
+        telemetryTime,
     );
 }
 
 function formatLastSeen(
-    value: string,
-    now: number
+    value:
+        | string
+        | null
+        | undefined,
 ) {
-    const timestamp =
+    if (!value) {
+        return "Never";
+    }
+
+    const date =
         new Date(
-            value
-        ).getTime();
+            value,
+        );
 
     if (
         Number.isNaN(
-            timestamp
+            date.getTime(),
         )
     ) {
         return "Unknown";
     }
 
-    const seconds =
-        Math.max(
-            0,
-            Math.floor(
-                (now -
-                    timestamp) /
-                1000
-            )
-        );
-
-    if (seconds < 5) {
-        return "just now";
-    }
-
-    if (seconds < 60) {
-        return `${seconds}s ago`;
-    }
-
-    const minutes =
-        Math.floor(
-            seconds / 60
-        );
-
-    if (minutes < 60) {
-        return `${minutes}m ago`;
-    }
-
-    const hours =
-        Math.floor(
-            minutes / 60
-        );
-
-    if (hours < 24) {
-        return `${hours}h ago`;
-    }
-
-    return new Intl.DateTimeFormat(
-        undefined,
-        {
-            month: "short",
-            day: "numeric",
-            hour: "numeric",
-            minute: "2-digit",
-        }
-    ).format(
-        new Date(value)
-    );
+    return date.toLocaleString();
 }
 
-/* ============================================================
-   REALTIME STATUS
-============================================================ */
-
-function RealtimeIndicator({
-    status,
-    online,
-}: {
-    status: string;
-    online: boolean;
-}) {
-    if (
-        status ===
-        "AUTH_MISSING"
-    ) {
-        return (
-            <div className="flex items-center gap-2 text-xs font-semibold text-red-600">
-                <span className="h-2 w-2 rounded-full bg-red-500" />
-
-                Authentication missing
-            </div>
-        );
-    }
-
-    if (
-        status ===
-        "AUTHENTICATING"
-    ) {
-        return (
-            <div className="flex items-center gap-2 text-xs font-medium text-amber-600">
-                <span className="h-2 w-2 animate-pulse rounded-full bg-amber-400" />
-
-                Authenticating...
-            </div>
-        );
-    }
-
-    if (
-        status ===
-        "SUBSCRIBED"
-    ) {
-        return (
-            <div className="flex items-center gap-2 text-xs font-medium text-slate-500">
-                <span className="relative flex h-2 w-2">
-                    {online && (
-                        <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-emerald-500 opacity-50" />
-                    )}
-
-                    <span
-                        className={`relative inline-flex h-2 w-2 rounded-full ${online
-                            ? "bg-emerald-500"
-                            : "bg-amber-400"
-                            }`}
-                    />
-                </span>
-
-                {online
-                    ? "Live"
-                    : "Connected · awaiting telemetry"}
-            </div>
-        );
-    }
-
-    if (
-        status ===
-        "CHANNEL_ERROR" ||
-        status ===
-        "TIMED_OUT"
-    ) {
-        return (
-            <div className="flex items-center gap-2 text-xs font-medium text-amber-600">
-                <span className="h-2 w-2 animate-pulse rounded-full bg-amber-400" />
-
-                Realtime interrupted · fallback active
-            </div>
-        );
-    }
-
-    if (
-        status ===
-        "CLOSED"
-    ) {
-        return (
-            <div className="flex items-center gap-2 text-xs font-medium text-amber-600">
-                <span className="h-2 w-2 rounded-full bg-amber-400" />
-
-                Reconnecting · fallback active
-            </div>
-        );
-    }
-
-    return (
-        <div className="flex items-center gap-2 text-xs font-medium text-slate-500">
-            <span className="h-2 w-2 animate-pulse rounded-full bg-amber-400" />
-
-            Connecting Realtime...
-        </div>
-    );
-}
-
-/* ============================================================
-   SYSTEM STATUS
-============================================================ */
-
-function SystemStatus({
-    online,
-    lastSeen,
-}: {
-    online: boolean;
-    lastSeen: string | null;
-}) {
-    return (
-        <motion.div
-            layout
-            className={`inline-flex self-start items-center gap-2 rounded-full border px-3 py-2 text-xs font-bold ${online
-                ? "border-emerald-200 bg-emerald-50 text-emerald-700"
-                : "border-slate-200 bg-slate-100 text-slate-500"
-                }`}
-        >
-            <span className="relative flex h-2 w-2">
-                {online && (
-                    <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-emerald-500 opacity-50" />
-                )}
-
-                <span
-                    className={`relative inline-flex h-2 w-2 rounded-full ${online
-                        ? "bg-emerald-500"
-                        : "bg-slate-400"
-                        }`}
-                />
-            </span>
-
-            {online
-                ? "Device online"
-                : lastSeen
-                    ? "Device offline"
-                    : "Awaiting device"}
-        </motion.div>
-    );
-}
-
-/* ============================================================
-   STATUS CARD
-============================================================ */
-
-function StatusCard({
-    label,
-    value,
-    helper,
-    icon,
-}: {
-    label: string;
-    value: string;
-    helper: string;
-    icon: React.ReactNode;
-}) {
-    return (
-        <motion.article
-            layout
-            whileHover={{
-                y: -3,
-            }}
-            transition={{
-                duration: 0.18,
-            }}
-            className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm"
-        >
-            <div className="flex items-start justify-between">
-                <div>
-                    <p className="text-sm font-semibold text-slate-500">
-                        {label}
-                    </p>
-
-                    <AnimatePresence
-                        mode="popLayout"
-                    >
-                        <motion.p
-                            key={value}
-                            initial={{
-                                opacity: 0,
-                                y: 5,
-                            }}
-                            animate={{
-                                opacity: 1,
-                                y: 0,
-                            }}
-                            exit={{
-                                opacity: 0,
-                                y: -5,
-                            }}
-                            transition={{
-                                duration: 0.16,
-                            }}
-                            className="mt-3 text-3xl font-bold tracking-tight text-slate-950"
-                        >
-                            {value}
-                        </motion.p>
-                    </AnimatePresence>
-
-                    <p className="mt-2 text-xs text-slate-400">
-                        {helper}
-                    </p>
-                </div>
-
-                <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-emerald-50 text-emerald-600">
-                    {icon}
-                </div>
-            </div>
-        </motion.article>
-    );
-}
-
-/* ============================================================
-   MEASUREMENT
-============================================================ */
-
-function Measurement({
-    icon,
-    label,
-    value,
-}: {
-    icon: React.ReactNode;
-    label: string;
-    value: string;
-}) {
-    return (
-        <motion.div
-            layout
-            className="rounded-xl border border-slate-100 bg-slate-50 p-4"
-        >
-            <div className="text-emerald-600">
-                {icon}
-            </div>
-
-            <p className="mt-4 text-xs font-semibold text-slate-400">
-                {label}
-            </p>
-
-            <AnimatePresence
-                mode="popLayout"
-            >
-                <motion.p
-                    key={value}
-                    initial={{
-                        opacity: 0,
-                        y: 4,
-                    }}
-                    animate={{
-                        opacity: 1,
-                        y: 0,
-                    }}
-                    exit={{
-                        opacity: 0,
-                        y: -4,
-                    }}
-                    transition={{
-                        duration: 0.16,
-                    }}
-                    className="mt-1 text-xl font-bold text-slate-950"
-                >
-                    {value}
-                </motion.p>
-            </AnimatePresence>
-        </motion.div>
-    );
-}
-
-/* ============================================================
-   SAFETY BADGE
-============================================================ */
-
-function SafetyBadge({
-    state,
-}: {
-    state: string;
-}) {
-    const styles: Record<
+function formatChartTime(
+    value:
         string,
-        string
-    > = {
-        NORMAL:
-            "bg-emerald-50 text-emerald-700",
+) {
+    const date =
+        new Date(
+            value,
+        );
 
-        WARNING:
-            "bg-amber-50 text-amber-700",
+    if (
+        Number.isNaN(
+            date.getTime(),
+        )
+    ) {
+        return "";
+    }
 
-        TRIPPED:
-            "bg-red-50 text-red-700",
+    return date.toLocaleTimeString(
+        [],
+        {
+            hour:
+                "2-digit",
 
-        OFFLINE:
-            "bg-slate-100 text-slate-600",
-    };
+            minute:
+                "2-digit",
 
-    return (
-        <span
-            className={`rounded-full px-3 py-1 text-xs font-bold ${styles[state] ??
-                styles.OFFLINE
-                }`}
-        >
-            {state}
-        </span>
+            second:
+                "2-digit",
+        },
     );
 }
 
-/* ============================================================
-   SAFETY STATE
-============================================================ */
+function getFirstName(
+    name:
+        string,
+) {
+    const trimmed =
+        name.trim();
 
-function SafetyState({
-    state,
-}: {
-    state: string;
-}) {
+    if (!trimmed) {
+        return "";
+    }
+
+    return (
+        trimmed.split(
+            /\s+/,
+        )[0] ??
+        trimmed
+    );
+}
+
+function getSafetyTone(
+    safetyState:
+        string,
+):
+    | "green"
+    | "amber"
+    | "red"
+    | "neutral" {
+    const state =
+        safetyState.toUpperCase();
+
     if (
         state ===
-        "TRIPPED"
+        "NORMAL"
     ) {
-        return (
-            <div className="text-center">
-                <div className="mx-auto flex h-20 w-20 items-center justify-center rounded-full bg-red-50">
-                    <ShieldCheck className="h-10 w-10 text-red-600" />
-                </div>
-
-                <p className="mt-5 text-xl font-bold text-red-700">
-                    Tripped
-                </p>
-
-                <p className="mt-2 max-w-xs text-sm leading-6 text-slate-500">
-                    SmartGuard forced the
-                    outlet OFF because a
-                    critical condition was
-                    detected.
-                </p>
-            </div>
-        );
+        return "green";
     }
 
     if (
         state ===
         "WARNING"
     ) {
-        return (
-            <div className="text-center">
-                <div className="mx-auto flex h-20 w-20 items-center justify-center rounded-full bg-amber-50">
-                    <ShieldCheck className="h-10 w-10 text-amber-600" />
-                </div>
-
-                <p className="mt-5 text-xl font-bold text-amber-700">
-                    Warning
-                </p>
-
-                <p className="mt-2 max-w-xs text-sm leading-6 text-slate-500">
-                    One or more electrical
-                    readings are approaching
-                    a configured safety
-                    limit.
-                </p>
-            </div>
-        );
+        return "amber";
     }
 
     if (
         state ===
-        "OFFLINE"
+        "TRIPPED" ||
+        state ===
+        "FAULT"
     ) {
-        return (
-            <div className="text-center">
-                <div className="mx-auto flex h-20 w-20 items-center justify-center rounded-full bg-slate-100">
-                    <Wifi className="h-10 w-10 text-slate-400" />
-                </div>
-
-                <p className="mt-5 text-xl font-bold text-slate-700">
-                    Offline
-                </p>
-
-                <p className="mt-2 max-w-xs text-sm leading-6 text-slate-500">
-                    Remote status cannot
-                    currently be verified.
-                    Local SmartGuard
-                    protection may still be
-                    operating.
-                </p>
-            </div>
-        );
+        return "red";
     }
 
-    return (
-        <div className="text-center">
-            <div className="mx-auto flex h-20 w-20 items-center justify-center rounded-full bg-emerald-50">
-                <ShieldCheck className="h-10 w-10 text-emerald-600" />
-            </div>
-
-            <p className="mt-5 text-xl font-bold text-slate-950">
-                Normal
-            </p>
-
-            <p className="mt-2 max-w-xs text-sm leading-6 text-slate-500">
-                Electrical conditions are
-                currently within the
-                configured safety limits.
-            </p>
-        </div>
-    );
+    return "neutral";
 }
 
-/* ============================================================
-   INFO ROW
-============================================================ */
+function getHealthState(
+    safetyState:
+        string,
+):
+    | "good"
+    | "warning"
+    | "danger"
+    | "neutral" {
+    const state =
+        safetyState.toUpperCase();
 
-function InfoRow({
-    label,
-    value,
-}: {
-    label: string;
-    value: string;
-}) {
-    return (
-        <div className="flex items-center justify-between py-2 text-sm">
-            <span className="text-slate-500">
-                {label}
-            </span>
+    if (
+        state ===
+        "NORMAL"
+    ) {
+        return "good";
+    }
 
-            <span className="font-semibold text-slate-800">
-                {value}
-            </span>
-        </div>
-    );
+    if (
+        state ===
+        "WARNING"
+    ) {
+        return "warning";
+    }
+
+    if (
+        state ===
+        "TRIPPED" ||
+        state ===
+        "FAULT"
+    ) {
+        return "danger";
+    }
+
+    return "neutral";
 }
