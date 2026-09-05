@@ -1,44 +1,89 @@
 import { createServerClient } from "@supabase/ssr";
-import { NextResponse, type NextRequest } from "next/server";
+import {
+    NextResponse,
+    type NextRequest,
+} from "next/server";
 
-export async function proxy(request: NextRequest) {
-    let response = NextResponse.next({
-        request,
-    });
+export async function proxy(
+    request: NextRequest,
+) {
+    let response =
+        NextResponse.next({
+            request,
+        });
 
-    const supabase = createServerClient(
-        process.env.NEXT_PUBLIC_SUPABASE_URL!,
-        process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY!,
-        {
-            cookies: {
-                getAll() {
-                    return request.cookies.getAll();
-                },
+    const supabase =
+        createServerClient(
+            process.env
+                .NEXT_PUBLIC_SUPABASE_URL!,
+            process.env
+                .NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY!,
+            {
+                cookies: {
+                    getAll() {
+                        return request.cookies.getAll();
+                    },
 
-                setAll(cookiesToSet) {
-                    cookiesToSet.forEach(({ name, value }) => {
-                        request.cookies.set(name, value);
-                    });
+                    setAll(cookiesToSet) {
+                        /*
+                         * Update request cookies so the
+                         * current request sees refreshed
+                         * Supabase auth state.
+                         */
+                        cookiesToSet.forEach(
+                            ({
+                                name,
+                                value,
+                            }) => {
+                                request.cookies.set(
+                                    name,
+                                    value,
+                                );
+                            },
+                        );
 
-                    response = NextResponse.next({
-                        request,
-                    });
+                        /*
+                         * Rebuild the normal response
+                         * with the updated request.
+                         */
+                        response =
+                            NextResponse.next({
+                                request,
+                            });
 
-                    cookiesToSet.forEach(
-                        ({ name, value, options }) => {
-                            response.cookies.set(name, value, options);
-                        }
-                    );
+                        /*
+                         * Return refreshed auth cookies
+                         * to the browser.
+                         */
+                        cookiesToSet.forEach(
+                            ({
+                                name,
+                                value,
+                                options,
+                            }) => {
+                                response.cookies.set(
+                                    name,
+                                    value,
+                                    options,
+                                );
+                            },
+                        );
+                    },
                 },
             },
-        }
-    );
+        );
 
     const {
         data: { user },
-    } = await supabase.auth.getUser();
+    } =
+        await supabase.auth.getUser();
 
-    const pathname = request.nextUrl.pathname;
+    const pathname =
+        request.nextUrl.pathname;
+
+    /* =========================================================
+       PROTECTED SMARTGUARD ROUTES
+       ========================================================= */
 
     const protectedRoutes = [
         "/dashboard",
@@ -49,29 +94,92 @@ export async function proxy(request: NextRequest) {
         "/settings",
     ];
 
-    const isProtected = protectedRoutes.some(
-        (route) =>
-            pathname === route ||
-            pathname.startsWith(`${route}/`)
-    );
+    const isProtected =
+        protectedRoutes.some(
+            (route) =>
+                pathname === route ||
+                pathname.startsWith(
+                    `${route}/`,
+                ),
+        );
 
-    // Not authenticated → login
-    if (!user && isProtected) {
-        const url = request.nextUrl.clone();
+    /* =========================================================
+       AUTHENTICATION REQUIRED
+       ========================================================= */
+
+    if (
+        !user &&
+        isProtected
+    ) {
+        const url =
+            request.nextUrl.clone();
 
         url.pathname = "/login";
 
-        return NextResponse.redirect(url);
+        /*
+         * Preserve Supabase cookies that may have
+         * been refreshed during getUser().
+         */
+        const redirectResponse =
+            NextResponse.redirect(url);
+
+        response.cookies
+            .getAll()
+            .forEach(
+                (cookie) => {
+                    redirectResponse.cookies.set(
+                        cookie,
+                    );
+                },
+            );
+
+        return redirectResponse;
     }
 
-    // Already authenticated → don't return to login
-    if (user && pathname === "/login") {
-        const url = request.nextUrl.clone();
+    /* =========================================================
+       ALREADY LOGGED IN
+       ========================================================= */
 
-        url.pathname = "/dashboard";
+    if (
+        user &&
+        pathname === "/login"
+    ) {
+        const url =
+            request.nextUrl.clone();
 
-        return NextResponse.redirect(url);
+        url.pathname =
+            "/dashboard";
+
+        const redirectResponse =
+            NextResponse.redirect(url);
+
+        response.cookies
+            .getAll()
+            .forEach(
+                (cookie) => {
+                    redirectResponse.cookies.set(
+                        cookie,
+                    );
+                },
+            );
+
+        return redirectResponse;
     }
+
+    /*
+     * IMPORTANT:
+     *
+     * These routes are intentionally PUBLIC:
+     *
+     * /forgot-password
+     * /update-password
+     * /auth/*
+     * /signup
+     * /login
+     *
+     * Password recovery must be accessible
+     * without an existing authenticated session.
+     */
 
     return response;
 }
