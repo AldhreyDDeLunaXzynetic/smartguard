@@ -1,17 +1,48 @@
-export default function ProfilePage() {
+import { redirect } from "next/navigation";
+
+import ProfileClient from "@/components/profile/profile-client";
+
+import { createClient } from "@/lib/supabase/server";
+
+export default async function ProfilePage() {
+    const supabase =
+        await createClient();
+
+    const {
+        data: { user },
+        error,
+    } =
+        await supabase.auth.getUser();
+
+    if (
+        error ||
+        !user
+    ) {
+        redirect("/login");
+    }
+
     return (
-        <div>
-            <h1 className="text-2xl font-semibold">
-                Profile
-            </h1>
-
-            <p className="mt-2 text-sm text-[#66736E]">
-                SmartGuard account information.
-            </p>
-
-            <div className="mt-6 rounded-xl border border-[#D9E1DE] bg-white p-6">
-                Profile management will be implemented later.
-            </div>
-        </div>
+        <ProfileClient
+            email={
+                user.email ??
+                ""
+            }
+            userId={
+                user.id
+            }
+            createdAt={
+                user.created_at
+            }
+            initialName={
+                typeof user
+                    .user_metadata
+                    ?.full_name ===
+                    "string"
+                    ? user
+                        .user_metadata
+                        .full_name
+                    : ""
+            }
+        />
     );
 }

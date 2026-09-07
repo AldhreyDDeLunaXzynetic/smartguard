@@ -1,5 +1,27 @@
-import { redirect } from "next/navigation";
+import SmartGuardLanding from "@/components/landing/smartguard-landing";
 
-export default function HomePage() {
-    redirect("/login");
+import {
+    createClient,
+} from "@/lib/supabase/server";
+
+export default async function HomePage() {
+    const supabase =
+        await createClient();
+
+    const {
+        data: {
+            user,
+        },
+    } =
+        await supabase.auth.getUser();
+
+    return (
+        <SmartGuardLanding
+            signedIn={
+                Boolean(
+                    user,
+                )
+            }
+        />
+    );
 }
