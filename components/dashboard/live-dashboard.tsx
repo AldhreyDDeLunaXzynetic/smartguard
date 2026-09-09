@@ -13,7 +13,6 @@ import {
     Activity,
     AlertTriangle,
     Bolt,
-    CheckCircle2,
     ChevronDown,
     CirclePower,
     Clock3,
@@ -313,9 +312,20 @@ export default function LiveDashboard({
      */
 
     useEffect(() => {
-        setNowMs(
-            Date.now(),
-        );
+        /*
+         * Run the first clock update from a browser callback rather
+         * than synchronously inside the effect. Subsequent updates
+         * remain on the one-second interval.
+         */
+        const initialTimer =
+            window.setTimeout(
+                () => {
+                    setNowMs(
+                        Date.now(),
+                    );
+                },
+                0,
+            );
 
         const timer =
             window.setInterval(
@@ -328,6 +338,10 @@ export default function LiveDashboard({
             );
 
         return () => {
+            window.clearTimeout(
+                initialTimer,
+            );
+
             window.clearInterval(
                 timer,
             );
@@ -631,22 +645,16 @@ export default function LiveDashboard({
         setTelemetry(
             [],
         );
-    }
 
-    useEffect(() => {
-        if (
-            !selectedDeviceId
-        ) {
-            return;
-        }
-
+        /*
+         * Device changes originate from the selector event, so load
+         * the newly selected device here instead of using an effect
+         * whose only purpose is to trigger a state-updating fetch.
+         */
         void loadSelectedTelemetry(
-            selectedDeviceId,
+            deviceId,
         );
-    }, [
-        selectedDeviceId,
-        loadSelectedTelemetry,
-    ]);
+    }
 
     /*
      * =========================================================
@@ -1168,8 +1176,8 @@ export default function LiveDashboard({
                         >
                             <RefreshCw
                                 className={`size-4 ${syncing
-                                        ? "animate-spin"
-                                        : ""
+                                    ? "animate-spin"
+                                    : ""
                                     }`}
                             />
 
@@ -1554,12 +1562,12 @@ export default function LiveDashboard({
 
                             <span
                                 className={`size-2 rounded-full ${realtimeState ===
-                                        "CONNECTED"
-                                        ? "bg-[#10B981]"
-                                        : realtimeState ===
-                                            "CONNECTING"
-                                            ? "bg-[#F59E0B]"
-                                            : "bg-[#9CA3AF]"
+                                    "CONNECTED"
+                                    ? "bg-[#10B981]"
+                                    : realtimeState ===
+                                        "CONNECTING"
+                                        ? "bg-[#F59E0B]"
+                                        : "bg-[#9CA3AF]"
                                     }`}
                             />
 
@@ -2006,8 +2014,8 @@ function SummaryCard({
 
             <p
                 className={`mt-1 font-semibold tracking-[-0.035em] text-[#17211D] ${compactValue
-                        ? "text-[22px]"
-                        : "text-[30px]"
+                    ? "text-[22px]"
+                    : "text-[30px]"
                     }`}
             >
                 {
@@ -2060,8 +2068,8 @@ function MeasurementCard({
     return (
         <div
             className={`rounded-[14px] border p-5 ${emphasized
-                    ? "border-[#A7E4CF] bg-[#FBFFFD]"
-                    : "border-[#D9E1DE] bg-white"
+                ? "border-[#A7E4CF] bg-[#FBFFFD]"
+                : "border-[#D9E1DE] bg-white"
                 }`}
         >
 
@@ -2169,14 +2177,14 @@ function StatusBadge({
     return (
         <span
             className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[10px] font-semibold ${online
-                    ? "bg-[#ECFDF7] text-[#007A58]"
-                    : "bg-[#F2F5F4] text-[#66736E]"
+                ? "bg-[#ECFDF7] text-[#007A58]"
+                : "bg-[#F2F5F4] text-[#66736E]"
                 }`}
         >
             <span
                 className={`size-1.5 rounded-full ${online
-                        ? "bg-[#10B981]"
-                        : "bg-[#9CA3AF]"
+                    ? "bg-[#10B981]"
+                    : "bg-[#9CA3AF]"
                     }`}
             />
 
@@ -2198,8 +2206,8 @@ function ConnectionBadge({
 
             <span
                 className={`size-1.5 rounded-full ${connected
-                        ? "bg-[#10B981]"
-                        : "bg-[#F59E0B]"
+                    ? "bg-[#10B981]"
+                    : "bg-[#F59E0B]"
                     }`}
             />
 
@@ -2238,8 +2246,8 @@ function MiniStatus({
 
                 <span
                     className={`size-1.5 rounded-full ${active
-                            ? "bg-[#10B981]"
-                            : "bg-[#AAB3AF]"
+                        ? "bg-[#10B981]"
+                        : "bg-[#AAB3AF]"
                         }`}
                 />
 

@@ -1,6 +1,6 @@
 -- ============================================================
 -- SMARTGUARD DATABASE SCHEMA
--- Version 1
+-- Version 2 - Profile avatar support
 -- ============================================================
 
 
@@ -13,12 +13,19 @@ create table if not exists public.profiles (
 
   full_name text,
 
+  avatar_path text,
+
   role text not null default 'user'
     check (role in ('admin', 'user')),
 
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now()
 );
+
+
+-- Keep existing databases compatible when this schema is re-run.
+alter table public.profiles
+add column if not exists avatar_path text;
 
 
 -- ============================================================
@@ -351,6 +358,11 @@ on public.profiles;
 
 
 drop policy if exists
+"Users can update own profile"
+on public.profiles;
+
+
+drop policy if exists
 "Users can view assigned devices"
 on public.devices;
 
@@ -396,6 +408,42 @@ to authenticated
 using (
   id = auth.uid()
 );
+
+
+-- ============================================================
+-- 13A. PROFILE UPDATE POLICY
+-- ============================================================
+
+create policy
+"Users can update own profile"
+
+on public.profiles
+
+for update
+
+to authenticated
+
+using (
+  id = auth.uid()
+)
+
+with check (
+  id = auth.uid()
+);
+
+
+-- Restrict authenticated profile writes to user-editable columns.
+-- This prevents users from changing profiles.role through PostgREST.
+revoke update
+on public.profiles
+from authenticated;
+
+grant update (
+  full_name,
+  avatar_path
+)
+on public.profiles
+to authenticated;
 
 
 -- ============================================================
@@ -562,4 +610,148 @@ with check (
         and d.last_seen > now() - interval '30 seconds'
     )
   )
+);
+-- ============================================================
+-- 20. PRIVATE PROFILE AVATAR STORAGE
+-- ============================================================
+
+insert into storage.buckets (
+  id,
+  name,
+  public,
+  file_size_limit,
+  allowed_mime_types
+)
+values (
+  'avatars',
+  'avatars',
+  false,
+  5242880,
+  array[
+    'image/jpeg',
+    'image/png',
+    'image/webp'
+  ]
+)
+on conflict (id)
+do update set
+  public = excluded.public,
+  file_size_limit = excluded.file_size_limit,
+  allowed_mime_types = excluded.allowed_mime_types;
+
+
+-- ============================================================
+-- 21. REMOVE OLD AVATAR STORAGE POLICIES
+-- ============================================================
+
+drop policy if exists
+"Users can view own avatars"
+on storage.objects;
+
+drop policy if exists
+"Users can upload own avatars"
+on storage.objects;
+
+drop policy if exists
+"Users can update own avatars"
+on storage.objects;
+
+drop policy if exists
+"Users can delete own avatars"
+on storage.objects;
+
+
+-- ============================================================
+-- 22. AVATAR READ POLICY
+-- ============================================================
+
+create policy
+"Users can view own avatars"
+
+on storage.objects
+
+for select
+
+to authenticated
+
+using (
+  bucket_id = 'avatars'
+  and
+  (
+    storage.foldername(name)
+  )[1] = auth.uid()::text
+);
+
+
+-- ============================================================
+-- 23. AVATAR INSERT POLICY
+-- ============================================================
+
+create policy
+"Users can upload own avatars"
+
+on storage.objects
+
+for insert
+
+to authenticated
+
+with check (
+  bucket_id = 'avatars'
+  and
+  (
+    storage.foldername(name)
+  )[1] = auth.uid()::text
+);
+
+
+-- ============================================================
+-- 24. AVATAR UPDATE POLICY
+-- ============================================================
+
+create policy
+"Users can update own avatars"
+
+on storage.objects
+
+for update
+
+to authenticated
+
+using (
+  bucket_id = 'avatars'
+  and
+  (
+    storage.foldername(name)
+  )[1] = auth.uid()::text
+)
+
+with check (
+  bucket_id = 'avatars'
+  and
+  (
+    storage.foldername(name)
+  )[1] = auth.uid()::text
+);
+
+
+-- ============================================================
+-- 25. AVATAR DELETE POLICY
+-- ============================================================
+
+create policy
+"Users can delete own avatars"
+
+on storage.objects
+
+for delete
+
+to authenticated
+
+using (
+  bucket_id = 'avatars'
+  and
+  (
+    storage.foldername(name)
+  )[1] = auth.uid()::text
 );

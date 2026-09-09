@@ -106,6 +106,11 @@ export type HistoryTelemetry = {
     | string
     | null;
 
+    temp_c?:
+    | number
+    | string
+    | null;
+
     temperature?:
     | number
     | string
@@ -152,8 +157,28 @@ type TimeRange =
     | "30d"
     | "all";
 
+type HistoryBucket = {
+    device_id: string;
+    bucket_start: string;
+    sample_count: number | string;
+    voltage_count: number | string;
+    current_count: number | string;
+    power_count: number | string;
+    temperature_count: number | string;
+    avg_voltage: number | string | null;
+    avg_current: number | string | null;
+    avg_power: number | string | null;
+    peak_power: number | string | null;
+    avg_temperature: number | string | null;
+    last_energy_wh: number | string | null;
+    last_energy_ts: string | null;
+};
+
 const PAGE_SIZE =
     25;
+
+const TABLE_ROW_LIMIT =
+    500;
 
 /*
  * ============================================================
@@ -193,6 +218,16 @@ export default function HistoryClient({
     ] =
         useState<
             HistoryTelemetry[]
+        >(
+            [],
+        );
+
+    const [
+        buckets,
+        setBuckets,
+    ] =
+        useState<
+            HistoryBucket[]
         >(
             [],
         );
@@ -268,6 +303,10 @@ export default function HistoryClient({
                         [],
                     );
 
+                    setBuckets(
+                        [],
+                    );
+
                     setLoading(
                         false,
                     );
@@ -284,13 +323,38 @@ export default function HistoryClient({
                 );
 
                 try {
-                    let query =
+                    const endTime =
+                        new Date();
+
+                    const startTime =
+                        getStartTime(
+                            timeRange,
+                            endTime.getTime(),
+                        );
+
+                    const selectedIds =
+                        selectedDevice ===
+                            "all"
+                            ? deviceIds
+                            : [
+                                selectedDevice,
+                            ];
+
+                    let rawQuery =
                         supabase
                             .from(
                                 "telemetry",
                             )
                             .select(
                                 "*",
+                            )
+                            .in(
+                                "device_id",
+                                selectedIds,
+                            )
+                            .lte(
+                                "ts",
+                                endTime.toISOString(),
                             )
                             .order(
                                 "ts",
@@ -300,65 +364,68 @@ export default function HistoryClient({
                                 },
                             )
                             .limit(
-                                1000,
+                                TABLE_ROW_LIMIT,
                             );
-
-                    /*
-                     * Device filtering.
-                     */
-                    if (
-                        selectedDevice ===
-                        "all"
-                    ) {
-                        query =
-                            query.in(
-                                "device_id",
-                                deviceIds,
-                            );
-                    } else {
-                        query =
-                            query.eq(
-                                "device_id",
-                                selectedDevice,
-                            );
-                    }
-
-                    /*
-                     * Date filtering.
-                     */
-                    const startTime =
-                        getStartTime(
-                            timeRange,
-                        );
 
                     if (
                         startTime
                     ) {
-                        query =
-                            query.gte(
+                        rawQuery =
+                            rawQuery.gte(
                                 "ts",
                                 startTime,
                             );
                     }
 
-                    const {
-                        data,
-                        error:
-                        queryError,
-                    } =
-                        await query;
+                    const [
+                        rawResult,
+                        bucketResult,
+                    ] =
+                        await Promise.all(
+                            [
+                                rawQuery,
+                                supabase.rpc(
+                                    "get_telemetry_history_buckets",
+                                    {
+                                        p_device_ids:
+                                            selectedIds,
+                                        p_start:
+                                            startTime,
+                                        p_end:
+                                            endTime.toISOString(),
+                                        p_bucket_seconds:
+                                            getBucketSeconds(
+                                                timeRange,
+                                            ),
+                                    },
+                                ),
+                            ],
+                        );
 
                     if (
-                        queryError
+                        rawResult.error
                     ) {
-                        throw queryError;
+                        throw rawResult.error;
+                    }
+
+                    if (
+                        bucketResult.error
+                    ) {
+                        throw bucketResult.error;
                     }
 
                     setRows(
                         (
-                            data ??
+                            rawResult.data ??
                             []
                         ) as HistoryTelemetry[],
+                    );
+
+                    setBuckets(
+                        (
+                            bucketResult.data ??
+                            []
+                        ) as HistoryBucket[],
                     );
 
                     setPage(
@@ -372,8 +439,16 @@ export default function HistoryClient({
                         caught,
                     );
 
+                    setRows(
+                        [],
+                    );
+
+                    setBuckets(
+                        [],
+                    );
+
                     setError(
-                        "SmartGuard could not load historical telemetry.",
+                        "SmartGuard could not load history analytics. Confirm the history aggregation SQL has been applied in Supabase.",
                     );
                 } finally {
                     setLoading(
@@ -393,7 +468,19 @@ export default function HistoryClient({
      * Initial load + filter changes.
      */
     useEffect(() => {
-        void loadHistory();
+        const timer =
+            window.setTimeout(
+                () => {
+                    void loadHistory();
+                },
+                0,
+            );
+
+        return () => {
+            window.clearTimeout(
+                timer,
+            );
+        };
     }, [
         loadHistory,
     ]);
@@ -404,126 +491,166 @@ export default function HistoryClient({
      * =========================================================
      */
 
+    const representedSampleCount =
+        useMemo(
+            () =>
+                buckets.reduce(
+                    (
+                        total,
+                        bucket,
+                    ) =>
+                        total +
+                        toFiniteNumber(
+                            bucket.sample_count,
+                        ),
+                    0,
+                ),
+            [
+                buckets,
+            ],
+        );
+
     const metrics =
         useMemo(
             () => {
                 if (
-                    rows.length ===
+                    buckets.length ===
                     0
                 ) {
                     return {
                         avgVoltage:
-                            0,
+                            null,
 
                         avgCurrent:
-                            0,
+                            null,
 
                         avgPower:
-                            0,
+                            null,
 
                         peakPower:
-                            0,
+                            null,
 
                         avgTemperature:
-                            0,
+                            null,
 
                         latestEnergy:
-                            0,
+                            null,
                     };
                 }
 
-                const voltages =
-                    rows.map(
-                        (
-                            row,
-                        ) =>
-                            getNumber(
-                                row,
-                                [
-                                    "voltage_v",
-                                    "voltage",
-                                ],
-                            ),
-                    );
+                const latestEnergyByDevice =
+                    new Map<
+                        string,
+                        {
+                            ts: number;
+                            value: number;
+                        }
+                    >();
 
-                const currents =
-                    rows.map(
-                        (
-                            row,
-                        ) =>
-                            getNumber(
-                                row,
-                                [
-                                    "current_a",
-                                    "current",
-                                ],
-                            ),
-                    );
+                for (
+                    const bucket of buckets
+                ) {
+                    const energy =
+                        toOptionalNumber(
+                            bucket.last_energy_wh,
+                        );
 
-                const powers =
-                    rows.map(
-                        (
-                            row,
-                        ) =>
-                            getNumber(
-                                row,
-                                [
-                                    "power_w",
-                                    "power",
-                                ],
-                            ),
-                    );
+                    const timestamp =
+                        bucket.last_energy_ts
+                            ? new Date(
+                                bucket.last_energy_ts,
+                            ).getTime()
+                            : Number.NaN;
 
-                const temperatures =
-                    rows.map(
-                        (
-                            row,
-                        ) =>
-                            getNumber(
-                                row,
-                                [
-                                    "temperature_c",
-                                    "temperature",
-                                ],
-                            ),
-                    );
+                    if (
+                        energy ===
+                        null ||
+                        !Number.isFinite(
+                            timestamp,
+                        )
+                    ) {
+                        continue;
+                    }
+
+                    const current =
+                        latestEnergyByDevice.get(
+                            bucket.device_id,
+                        );
+
+                    if (
+                        !current ||
+                        timestamp >
+                        current.ts
+                    ) {
+                        latestEnergyByDevice.set(
+                            bucket.device_id,
+                            {
+                                ts:
+                                    timestamp,
+                                value:
+                                    energy,
+                            },
+                        );
+                    }
+                }
+
+                const energyValues =
+                    [
+                        ...latestEnergyByDevice.values(),
+                    ];
 
                 return {
                     avgVoltage:
-                        average(
-                            voltages,
+                        weightedAverageBuckets(
+                            buckets,
+                            "avg_voltage",
+                            "voltage_count",
                         ),
 
                     avgCurrent:
-                        average(
-                            currents,
+                        weightedAverageBuckets(
+                            buckets,
+                            "avg_current",
+                            "current_count",
                         ),
 
                     avgPower:
-                        average(
-                            powers,
+                        weightedAverageBuckets(
+                            buckets,
+                            "avg_power",
+                            "power_count",
                         ),
 
                     peakPower:
-                        Math.max(
-                            ...powers,
-                            0,
+                        maxBucketValue(
+                            buckets,
+                            "peak_power",
                         ),
 
                     avgTemperature:
-                        average(
-                            temperatures,
+                        weightedAverageBuckets(
+                            buckets,
+                            "avg_temperature",
+                            "temperature_count",
                         ),
 
                     latestEnergy:
-                        getEnergyWh(
-                            rows[0] ??
-                            null,
-                        ),
+                        energyValues.length >
+                            0
+                            ? energyValues.reduce(
+                                (
+                                    total,
+                                    item,
+                                ) =>
+                                    total +
+                                    item.value,
+                                0,
+                            )
+                            : null,
                 };
             },
             [
-                rows,
+                buckets,
             ],
         );
 
@@ -535,39 +662,74 @@ export default function HistoryClient({
 
     const chartData =
         useMemo(
-            () =>
-                [...rows]
-                    .reverse()
+            () => {
+                const grouped =
+                    new Map<
+                        string,
+                        number
+                    >();
+
+                for (
+                    const bucket of buckets
+                ) {
+                    const power =
+                        toOptionalNumber(
+                            bucket.avg_power,
+                        );
+
+                    if (
+                        power ===
+                        null
+                    ) {
+                        continue;
+                    }
+
+                    grouped.set(
+                        bucket.bucket_start,
+                        (
+                            grouped.get(
+                                bucket.bucket_start,
+                            ) ??
+                            0
+                        ) +
+                        power,
+                    );
+                }
+
+                return [
+                    ...grouped.entries(),
+                ]
+                    .sort(
+                        (
+                            left,
+                            right,
+                        ) =>
+                            new Date(
+                                left[0],
+                            ).getTime() -
+                            new Date(
+                                right[0],
+                            ).getTime(),
+                    )
                     .map(
                         (
-                            row,
+                            [
+                                timestamp,
+                                power,
+                            ],
                         ) => ({
                             timestamp:
                                 formatChartTime(
-                                    row.ts,
+                                    timestamp,
+                                    timeRange,
                                 ),
-
-                            power:
-                                getNumber(
-                                    row,
-                                    [
-                                        "power_w",
-                                        "power",
-                                    ],
-                                ),
-
-                            voltage:
-                                getNumber(
-                                    row,
-                                    [
-                                        "voltage_v",
-                                        "voltage",
-                                    ],
-                                ),
+                            power,
                         }),
-                    ),
+                    );
+            },
             [
-                rows,
+                buckets,
+                timeRange,
             ],
         );
 
@@ -651,7 +813,7 @@ export default function HistoryClient({
                             "",
                         ),
 
-                        getNumber(
+                        csvNumber(
                             row,
                             [
                                 "voltage_v",
@@ -659,7 +821,7 @@ export default function HistoryClient({
                             ],
                         ),
 
-                        getNumber(
+                        csvNumber(
                             row,
                             [
                                 "current_a",
@@ -667,7 +829,7 @@ export default function HistoryClient({
                             ],
                         ),
 
-                        getNumber(
+                        csvNumber(
                             row,
                             [
                                 "power_w",
@@ -675,21 +837,26 @@ export default function HistoryClient({
                             ],
                         ),
 
-                        getNumber(
+                        csvNumber(
                             row,
                             [
                                 "temperature_c",
+                                "temp_c",
                                 "temperature",
                             ],
                         ),
 
-                        getEnergyWh(
+                        csvEnergyWh(
                             row,
                         ),
 
-                        row.relay_on
+                        row.relay_on ===
+                            true
                             ? "ON"
-                            : "OFF",
+                            : row.relay_on ===
+                                false
+                                ? "OFF"
+                                : "UNKNOWN",
 
                         escapeCsv(
                             typeof row.safety_state ===
@@ -957,7 +1124,8 @@ export default function HistoryClient({
                     }
                     label="Avg Voltage"
                     value={
-                        metrics.avgVoltage.toFixed(
+                        formatMetricValue(
+                            metrics.avgVoltage,
                             1,
                         )
                     }
@@ -970,7 +1138,8 @@ export default function HistoryClient({
                     }
                     label="Avg Current"
                     value={
-                        metrics.avgCurrent.toFixed(
+                        formatMetricValue(
+                            metrics.avgCurrent,
                             3,
                         )
                     }
@@ -983,7 +1152,8 @@ export default function HistoryClient({
                     }
                     label="Avg Power"
                     value={
-                        metrics.avgPower.toFixed(
+                        formatMetricValue(
+                            metrics.avgPower,
                             1,
                         )
                     }
@@ -996,7 +1166,8 @@ export default function HistoryClient({
                     }
                     label="Peak Power"
                     value={
-                        metrics.peakPower.toFixed(
+                        formatMetricValue(
+                            metrics.peakPower,
                             1,
                         )
                     }
@@ -1009,7 +1180,8 @@ export default function HistoryClient({
                     }
                     label="Avg Temp"
                     value={
-                        metrics.avgTemperature.toFixed(
+                        formatMetricValue(
+                            metrics.avgTemperature,
                             1,
                         )
                     }
@@ -1022,7 +1194,8 @@ export default function HistoryClient({
                     }
                     label="Energy Counter"
                     value={
-                        metrics.latestEnergy.toFixed(
+                        formatMetricValue(
+                            metrics.latestEnergy,
                             2,
                         )
                     }
@@ -1046,9 +1219,9 @@ export default function HistoryClient({
                         </h2>
 
                         <p className="mt-1 text-[11px] text-[#82938C]">
-                            {
-                                rows.length
-                            } telemetry samples loaded
+                            {representedSampleCount.toLocaleString()} raw samples represented · {getBucketLabel(
+                                timeRange,
+                            )}
                         </p>
 
                     </div>
@@ -1213,7 +1386,7 @@ export default function HistoryClient({
                         </h2>
 
                         <p className="mt-1 text-[11px] text-[#82938C]">
-                            Newest records shown first
+                            Newest raw records shown first; range analytics above use all matching samples
                         </p>
 
                     </div>
@@ -1221,7 +1394,7 @@ export default function HistoryClient({
                     <span className="rounded-full bg-[#F2F5F4] px-2.5 py-1 text-[9px] font-semibold text-[#66736E]">
                         {
                             rows.length
-                        } records
+                        } / {TABLE_ROW_LIMIT} max loaded
                     </span>
 
                 </div>
@@ -1360,65 +1533,61 @@ export default function HistoryClient({
                                                 </TableCell>
 
                                                 <TableCell align="right">
-                                                    {getNumber(
+                                                    {formatMeasurement(
                                                         row,
                                                         [
                                                             "voltage_v",
                                                             "voltage",
                                                         ],
-                                                    ).toFixed(
                                                         1,
-                                                    )}{" "}
-                                                    V
+                                                        "V",
+                                                    )}
                                                 </TableCell>
 
                                                 <TableCell align="right">
-                                                    {getNumber(
+                                                    {formatMeasurement(
                                                         row,
                                                         [
                                                             "current_a",
                                                             "current",
                                                         ],
-                                                    ).toFixed(
                                                         3,
-                                                    )}{" "}
-                                                    A
+                                                        "A",
+                                                    )}
                                                 </TableCell>
 
                                                 <TableCell align="right">
                                                     <strong className="font-semibold text-[#17211D]">
-                                                        {getNumber(
+                                                        {formatMeasurement(
                                                             row,
                                                             [
                                                                 "power_w",
                                                                 "power",
                                                             ],
-                                                        ).toFixed(
                                                             1,
-                                                        )}{" "}
-                                                        W
+                                                            "W",
+                                                        )}
                                                     </strong>
                                                 </TableCell>
 
                                                 <TableCell align="right">
-                                                    {getNumber(
+                                                    {formatMeasurement(
                                                         row,
                                                         [
                                                             "temperature_c",
+                                                            "temp_c",
                                                             "temperature",
                                                         ],
-                                                    ).toFixed(
                                                         1,
-                                                    )}{" "}
-                                                    °C
+                                                        "°C",
+                                                    )}
                                                 </TableCell>
 
                                                 <TableCell>
                                                     <RelayBadge
-                                                        on={
-                                                            Boolean(
-                                                                row.relay_on,
-                                                            )
+                                                        value={
+                                                            row.relay_on ??
+                                                            null
                                                         }
                                                     />
                                                 </TableCell>
@@ -1588,7 +1757,7 @@ function HistoryHeader({
                     >
                         <Download className="size-4" />
 
-                        Export CSV
+                        Export loaded CSV
                     </button>
 
                     <button
@@ -1603,8 +1772,8 @@ function HistoryHeader({
                     >
                         <RefreshCw
                             className={`size-4 ${loading
-                                    ? "animate-spin"
-                                    : ""
+                                ? "animate-spin"
+                                : ""
                                 }`}
                         />
 
@@ -1781,8 +1950,8 @@ function RangeButton({
                 onClick
             }
             className={`h-10 rounded-[8px] px-3.5 text-[10px] font-semibold transition ${active
-                    ? "bg-[#007A58] text-white"
-                    : "border border-[#D9E1DE] bg-white text-[#66736E] hover:bg-[#F2F5F4]"
+                ? "bg-[#007A58] text-white"
+                : "border border-[#D9E1DE] bg-white text-[#66736E] hover:bg-[#F2F5F4]"
                 }`}
         >
             {
@@ -1806,9 +1975,9 @@ function TableHeader({
     return (
         <th
             className={`px-5 py-3 text-[9px] font-semibold uppercase tracking-[0.08em] text-[#82938C] ${align ===
-                    "right"
-                    ? "text-right"
-                    : "text-left"
+                "right"
+                ? "text-right"
+                : "text-left"
                 }`}
         >
             {
@@ -1832,9 +2001,9 @@ function TableCell({
     return (
         <td
             className={`whitespace-nowrap px-5 py-3 text-[10px] text-[#53615C] ${align ===
-                    "right"
-                    ? "text-right"
-                    : "text-left"
+                "right"
+                ? "text-right"
+                : "text-left"
                 }`}
         >
             {
@@ -1845,21 +2014,31 @@ function TableCell({
 }
 
 function RelayBadge({
-    on,
+    value,
 }: {
-    on:
-    boolean;
+    value:
+    boolean | null;
 }) {
+    const label =
+        value ===
+            true
+            ? "ON"
+            : value ===
+                false
+                ? "OFF"
+                : "UNKNOWN";
+
+    const classes =
+        value ===
+            true
+            ? "bg-[#ECFDF7] text-[#007A58]"
+            : "bg-[#F2F5F4] text-[#66736E]";
+
     return (
         <span
-            className={`rounded-full px-2 py-1 text-[9px] font-semibold ${on
-                    ? "bg-[#ECFDF7] text-[#007A58]"
-                    : "bg-[#F2F5F4] text-[#66736E]"
-                }`}
+            className={`rounded-full px-2 py-1 text-[9px] font-semibold ${classes}`}
         >
-            {on
-                ? "ON"
-                : "OFF"}
+            {label}
         </span>
     );
 }
@@ -2006,6 +2185,8 @@ function HistoryTooltip({
 function getStartTime(
     range:
         TimeRange,
+    endMs:
+        number = Date.now(),
 ) {
     if (
         range ===
@@ -2013,9 +2194,6 @@ function getStartTime(
     ) {
         return null;
     }
-
-    const now =
-        Date.now();
 
     let duration =
         24 *
@@ -2048,9 +2226,70 @@ function getStartTime(
     }
 
     return new Date(
-        now -
+        endMs -
         duration,
     ).toISOString();
+}
+
+function getBucketSeconds(
+    range:
+        TimeRange,
+) {
+    if (
+        range ===
+        "24h"
+    ) {
+        return 5 *
+            60;
+    }
+
+    if (
+        range ===
+        "7d"
+    ) {
+        return 15 *
+            60;
+    }
+
+    if (
+        range ===
+        "30d"
+    ) {
+        return 60 *
+            60;
+    }
+
+    return 6 *
+        60 *
+        60;
+}
+
+function getBucketLabel(
+    range:
+        TimeRange,
+) {
+    if (
+        range ===
+        "24h"
+    ) {
+        return "5-minute chart buckets";
+    }
+
+    if (
+        range ===
+        "7d"
+    ) {
+        return "15-minute chart buckets";
+    }
+
+    if (
+        range ===
+        "30d"
+    ) {
+        return "1-hour chart buckets";
+    }
+
+    return "6-hour chart buckets";
 }
 
 function getRangeLabel(
@@ -2081,67 +2320,242 @@ function getRangeLabel(
     return "All available";
 }
 
-function getNumber(
+function toFiniteNumber(
+    value:
+        unknown,
+) {
+    const parsed =
+        typeof value ===
+            "number"
+            ? value
+            : typeof value ===
+                "string"
+                ? Number(
+                    value,
+                )
+                : Number.NaN;
+
+    return Number.isFinite(
+        parsed,
+    )
+        ? parsed
+        : 0;
+}
+
+function toOptionalNumber(
+    value:
+        unknown,
+) {
+    if (
+        value ===
+        null ||
+        value ===
+        undefined ||
+        value ===
+        ""
+    ) {
+        return null;
+    }
+
+    const parsed =
+        typeof value ===
+            "number"
+            ? value
+            : typeof value ===
+                "string"
+                ? Number(
+                    value,
+                )
+                : Number.NaN;
+
+    return Number.isFinite(
+        parsed,
+    )
+        ? parsed
+        : null;
+}
+
+function readOptionalNumber(
     row:
         | HistoryTelemetry
         | null,
     keys:
         string[],
 ) {
-    if (!row) {
-        return 0;
+    if (
+        !row
+    ) {
+        return null;
     }
 
     for (
         const key of keys
     ) {
-        const value =
-            row[key];
+        const parsed =
+            toOptionalNumber(
+                row[key],
+            );
 
         if (
-            typeof value ===
-            "number"
+            parsed !==
+            null
         ) {
-            return Number.isFinite(
-                value,
-            )
-                ? value
-                : 0;
-        }
-
-        if (
-            typeof value ===
-            "string"
-        ) {
-            const number =
-                Number(
-                    value,
-                );
-
-            if (
-                Number.isFinite(
-                    number,
-                )
-            ) {
-                return number;
-            }
+            return parsed;
         }
     }
 
-    return 0;
+    return null;
 }
 
-function getEnergyWh(
-    row:
-        | HistoryTelemetry
-        | null,
+function weightedAverageBuckets(
+    buckets:
+        HistoryBucket[],
+    valueKey:
+        keyof HistoryBucket,
+    countKey:
+        keyof HistoryBucket,
 ) {
-    if (!row) {
-        return 0;
+    let weightedTotal =
+        0;
+
+    let countTotal =
+        0;
+
+    for (
+        const bucket of buckets
+    ) {
+        const value =
+            toOptionalNumber(
+                bucket[valueKey],
+            );
+
+        const count =
+            toFiniteNumber(
+                bucket[countKey],
+            );
+
+        if (
+            value ===
+            null ||
+            count <=
+            0
+        ) {
+            continue;
+        }
+
+        weightedTotal +=
+            value *
+            count;
+
+        countTotal +=
+            count;
     }
 
+    return countTotal >
+        0
+        ? weightedTotal /
+        countTotal
+        : null;
+}
+
+function maxBucketValue(
+    buckets:
+        HistoryBucket[],
+    key:
+        keyof HistoryBucket,
+) {
+    let maximum:
+        number | null =
+        null;
+
+    for (
+        const bucket of buckets
+    ) {
+        const value =
+            toOptionalNumber(
+                bucket[key],
+            );
+
+        if (
+            value ===
+            null
+        ) {
+            continue;
+        }
+
+        maximum =
+            maximum ===
+                null
+                ? value
+                : Math.max(
+                    maximum,
+                    value,
+                );
+    }
+
+    return maximum;
+}
+
+function formatMetricValue(
+    value:
+        number | null,
+    digits:
+        number,
+) {
+    return value ===
+        null
+        ? "—"
+        : value.toFixed(
+            digits,
+        );
+}
+
+function formatMeasurement(
+    row:
+        HistoryTelemetry,
+    keys:
+        string[],
+    digits:
+        number,
+    unit:
+        string,
+) {
+    const value =
+        readOptionalNumber(
+            row,
+            keys,
+        );
+
+    return value ===
+        null
+        ? "—"
+        : `${value.toFixed(
+            digits,
+        )} ${unit}`;
+}
+
+function csvNumber(
+    row:
+        HistoryTelemetry,
+    keys:
+        string[],
+) {
+    const value =
+        readOptionalNumber(
+            row,
+            keys,
+        );
+
+    return value ??
+        "";
+}
+
+function csvEnergyWh(
+    row:
+        HistoryTelemetry,
+) {
     const wh =
-        getNumber(
+        readOptionalNumber(
             row,
             [
                 "energy_wh",
@@ -2150,50 +2564,31 @@ function getEnergyWh(
 
     if (
         wh !==
-        0
+        null
     ) {
         return wh;
     }
 
-    return (
-        getNumber(
+    const kwh =
+        readOptionalNumber(
             row,
             [
                 "energy_kwh",
             ],
-        ) *
-        1000
-    );
-}
+        );
 
-function average(
-    values:
-        number[],
-) {
-    if (
-        values.length ===
-        0
-    ) {
-        return 0;
-    }
-
-    return (
-        values.reduce(
-            (
-                total,
-                value,
-            ) =>
-                total +
-                value,
-            0,
-        ) /
-        values.length
-    );
+    return kwh ===
+        null
+        ? ""
+        : kwh *
+        1000;
 }
 
 function formatChartTime(
     value:
         string,
+    range:
+        TimeRange,
 ) {
     const date =
         new Date(
@@ -2208,6 +2603,21 @@ function formatChartTime(
         return "";
     }
 
+    if (
+        range ===
+        "24h"
+    ) {
+        return date.toLocaleTimeString(
+            [],
+            {
+                hour:
+                    "2-digit",
+                minute:
+                    "2-digit",
+            },
+        );
+    }
+
     return date.toLocaleString(
         [],
         {
@@ -2218,10 +2628,16 @@ function formatChartTime(
                 "2-digit",
 
             hour:
-                "2-digit",
+                range ===
+                    "7d"
+                    ? "2-digit"
+                    : undefined,
 
             minute:
-                "2-digit",
+                range ===
+                    "7d"
+                    ? "2-digit"
+                    : undefined,
         },
     );
 }

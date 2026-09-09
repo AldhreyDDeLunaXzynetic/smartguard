@@ -13,7 +13,6 @@ import {
     BarChart3,
     Bell,
     ChevronDown,
-    CirclePower,
     Gauge,
     History,
     HousePlug,

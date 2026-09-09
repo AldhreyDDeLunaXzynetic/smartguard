@@ -13,6 +13,7 @@ import {
 import {
   Activity,
   AlertCircle,
+  ArrowLeft,
   ArrowRight,
   CheckCircle2,
   Cpu,
@@ -323,94 +324,112 @@ export default function LoginPage() {
      ======================================================== */
 
   useEffect(() => {
-    const params =
-      new URLSearchParams(
-        window.location.search,
+    /*
+     * Browser-only state is initialized from sessionStorage and
+     * the URL after mount. Scheduling the work in a timer keeps
+     * the effect focused on browser synchronization and avoids a
+     * synchronous setState cascade under React 19 lint rules.
+     */
+    const timer =
+      window.setTimeout(
+        () => {
+          const params =
+            new URLSearchParams(
+              window.location.search,
+            );
+
+          const pendingEmail =
+            window.sessionStorage.getItem(
+              PENDING_EMAIL_KEY,
+            ) || "";
+
+          if (pendingEmail) {
+            setEmail(
+              pendingEmail,
+            );
+
+            setVerificationEmail(
+              pendingEmail,
+            );
+          }
+
+          setCooldown(
+            remainingCooldown(),
+          );
+
+          const verification =
+            params.get(
+              "verification",
+            );
+
+          const passwordState =
+            params.get(
+              "password",
+            );
+
+          const confirmation =
+            params.get(
+              "confirmation",
+            );
+
+          if (
+            verification ===
+            "sent" ||
+            verification ===
+            "pending"
+          ) {
+            if (pendingEmail) {
+              setShowVerification(
+                true,
+              );
+
+              void refreshVerificationStatus(
+                pendingEmail,
+              );
+            }
+
+            if (
+              verification ===
+              "sent"
+            ) {
+              setSuccessMessage(
+                "A verification email has been sent. Check your inbox.",
+              );
+            }
+          }
+
+          if (
+            passwordState ===
+            "updated"
+          ) {
+            setSuccessMessage(
+              "Your password has been updated. You can now sign in.",
+            );
+          }
+
+          if (
+            confirmation ===
+            "failed"
+          ) {
+            setErrorMessage(
+              "That verification link is invalid, expired, or has already been used.",
+            );
+
+            if (pendingEmail) {
+              void refreshVerificationStatus(
+                pendingEmail,
+              );
+            }
+          }
+        },
+        0,
       );
 
-    const pendingEmail =
-      window.sessionStorage.getItem(
-        PENDING_EMAIL_KEY,
-      ) || "";
-
-    if (pendingEmail) {
-      setEmail(
-        pendingEmail,
+    return () => {
+      window.clearTimeout(
+        timer,
       );
-
-      setVerificationEmail(
-        pendingEmail,
-      );
-    }
-
-    setCooldown(
-      remainingCooldown(),
-    );
-
-    const verification =
-      params.get(
-        "verification",
-      );
-
-    const passwordState =
-      params.get(
-        "password",
-      );
-
-    const confirmation =
-      params.get(
-        "confirmation",
-      );
-
-    if (
-      verification ===
-      "sent" ||
-      verification ===
-      "pending"
-    ) {
-      if (pendingEmail) {
-        setShowVerification(
-          true,
-        );
-
-        void refreshVerificationStatus(
-          pendingEmail,
-        );
-      }
-
-      if (
-        verification ===
-        "sent"
-      ) {
-        setSuccessMessage(
-          "A verification email has been sent. Check your inbox.",
-        );
-      }
-    }
-
-    if (
-      passwordState ===
-      "updated"
-    ) {
-      setSuccessMessage(
-        "Your password has been updated. You can now sign in.",
-      );
-    }
-
-    if (
-      confirmation ===
-      "failed"
-    ) {
-      setErrorMessage(
-        "That verification link is invalid, expired, or has already been used.",
-      );
-
-      if (pendingEmail) {
-        void refreshVerificationStatus(
-          pendingEmail,
-        );
-      }
-    }
+    };
   }, []);
 
   /* ========================================================
@@ -846,6 +865,20 @@ export default function LoginPage() {
 
         <section className="flex min-h-screen">
           <div className="mx-auto flex w-full max-w-[440px] flex-col justify-center px-6 py-10">
+
+            <div className="mb-6">
+              <Link
+                href="/"
+                className="inline-flex h-9 items-center gap-2 rounded-lg border border-[#D9E1DE] bg-white px-3.5 text-[12px] font-semibold text-[#53615C] transition hover:border-[#B7C3BE] hover:bg-[#F7F9F8] hover:text-[#17211D]"
+              >
+                <ArrowLeft
+                  className="size-4"
+                  strokeWidth={1.8}
+                />
+
+                Return home
+              </Link>
+            </div>
 
             <div className="mb-8">
               <p className="mb-2 text-[12px] font-semibold text-[#007A58]">

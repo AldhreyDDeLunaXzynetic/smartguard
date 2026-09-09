@@ -12,6 +12,7 @@ const eslintConfig = defineConfig([
     "out/**",
     "build/**",
     "next-env.d.ts",
+    "SmartGuard_Files_For_ChatGPT/**",
   ]),
 ]);
 

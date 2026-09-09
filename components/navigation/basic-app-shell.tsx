@@ -1,11 +1,17 @@
 "use client";
 
+/* eslint-disable @next/next/no-img-element */
+
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
-import { useMemo, useState } from "react";
+import {
+    useCallback,
+    useEffect,
+    useMemo,
+    useState,
+} from "react";
 
 import {
-    AlertTriangle,
     BarChart3,
     Bell,
     Command,
@@ -24,6 +30,13 @@ import { createClient } from "@/lib/supabase/client";
 
 type BasicAppShellProps = {
     children: React.ReactNode;
+};
+
+type SidebarAccount = {
+    name: string;
+    email: string;
+    initials: string;
+    avatarUrl: string | null;
 };
 
 const protectedRoutes = [
@@ -80,6 +93,357 @@ const navigationItems = [
     },
 ];
 
+const AVATAR_BUCKET =
+    "avatars";
+
+const AVATAR_SIGNED_URL_SECONDS =
+    60 * 60 * 24 * 7;
+
+const DARK_THEME_CSS = `
+html[data-smartguard-theme="dark"] {
+    color-scheme: dark;
+    background: #070908;
+}
+
+/* ============================================================
+   DARK MODE DESIGN DIRECTION
+
+   Base surfaces are neutral black / charcoal.
+   Emerald is reserved for:
+   - active navigation
+   - status dots
+   - icons
+   - chart data
+   - focused controls
+   - selected / emphasized states
+
+   This prevents the entire interface from looking green.
+============================================================ */
+
+/* ============================================================
+   PROTECTED APPLICATION CANVAS
+============================================================ */
+
+html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] {
+    background:
+        radial-gradient(
+            circle at 82% 5%,
+            rgba(33, 226, 159, 0.035),
+            transparent 28%
+        ),
+        radial-gradient(
+            circle at 16% 92%,
+            rgba(16, 185, 129, 0.020),
+            transparent 32%
+        ),
+        #070908 !important;
+    color: #f5f7f6 !important;
+}
+
+html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] main {
+    background:
+        linear-gradient(
+            180deg,
+            rgba(12, 15, 14, 0.38),
+            rgba(7, 9, 8, 0.16)
+        ) !important;
+}
+
+/* ============================================================
+   PRIMARY GLASS SURFACES
+============================================================ */
+
+html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] .bg-white,
+html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] [class~="bg-[#F7F9F8]"],
+html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] [class~="bg-[#F9FBFA]"],
+html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] [class~="bg-[#F7FBF9]"] {
+    background:
+        linear-gradient(
+            180deg,
+            rgba(18, 21, 20, 0.84),
+            rgba(12, 15, 14, 0.80)
+        ) !important;
+    border-color: rgba(255, 255, 255, 0.075) !important;
+    box-shadow:
+        inset 0 1px 0 rgba(255, 255, 255, 0.025),
+        0 16px 46px rgba(0, 0, 0, 0.18) !important;
+    backdrop-filter: blur(18px);
+    -webkit-backdrop-filter: blur(18px);
+}
+
+/* Do not give form controls card-like shadows. */
+html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] input.bg-white,
+html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] select.bg-white,
+html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] button.bg-white,
+html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] input[class~="bg-[#F7F9F8]"],
+html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] select[class~="bg-[#F7F9F8]"] {
+    box-shadow: none !important;
+}
+
+/* ============================================================
+   SOFT / SECONDARY SURFACES
+============================================================ */
+
+html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] [class~="bg-[#F2F5F4]"] {
+    background: rgba(255, 255, 255, 0.045) !important;
+    border-color: rgba(255, 255, 255, 0.065) !important;
+}
+
+/*
+ * Light-mode green-tint surfaces become neutral dark glass.
+ * Their icons/text may remain emerald, so green is an accent,
+ * not the whole card background.
+ */
+html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] [class~="bg-[#ECFDF7]"] {
+    background: rgba(255, 255, 255, 0.045) !important;
+    border-color: rgba(255, 255, 255, 0.065) !important;
+}
+
+html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] [class~="bg-[#CBD5D1]"] {
+    background: rgba(255, 255, 255, 0.14) !important;
+}
+
+/* ============================================================
+   WARNING / CRITICAL SURFACES
+============================================================ */
+
+html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] [class~="bg-[#FFF8E8]"] {
+    background: rgba(78, 53, 18, 0.44) !important;
+}
+
+html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] [class~="bg-[#FFF1F1]"],
+html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] [class~="bg-[#FFF6F6]"] {
+    background: rgba(75, 27, 25, 0.44) !important;
+}
+
+/* ============================================================
+   EMPHASIZED POWER MEASUREMENT CARD
+============================================================ */
+
+html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] [class~="bg-[#FBFFFD]"] {
+    background:
+        linear-gradient(
+            180deg,
+            rgba(19, 24, 22, 0.92),
+            rgba(13, 17, 15, 0.90)
+        ) !important;
+    border-color: rgba(46, 226, 162, 0.18) !important;
+    box-shadow:
+        inset 0 -1px 0 rgba(46, 226, 162, 0.10),
+        0 16px 44px rgba(0, 0, 0, 0.20) !important;
+}
+
+/* ============================================================
+   BORDERS / DIVIDERS
+============================================================ */
+
+html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] [class~="border-[#D9E1DE]"],
+html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] [class~="border-[#E6ECE9]"],
+html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] [class~="border-[#E3E9E6]"],
+html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] [class~="border-[#E0E7E4]"],
+html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] [class~="border-[#EDF1EF]"],
+html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] [class~="border-[#C7D2CE]"] {
+    border-color: rgba(255, 255, 255, 0.075) !important;
+}
+
+html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] [class~="border-[#A7E4CF]"] {
+    border-color: rgba(46, 226, 162, 0.18) !important;
+}
+
+html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] [class~="divide-[#E6ECE9]"],
+html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] [class~="divide-[#EDF1EF]"] {
+    border-color: rgba(255, 255, 255, 0.065) !important;
+}
+
+/* ============================================================
+   TYPOGRAPHY
+============================================================ */
+
+html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] [class~="text-[#17211D]"] {
+    color: rgba(255, 255, 255, 0.94) !important;
+}
+
+html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] [class~="text-[#33413C]"],
+html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] [class~="text-[#43504B]"],
+html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] [class~="text-[#53615C]"] {
+    color: rgba(255, 255, 255, 0.72) !important;
+}
+
+html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] [class~="text-[#66736E]"] {
+    color: rgba(255, 255, 255, 0.48) !important;
+}
+
+html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] [class~="text-[#82938C]"],
+html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] [class~="text-[#8B9692]"],
+html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] [class~="text-[#9AA5A0]"] {
+    color: rgba(255, 255, 255, 0.34) !important;
+}
+
+/* Emerald remains an accent color. */
+html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] [class~="text-[#007A58]"] {
+    color: #56dfad !important;
+}
+
+/* ============================================================
+   GREEN ACTIONS / ACTIVE STATES
+============================================================ */
+
+html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] [class~="bg-[#007A58]"] {
+    background: #087a59 !important;
+    box-shadow:
+        0 0 0 1px rgba(71, 227, 170, 0.06),
+        0 8px 22px rgba(0, 0, 0, 0.16);
+}
+
+html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] [class~="hover:bg-[#00664A]"]:hover {
+    background: #096b51 !important;
+}
+
+/*
+ * Only the ACTIVE navigation item gets a visible green surface.
+ * Previously the substring selector also matched hover:bg classes,
+ * which made every sidebar row look green.
+ */
+html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] nav a[class~="bg-[#ECFDF7]"] {
+    color: #6fe7b8 !important;
+    background:
+        linear-gradient(
+            90deg,
+            rgba(20, 113, 80, 0.30),
+            rgba(20, 113, 80, 0.12)
+        ) !important;
+    box-shadow:
+        inset 2px 0 0 rgba(65, 231, 171, 0.70) !important;
+}
+
+/* ============================================================
+   INPUTS / SELECTS / TEXTAREAS
+============================================================ */
+
+html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] input,
+html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] select,
+html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] textarea {
+    background: rgba(11, 14, 13, 0.92) !important;
+    border-color: rgba(255, 255, 255, 0.085) !important;
+    color: rgba(255, 255, 255, 0.84) !important;
+}
+
+html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] input:focus,
+html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] select:focus,
+html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] textarea:focus {
+    border-color: rgba(49, 219, 158, 0.42) !important;
+}
+
+html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] input:disabled,
+html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] textarea:disabled {
+    background: rgba(255, 255, 255, 0.035) !important;
+    color: rgba(255, 255, 255, 0.38) !important;
+}
+
+html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] input::placeholder,
+html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] textarea::placeholder {
+    color: rgba(255, 255, 255, 0.28) !important;
+}
+
+html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] option {
+    background: #0d100f;
+    color: #f2f5f4;
+}
+
+/* ============================================================
+   SIDEBAR / MOBILE NAV
+============================================================ */
+
+html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] aside {
+    background:
+        linear-gradient(
+            180deg,
+            rgba(12, 15, 14, 0.98),
+            rgba(8, 10, 9, 0.98)
+        ) !important;
+    border-color: rgba(255, 255, 255, 0.07) !important;
+    box-shadow: 14px 0 46px rgba(0, 0, 0, 0.20);
+    backdrop-filter: blur(22px);
+    -webkit-backdrop-filter: blur(22px);
+}
+
+html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] > header {
+    background: rgba(12, 15, 14, 0.96) !important;
+    border-color: rgba(255, 255, 255, 0.07) !important;
+    backdrop-filter: blur(22px);
+    -webkit-backdrop-filter: blur(22px);
+}
+
+/*
+ * Inactive navigation stays charcoal/transparent.
+ * Green appears only when active.
+ */
+html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] nav a:not([class~="bg-[#ECFDF7]"]) {
+    color: rgba(255, 255, 255, 0.56) !important;
+    background: transparent !important;
+}
+
+html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] nav a:not([class~="bg-[#ECFDF7]"]):hover {
+    color: rgba(255, 255, 255, 0.88) !important;
+    background: rgba(255, 255, 255, 0.045) !important;
+}
+
+/* ============================================================
+   STATUS DOTS / ACCENT ICONS
+============================================================ */
+
+html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] [class~="bg-[#10B981]"] {
+    box-shadow: 0 0 10px rgba(16, 185, 129, 0.34);
+}
+
+/* ============================================================
+   DASHBOARD / CHART DARK MODE
+============================================================ */
+
+html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] .recharts-cartesian-grid line {
+    stroke: rgba(255, 255, 255, 0.055) !important;
+}
+
+html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] .recharts-cartesian-axis-tick-value {
+    fill: rgba(255, 255, 255, 0.34) !important;
+}
+
+html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] .recharts-area-curve {
+    stroke: #29df9e !important;
+    filter: drop-shadow(
+        0 0 5px rgba(41, 223, 158, 0.22)
+    );
+}
+
+html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] .recharts-area-area {
+    fill: rgba(41, 223, 158, 0.13) !important;
+}
+
+/* ============================================================
+   SCROLLBAR
+============================================================ */
+
+html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] * {
+    scrollbar-color: rgba(255, 255, 255, 0.14) transparent;
+}
+
+html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] *::-webkit-scrollbar {
+    width: 10px;
+    height: 10px;
+}
+
+html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] *::-webkit-scrollbar-track {
+    background: transparent;
+}
+
+html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] *::-webkit-scrollbar-thumb {
+    background: rgba(255, 255, 255, 0.13);
+    border: 3px solid transparent;
+    border-radius: 999px;
+    background-clip: padding-box;
+}
+`;
+
 export default function BasicAppShell({
     children,
 }: BasicAppShellProps) {
@@ -97,6 +461,14 @@ export default function BasicAppShell({
     const [loggingOut, setLoggingOut] =
         useState(false);
 
+    const [
+        account,
+        setAccount,
+    ] =
+        useState<
+            SidebarAccount | null
+        >(null);
+
     const isProtectedPage =
         protectedRoutes.some(
             (route) =>
@@ -106,10 +478,214 @@ export default function BasicAppShell({
                 ),
         );
 
+    /* =========================================================
+       ACCOUNT / PROFILE AVATAR
+    ========================================================= */
+
+    const loadAccount =
+        useCallback(
+            async () => {
+                if (
+                    !isProtectedPage
+                ) {
+                    setAccount(
+                        null,
+                    );
+
+                    return;
+                }
+
+                const {
+                    data: {
+                        user,
+                    },
+                    error:
+                    userError,
+                } =
+                    await supabase
+                        .auth
+                        .getUser();
+
+                if (
+                    userError ||
+                    !user
+                ) {
+                    setAccount(
+                        null,
+                    );
+
+                    return;
+                }
+
+                const authName =
+                    typeof user
+                        .user_metadata
+                        ?.full_name ===
+                        "string"
+                        ? user
+                            .user_metadata
+                            .full_name
+                        : "";
+
+                const {
+                    data:
+                    profile,
+                    error:
+                    profileError,
+                } =
+                    await supabase
+                        .from(
+                            "profiles",
+                        )
+                        .select(
+                            `
+                            full_name,
+                            avatar_path
+                            `,
+                        )
+                        .eq(
+                            "id",
+                            user.id,
+                        )
+                        .maybeSingle();
+
+                if (
+                    profileError
+                ) {
+                    console.warn(
+                        "SmartGuard shell profile load:",
+                        profileError,
+                    );
+                }
+
+                const profileName =
+                    typeof profile
+                        ?.full_name ===
+                        "string"
+                        ? profile
+                            .full_name
+                        : "";
+
+                const name =
+                    profileName ||
+                    authName ||
+                    "SmartGuard User";
+
+                const email =
+                    user.email ??
+                    "";
+
+                const avatarPath =
+                    typeof profile
+                        ?.avatar_path ===
+                        "string"
+                        ? profile
+                            .avatar_path
+                        : null;
+
+                let avatarUrl:
+                    string | null =
+                    null;
+
+                if (
+                    avatarPath
+                ) {
+                    const {
+                        data:
+                        signed,
+                        error:
+                        signedError,
+                    } =
+                        await supabase
+                            .storage
+                            .from(
+                                AVATAR_BUCKET,
+                            )
+                            .createSignedUrl(
+                                avatarPath,
+                                AVATAR_SIGNED_URL_SECONDS,
+                            );
+
+                    if (
+                        signedError
+                    ) {
+                        console.warn(
+                            "SmartGuard shell avatar URL:",
+                            signedError,
+                        );
+                    } else {
+                        avatarUrl =
+                            signed
+                                ?.signedUrl ??
+                            null;
+                    }
+                }
+
+                setAccount({
+                    name,
+                    email,
+                    initials:
+                        getInitials(
+                            name,
+                            email,
+                        ),
+                    avatarUrl,
+                });
+            },
+            [
+                isProtectedPage,
+                supabase,
+            ],
+        );
+
+    useEffect(() => {
+        if (
+            !isProtectedPage
+        ) {
+            return;
+        }
+
+        /*
+         * Account/profile data comes from external Supabase state.
+         * Schedule the initial read from a browser callback so this
+         * effect does not synchronously trigger a state-updating
+         * async function under React 19 lint rules.
+         */
+        const initialLoadTimer =
+            window.setTimeout(
+                () => {
+                    void loadAccount();
+                },
+                0,
+            );
+
+        function handleProfileChange() {
+            void loadAccount();
+        }
+
+        window.addEventListener(
+            "smartguard-profile-change",
+            handleProfileChange,
+        );
+
+        return () => {
+            window.clearTimeout(
+                initialLoadTimer,
+            );
+
+            window.removeEventListener(
+                "smartguard-profile-change",
+                handleProfileChange,
+            );
+        };
+    }, [
+        isProtectedPage,
+        loadAccount,
+    ]);
+
     /*
-     * Authentication pages and other
-     * public pages do not receive
-     * the sidebar.
+     * Authentication pages and public pages
+     * do not receive the authenticated app shell.
      */
     if (!isProtectedPage) {
         return <>{children}</>;
@@ -144,146 +720,184 @@ export default function BasicAppShell({
     }
 
     return (
-        <div className="min-h-screen bg-[#F7F9F8] text-[#17211D]">
+        <>
+            <style>
+                {DARK_THEME_CSS}
+            </style>
 
-            {/* MOBILE HEADER */}
+            <div
+                data-smartguard-protected-shell="true"
+                className="min-h-screen bg-[#F7F9F8] text-[#17211D]"
+            >
 
-            <header className="flex h-16 items-center justify-between border-b border-[#D9E1DE] bg-white px-4 lg:hidden">
+                {/* MOBILE HEADER */}
 
-                <div className="flex items-center gap-3">
+                <header className="flex h-16 items-center justify-between border-b border-[#D9E1DE] bg-white px-4 lg:hidden">
 
-                    <div className="flex size-9 items-center justify-center rounded-lg bg-[#007A58] text-white">
-                        <Gauge className="size-5" />
-                    </div>
+                    <div className="flex items-center gap-3">
 
-                    <div>
-                        <div className="text-sm font-semibold">
-                            SmartGuard
+                        <div className="flex size-9 items-center justify-center rounded-lg bg-[#007A58] text-white">
+                            <Gauge className="size-5" />
                         </div>
 
-                        <div className="text-[10px] text-[#66736E]">
-                            Control Panel
+                        <div>
+                            <div className="text-sm font-semibold">
+                                SmartGuard
+                            </div>
+
+                            <div className="text-[10px] text-[#66736E]">
+                                Control Panel
+                            </div>
                         </div>
+
                     </div>
 
-                </div>
+                    <div className="flex items-center gap-2">
 
-                <button
-                    type="button"
-                    onClick={() =>
-                        setMobileOpen(true)
-                    }
-                    className="flex size-10 items-center justify-center rounded-lg border border-[#D9E1DE] bg-white"
-                    aria-label="Open navigation"
-                >
-                    <Menu className="size-5" />
-                </button>
-
-            </header>
-
-            <div className="flex min-h-screen">
-
-                {/* DESKTOP SIDEBAR */}
-
-                <aside className="fixed inset-y-0 left-0 z-30 hidden w-64 border-r border-[#D9E1DE] bg-white lg:flex lg:flex-col">
-
-                    <SidebarContent
-                        pathname={pathname}
-                        isActiveRoute={
-                            isActiveRoute
-                        }
-                        onLogout={
-                            handleLogout
-                        }
-                        loggingOut={
-                            loggingOut
-                        }
-                    />
-
-                </aside>
-
-                {/* MOBILE OVERLAY */}
-
-                {mobileOpen ? (
-                    <div className="fixed inset-0 z-50 lg:hidden">
+                        {account ? (
+                            <Link
+                                href="/profile"
+                                aria-label="Open profile"
+                                title={account.name}
+                                className="flex size-9 items-center justify-center overflow-hidden rounded-full border border-[#D9E1DE] bg-[#ECFDF7] text-[10px] font-bold text-[#007A58]"
+                            >
+                                {account.avatarUrl ? (
+                                    <img
+                                        src={
+                                            account.avatarUrl
+                                        }
+                                        alt={`${account.name} profile`}
+                                        className="h-full w-full object-cover"
+                                    />
+                                ) : (
+                                    account.initials
+                                )}
+                            </Link>
+                        ) : null}
 
                         <button
                             type="button"
-                            aria-label="Close navigation"
                             onClick={() =>
-                                setMobileOpen(
-                                    false,
-                                )
+                                setMobileOpen(true)
                             }
-                            className="absolute inset-0 bg-black/30"
+                            className="flex size-10 items-center justify-center rounded-lg border border-[#D9E1DE] bg-white"
+                            aria-label="Open navigation"
+                        >
+                            <Menu className="size-5" />
+                        </button>
+
+                    </div>
+
+                </header>
+
+                <div className="flex min-h-screen">
+
+                    {/* DESKTOP SIDEBAR */}
+
+                    <aside className="fixed inset-y-0 left-0 z-30 hidden w-64 border-r border-[#D9E1DE] bg-white lg:flex lg:flex-col">
+
+                        <SidebarContent
+                            account={
+                                account
+                            }
+                            isActiveRoute={
+                                isActiveRoute
+                            }
+                            onLogout={
+                                handleLogout
+                            }
+                            loggingOut={
+                                loggingOut
+                            }
                         />
 
-                        <aside className="absolute inset-y-0 left-0 flex w-72 flex-col bg-white shadow-xl">
+                    </aside>
 
-                            <div className="flex h-16 items-center justify-between border-b border-[#D9E1DE] px-4">
+                    {/* MOBILE OVERLAY */}
 
-                                <div className="font-semibold">
-                                    SmartGuard
-                                </div>
+                    {mobileOpen ? (
+                        <div className="fixed inset-0 z-50 lg:hidden">
 
-                                <button
-                                    type="button"
-                                    onClick={() =>
-                                        setMobileOpen(
-                                            false,
-                                        )
-                                    }
-                                    className="flex size-9 items-center justify-center rounded-lg border border-[#D9E1DE]"
-                                    aria-label="Close navigation"
-                                >
-                                    <X className="size-5" />
-                                </button>
-
-                            </div>
-
-                            <SidebarContent
-                                pathname={
-                                    pathname
-                                }
-                                isActiveRoute={
-                                    isActiveRoute
-                                }
-                                onNavigate={() =>
+                            <button
+                                type="button"
+                                aria-label="Close navigation"
+                                onClick={() =>
                                     setMobileOpen(
                                         false,
                                     )
                                 }
-                                onLogout={
-                                    handleLogout
-                                }
-                                loggingOut={
-                                    loggingOut
-                                }
+                                className="absolute inset-0 bg-black/50 backdrop-blur-[2px]"
                             />
 
-                        </aside>
+                            <aside className="absolute inset-y-0 left-0 flex w-72 flex-col bg-white shadow-xl">
 
-                    </div>
-                ) : null}
+                                <div className="flex h-16 items-center justify-between border-b border-[#D9E1DE] px-4">
 
-                {/* MAIN CONTENT */}
+                                    <div className="font-semibold">
+                                        SmartGuard
+                                    </div>
 
-                <main className="min-w-0 flex-1 lg:ml-64">
+                                    <button
+                                        type="button"
+                                        onClick={() =>
+                                            setMobileOpen(
+                                                false,
+                                            )
+                                        }
+                                        className="flex size-9 items-center justify-center rounded-lg border border-[#D9E1DE]"
+                                        aria-label="Close navigation"
+                                    >
+                                        <X className="size-5" />
+                                    </button>
 
-                    <div className="mx-auto w-full max-w-[1600px] p-4 sm:p-6 lg:p-8">
-                        {children}
-                    </div>
+                                </div>
 
-                </main>
+                                <SidebarContent
+                                    account={
+                                        account
+                                    }
+                                    isActiveRoute={
+                                        isActiveRoute
+                                    }
+                                    onNavigate={() =>
+                                        setMobileOpen(
+                                            false,
+                                        )
+                                    }
+                                    onLogout={
+                                        handleLogout
+                                    }
+                                    loggingOut={
+                                        loggingOut
+                                    }
+                                />
+
+                            </aside>
+
+                        </div>
+                    ) : null}
+
+                    {/* MAIN CONTENT */}
+
+                    <main className="min-w-0 flex-1 lg:ml-64">
+
+                        <div className="mx-auto w-full max-w-[1600px] p-4 sm:p-6 lg:p-8">
+                            {children}
+                        </div>
+
+                    </main>
+
+                </div>
 
             </div>
-
-        </div>
+        </>
     );
 }
 
 type SidebarContentProps = {
-    pathname: string;
+    account:
+    SidebarAccount | null;
+
     isActiveRoute: (
         href: string,
     ) => boolean;
@@ -293,7 +907,7 @@ type SidebarContentProps = {
 };
 
 function SidebarContent({
-    pathname,
+    account,
     isActiveRoute,
     onNavigate,
     onLogout,
@@ -301,25 +915,49 @@ function SidebarContent({
 }: SidebarContentProps) {
     return (
         <>
-            <div className="flex h-20 items-center border-b border-[#D9E1DE] px-5">
+            <div className="flex h-20 items-center justify-between gap-3 border-b border-[#D9E1DE] px-5">
 
-                <div className="flex items-center gap-3">
+                <div className="flex min-w-0 items-center gap-3">
 
-                    <div className="flex size-10 items-center justify-center rounded-lg bg-[#007A58] text-white">
+                    <div className="flex size-10 shrink-0 items-center justify-center rounded-lg bg-[#007A58] text-white">
                         <Gauge className="size-5" />
                     </div>
 
-                    <div>
-                        <div className="text-[15px] font-semibold">
+                    <div className="min-w-0">
+                        <div className="truncate text-[15px] font-semibold">
                             SmartGuard
                         </div>
 
-                        <div className="text-[10px] uppercase tracking-[0.12em] text-[#66736E]">
+                        <div className="truncate text-[10px] uppercase tracking-[0.12em] text-[#66736E]">
                             Control Panel
                         </div>
                     </div>
 
                 </div>
+
+                {account ? (
+                    <Link
+                        href="/profile"
+                        onClick={
+                            onNavigate
+                        }
+                        aria-label="Open profile"
+                        title={account.name}
+                        className="flex size-10 shrink-0 items-center justify-center overflow-hidden rounded-full border border-[#D9E1DE] bg-[#ECFDF7] text-[10px] font-bold text-[#007A58] shadow-sm transition hover:scale-[1.03]"
+                    >
+                        {account.avatarUrl ? (
+                            <img
+                                src={
+                                    account.avatarUrl
+                                }
+                                alt={`${account.name} profile`}
+                                className="h-full w-full object-cover"
+                            />
+                        ) : (
+                            account.initials
+                        )}
+                    </Link>
+                ) : null}
 
             </div>
 
@@ -387,6 +1025,48 @@ function SidebarContent({
 
             <div className="border-t border-[#D9E1DE] p-3">
 
+                {account ? (
+                    <Link
+                        href="/profile"
+                        onClick={
+                            onNavigate
+                        }
+                        className="mb-2 flex items-center gap-3 rounded-[10px] border border-[#D9E1DE] bg-[#F7F9F8] p-2.5 transition hover:bg-[#F2F5F4]"
+                    >
+                        <div className="flex size-9 shrink-0 items-center justify-center overflow-hidden rounded-full bg-[#ECFDF7] text-[10px] font-bold text-[#007A58]">
+
+                            {account.avatarUrl ? (
+                                <img
+                                    src={
+                                        account.avatarUrl
+                                    }
+                                    alt={`${account.name} profile`}
+                                    className="h-full w-full object-cover"
+                                />
+                            ) : (
+                                account.initials
+                            )}
+
+                        </div>
+
+                        <div className="min-w-0">
+
+                            <p className="truncate text-[11px] font-semibold text-[#17211D]">
+                                {account.name}
+                            </p>
+
+                            <p className="mt-0.5 truncate text-[8px] text-[#66736E]">
+                                {account.email}
+                            </p>
+
+                            <p className="mt-1 text-[7px] font-semibold uppercase tracking-[0.08em] text-[#007A58]">
+                                View profile
+                            </p>
+
+                        </div>
+                    </Link>
+                ) : null}
+
                 <button
                     type="button"
                     disabled={loggingOut}
@@ -409,3 +1089,53 @@ function SidebarContent({
         </>
     );
 }
+
+function getInitials(
+    name:
+        string,
+    email:
+        string,
+) {
+    const trimmedName =
+        name.trim();
+
+    if (
+        trimmedName
+    ) {
+        return trimmedName
+            .split(
+                /\s+/,
+            )
+            .slice(
+                0,
+                2,
+            )
+            .map(
+                (
+                    word,
+                ) =>
+                    word[0],
+            )
+            .join(
+                "",
+            )
+            .toUpperCase();
+    }
+
+    const emailName =
+        email.split(
+            "@",
+        )[0] ??
+        email;
+
+    return (
+        emailName
+            .slice(
+                0,
+                2,
+            )
+            .toUpperCase() ||
+        "SG"
+    );
+}
+

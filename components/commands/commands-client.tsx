@@ -238,23 +238,32 @@ export default function CommandsClient({
      */
 
     useEffect(() => {
-        setNowMs(
-            Date.now(),
-        );
+        const updateNow =
+            () => {
+                setNowMs(
+                    Date.now(),
+                );
+            };
 
-        const timer =
+        const initialTimer =
+            window.setTimeout(
+                updateNow,
+                0,
+            );
+
+        const interval =
             window.setInterval(
-                () => {
-                    setNowMs(
-                        Date.now(),
-                    );
-                },
+                updateNow,
                 1000,
             );
 
         return () => {
+            window.clearTimeout(
+                initialTimer,
+            );
+
             window.clearInterval(
-                timer,
+                interval,
             );
         };
     }, []);
@@ -1314,14 +1323,14 @@ export default function CommandsClient({
 
                     <span
                         className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[9px] font-semibold ${realtimeConnected
-                                ? "bg-[#ECFDF7] text-[#007A58]"
-                                : "bg-[#F2F5F4] text-[#66736E]"
+                            ? "bg-[#ECFDF7] text-[#007A58]"
+                            : "bg-[#F2F5F4] text-[#66736E]"
                             }`}
                     >
                         <span
                             className={`size-1.5 rounded-full ${realtimeConnected
-                                    ? "bg-[#10B981]"
-                                    : "bg-[#9CA3AF]"
+                                ? "bg-[#10B981]"
+                                : "bg-[#9CA3AF]"
                                 }`}
                         />
 
@@ -1443,8 +1452,8 @@ function PageHeader({
 
                             <span
                                 className={`size-1.5 rounded-full ${realtimeConnected
-                                        ? "bg-[#10B981]"
-                                        : "bg-[#F59E0B]"
+                                    ? "bg-[#10B981]"
+                                    : "bg-[#F59E0B]"
                                     }`}
                             />
 
@@ -1478,8 +1487,8 @@ function PageHeader({
                 >
                     <RefreshCw
                         className={`size-4 ${refreshing
-                                ? "animate-spin"
-                                : ""
+                            ? "animate-spin"
+                            : ""
                             }`}
                     />
 
@@ -1581,10 +1590,10 @@ function CommandCard({
                     onClick
                 }
                 className={`mt-4 flex h-9 w-full items-center justify-center rounded-[8px] text-[10px] font-semibold transition ${enabled
-                        ? buttonClasses[
-                        buttonTone
-                        ]
-                        : "cursor-not-allowed bg-[#E3E8E6] text-[#89948F]"
+                    ? buttonClasses[
+                    buttonTone
+                    ]
+                    : "cursor-not-allowed bg-[#E3E8E6] text-[#89948F]"
                     }`}
             >
                 {buttonLabel}
@@ -1933,14 +1942,14 @@ function ConnectionBadge({
     return (
         <span
             className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[9px] font-semibold ${online
-                    ? "bg-[#ECFDF7] text-[#007A58]"
-                    : "bg-[#F2F5F4] text-[#66736E]"
+                ? "bg-[#ECFDF7] text-[#007A58]"
+                : "bg-[#F2F5F4] text-[#66736E]"
                 }`}
         >
             <span
                 className={`size-1.5 rounded-full ${online
-                        ? "bg-[#10B981]"
-                        : "bg-[#9CA3AF]"
+                    ? "bg-[#10B981]"
+                    : "bg-[#9CA3AF]"
                     }`}
             />
 

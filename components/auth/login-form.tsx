@@ -15,6 +15,7 @@ import {
 
 import {
     AlertCircle,
+    ArrowLeft,
     ArrowRight,
     CheckCircle2,
     Eye,
@@ -123,46 +124,80 @@ export default function LoginForm() {
        ======================================================= */
 
     useEffect(() => {
-        const verification =
-            searchParams.get("verification");
+        const timer =
+            window.setTimeout(
+                () => {
+                    const verification =
+                        searchParams.get(
+                            "verification",
+                        );
 
-        const passwordState =
-            searchParams.get("password");
+                    const passwordState =
+                        searchParams.get(
+                            "password",
+                        );
 
-        const confirmation =
-            searchParams.get("confirmation");
+                    const confirmation =
+                        searchParams.get(
+                            "confirmation",
+                        );
 
-        const pendingEmail =
-            readPendingEmail();
+                    const pendingEmail =
+                        readPendingEmail();
 
-        if (pendingEmail) {
-            setEmail(pendingEmail);
-            setVerificationEmail(
-                pendingEmail,
+                    if (pendingEmail) {
+                        setEmail(
+                            pendingEmail,
+                        );
+
+                        setVerificationEmail(
+                            pendingEmail,
+                        );
+                    }
+
+                    if (
+                        verification ===
+                        "sent"
+                    ) {
+                        setShowVerification(
+                            true,
+                        );
+
+                        setSuccessMessage(
+                            "A verification link has been sent to your email address.",
+                        );
+                    }
+
+                    if (
+                        passwordState ===
+                        "updated"
+                    ) {
+                        setSuccessMessage(
+                            "Your password has been updated. You can now sign in using your new password.",
+                        );
+                    }
+
+                    if (
+                        confirmation ===
+                        "failed"
+                    ) {
+                        setShowVerification(
+                            true,
+                        );
+
+                        setErrorMessage(
+                            "The verification link is invalid or has expired. Request a new verification email below.",
+                        );
+                    }
+                },
+                0,
             );
-        }
 
-        if (verification === "sent") {
-            setShowVerification(true);
-
-            setSuccessMessage(
-                "A verification link has been sent to your email address.",
+        return () => {
+            window.clearTimeout(
+                timer,
             );
-        }
-
-        if (passwordState === "updated") {
-            setSuccessMessage(
-                "Your password has been updated. You can now sign in using your new password.",
-            );
-        }
-
-        if (confirmation === "failed") {
-            setShowVerification(true);
-
-            setErrorMessage(
-                "The verification link is invalid or has expired. Request a new verification email below.",
-            );
-        }
+        };
     }, [searchParams]);
 
     /* =======================================================
@@ -418,6 +453,24 @@ export default function LoginForm() {
 
     return (
         <div>
+
+            {/* ===================================================
+               RETURN TO LANDING PAGE
+               =================================================== */}
+
+            <div className="mb-5">
+                <Link
+                    href="/"
+                    className="inline-flex h-9 items-center gap-2 rounded-lg border border-[#D9E1DE] bg-white px-3.5 text-[12px] font-semibold text-[#53615C] transition hover:border-[#B7C3BE] hover:bg-[#F7F9F8] hover:text-[#17211D]"
+                >
+                    <ArrowLeft
+                        className="size-4"
+                        strokeWidth={1.8}
+                    />
+
+                    Return home
+                </Link>
+            </div>
 
             {/* SUCCESS MESSAGE */}
 

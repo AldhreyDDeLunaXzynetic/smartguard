@@ -8,12 +8,22 @@ import {
 import {
     Bell,
     Gauge,
+    Moon,
+    Palette,
     RotateCcw,
     Save,
     ShieldCheck,
+    Sun,
 } from "lucide-react";
 
+type Appearance =
+    | "light"
+    | "dark";
+
 type Preferences = {
+    appearance:
+    Appearance;
+
     autoRefresh:
     boolean;
 
@@ -29,6 +39,9 @@ type Preferences = {
 
 const DEFAULTS:
     Preferences = {
+    appearance:
+        "light",
+
     autoRefresh:
         true,
 
@@ -45,12 +58,63 @@ const DEFAULTS:
 const STORAGE_KEY =
     "smartguard-ui-settings";
 
+function normalizePreferences(
+    value:
+        unknown,
+):
+    Preferences {
+    if (
+        !value ||
+        typeof value !==
+        "object"
+    ) {
+        return {
+            ...DEFAULTS,
+        };
+    }
+
+    const stored =
+        value as Partial<Preferences>;
+
+    return {
+        ...DEFAULTS,
+        ...stored,
+
+        appearance:
+            stored.appearance ===
+                "dark"
+                ? "dark"
+                : "light",
+    };
+}
+
+function applyAppearance(
+    appearance:
+        Appearance,
+) {
+    document.documentElement.dataset.smartguardTheme =
+        appearance;
+
+    document.documentElement.style.colorScheme =
+        appearance;
+
+    window.dispatchEvent(
+        new CustomEvent(
+            "smartguard-theme-change",
+            {
+                detail:
+                    appearance,
+            },
+        ),
+    );
+}
+
 export default function SettingsClient() {
     const [
         settings,
         setSettings,
     ] =
-        useState(
+        useState<Preferences>(
             DEFAULTS,
         );
 
@@ -67,26 +131,120 @@ export default function SettingsClient() {
         useState(false);
 
     useEffect(() => {
+        /*
+         * localStorage is an external browser system. Read it after
+         * mount from a timer callback so client-only preference
+         * hydration does not synchronously cascade state updates
+         * from inside the effect body.
+         */
+        const timer =
+            window.setTimeout(
+                () => {
+                    try {
+                        const raw =
+                            window.localStorage.getItem(
+                                STORAGE_KEY,
+                            );
+
+                        const loaded =
+                            raw
+                                ? normalizePreferences(
+                                    JSON.parse(
+                                        raw,
+                                    ),
+                                )
+                                : {
+                                    ...DEFAULTS,
+                                };
+
+                        setSettings(
+                            loaded,
+                        );
+
+                        applyAppearance(
+                            loaded.appearance,
+                        );
+                    } catch {
+                        setSettings({
+                            ...DEFAULTS,
+                        });
+
+                        applyAppearance(
+                            "light",
+                        );
+                    }
+
+                    setReady(
+                        true,
+                    );
+                },
+                0,
+            );
+
+        return () => {
+            window.clearTimeout(
+                timer,
+            );
+        };
+    }, []);
+
+    function changeAppearance(
+        appearance:
+            Appearance,
+    ) {
+        setSettings(
+            (
+                current,
+            ) => ({
+                ...current,
+                appearance,
+            }),
+        );
+
+        /*
+         * Appearance is applied and persisted immediately.
+         * Other unsaved settings are not accidentally saved.
+         */
         try {
             const raw =
                 window.localStorage.getItem(
                     STORAGE_KEY,
                 );
 
-            if (raw) {
-                setSettings({
-                    ...DEFAULTS,
-                    ...JSON.parse(
-                        raw,
-                    ),
-                });
-            }
+            const stored =
+                raw
+                    ? normalizePreferences(
+                        JSON.parse(
+                            raw,
+                        ),
+                    )
+                    : {
+                        ...DEFAULTS,
+                    };
+
+            window.localStorage.setItem(
+                STORAGE_KEY,
+                JSON.stringify({
+                    ...stored,
+                    appearance,
+                }),
+            );
         } catch {
-            // Ignore invalid local preferences.
+            window.localStorage.setItem(
+                STORAGE_KEY,
+                JSON.stringify({
+                    ...DEFAULTS,
+                    appearance,
+                }),
+            );
         }
 
-        setReady(true);
-    }, []);
+        applyAppearance(
+            appearance,
+        );
+
+        setSaved(false);
+    }
 
     function save() {
         window.localStorage.setItem(
@@ -94,6 +252,10 @@ export default function SettingsClient() {
             JSON.stringify(
                 settings,
             ),
+        );
+
+        applyAppearance(
+            settings.appearance,
         );
 
         setSaved(true);
@@ -108,12 +270,16 @@ export default function SettingsClient() {
     }
 
     function reset() {
-        setSettings(
-            DEFAULTS,
-        );
+        setSettings({
+            ...DEFAULTS,
+        });
 
         window.localStorage.removeItem(
             STORAGE_KEY,
+        );
+
+        applyAppearance(
+            "light",
         );
 
         setSaved(false);
@@ -141,6 +307,78 @@ export default function SettingsClient() {
                 </p>
 
             </header>
+
+            {/* ==================================================
+                APPEARANCE
+            ================================================== */}
+
+            <section className="rounded-[16px] border border-[#D9E1DE] bg-white p-6">
+
+                <div className="flex items-center gap-3">
+
+                    <div className="flex size-10 items-center justify-center rounded-[9px] bg-[#ECFDF7] text-[#007A58]">
+                        <Palette className="size-5" />
+                    </div>
+
+                    <div>
+                        <h2 className="text-[14px] font-semibold text-[#17211D]">
+                            Appearance
+                        </h2>
+
+                        <p className="mt-1 text-[10px] text-[#82938C]">
+                            Choose how the authenticated SmartGuard control panel looks.
+                        </p>
+                    </div>
+
+                </div>
+
+                <div className="mt-5 grid gap-3 sm:grid-cols-2">
+
+                    <AppearanceOption
+                        title="Light"
+                        description="Clean white interface with restrained SmartGuard green accents."
+                        icon={
+                            <Sun className="size-5" />
+                        }
+                        selected={
+                            settings.appearance ===
+                            "light"
+                        }
+                        onClick={() =>
+                            changeAppearance(
+                                "light",
+                            )
+                        }
+                    />
+
+                    <AppearanceOption
+                        title="Dark"
+                        description="Deep charcoal glass surfaces with emerald highlights and softer contrast."
+                        icon={
+                            <Moon className="size-5" />
+                        }
+                        selected={
+                            settings.appearance ===
+                            "dark"
+                        }
+                        onClick={() =>
+                            changeAppearance(
+                                "dark",
+                            )
+                        }
+                    />
+
+                </div>
+
+                <p className="mt-3 text-[9px] leading-5 text-[#82938C]">
+                    Appearance changes immediately and is remembered on this browser. Light mode is the default for new users and cleared settings.
+                </p>
+
+            </section>
+
+            {/* ==================================================
+                MONITORING
+            ================================================== */}
 
             <section className="rounded-[16px] border border-[#D9E1DE] bg-white p-6">
 
@@ -291,6 +529,10 @@ export default function SettingsClient() {
 
             </section>
 
+            {/* ==================================================
+                ALERTS
+            ================================================== */}
+
             <section className="rounded-[16px] border border-[#D9E1DE] bg-white p-6">
 
                 <div className="flex items-center gap-3">
@@ -338,6 +580,10 @@ export default function SettingsClient() {
                 </div>
 
             </section>
+
+            {/* ==================================================
+                SAFETY NOTE
+            ================================================== */}
 
             <section className="rounded-[16px] border border-[#D9E1DE] bg-[#F7FBF9] p-5">
 
@@ -392,6 +638,80 @@ export default function SettingsClient() {
             </div>
 
         </div>
+    );
+}
+
+function AppearanceOption({
+    title,
+    description,
+    icon,
+    selected,
+    onClick,
+}: {
+    title:
+    string;
+
+    description:
+    string;
+
+    icon:
+    React.ReactNode;
+
+    selected:
+    boolean;
+
+    onClick:
+    () => void;
+}) {
+    return (
+        <button
+            type="button"
+            aria-pressed={
+                selected
+            }
+            onClick={
+                onClick
+            }
+            className={[
+                "flex min-h-[118px] items-start gap-4 rounded-[12px] border p-4 text-left transition",
+                selected
+                    ? "border-[#007A58] bg-[#ECFDF7]"
+                    : "border-[#D9E1DE] bg-white hover:bg-[#F7F9F8]",
+            ].join(" ")}
+        >
+            <div
+                className={[
+                    "flex size-10 shrink-0 items-center justify-center rounded-[10px]",
+                    selected
+                        ? "bg-[#007A58] text-white"
+                        : "bg-[#F2F5F4] text-[#66736E]",
+                ].join(" ")}
+            >
+                {icon}
+            </div>
+
+            <div className="min-w-0">
+
+                <div className="flex items-center gap-2">
+
+                    <p className="text-[12px] font-semibold text-[#17211D]">
+                        {title}
+                    </p>
+
+                    {selected ? (
+                        <span className="rounded-full bg-[#007A58] px-2 py-0.5 text-[7px] font-semibold uppercase tracking-[0.08em] text-white">
+                            Active
+                        </span>
+                    ) : null}
+
+                </div>
+
+                <p className="mt-1.5 text-[9px] leading-5 text-[#82938C]">
+                    {description}
+                </p>
+
+            </div>
+        </button>
     );
 }
 

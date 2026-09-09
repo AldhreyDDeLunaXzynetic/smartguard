@@ -1,5 +1,7 @@
 "use client";
 
+import Image from "next/image";
+
 import type { ReactNode } from "react";
 
 import {
@@ -25,6 +27,7 @@ type Developer = {
     specialties: string[];
     contribution: string;
     initials: string;
+    image: string;
     icon: ReactNode;
 };
 
@@ -45,6 +48,7 @@ const developers: Developer[] = [
         contribution:
             "Led the overall development of SmartGuard and supervised the project's technical implementation. Responsible for the complete SmartGuard website, database setup, Supabase configuration, authentication infrastructure, Resend email integration, and overall coordination of project development.",
         initials: "AD",
+        image: "/developers/aldhrey-de-luna.png",
         icon: <Code2 className="size-[18px]" />,
     },
     {
@@ -62,6 +66,7 @@ const developers: Developer[] = [
         contribution:
             "Led the SmartGuard hardware development process, including materials research, component evaluation, hardware compatibility checking, hardware planning, and development of the physical chassis and enclosure.",
         initials: "HA",
+        image: "/developers/hannah-abesamis.png",
         icon: <CircuitBoard className="size-[18px]" />,
     },
     {
@@ -79,6 +84,7 @@ const developers: Developer[] = [
         contribution:
             "Responsible for SmartGuard's schematic development, 3D design work, PCB preparation and etching, and the fabrication of the physical electronic hardware used in the project.",
         initials: "IY",
+        image: "/developers/ivan-yalung.png",
         icon: <Wrench className="size-[18px]" />,
     },
     {
@@ -96,6 +102,7 @@ const developers: Developer[] = [
         contribution:
             "Responsible for mathematical and electrical calculations used throughout the SmartGuard project, including current and related engineering computations. Led the research paper and coordinated the project's technical documentation.",
         initials: "LE",
+        image: "/developers/louise-espiritu.png",
         icon: <FileText className="size-[18px]" />,
     },
     {
@@ -113,6 +120,7 @@ const developers: Developer[] = [
         contribution:
             "Responsible for quality assurance and system verification after features were developed. Tested SmartGuard functions, checked expected behavior, identified issues, and helped verify that completed features operated correctly.",
         initials: "RL",
+        image: "/developers/reymark-laxa.png",
         icon: <FlaskConical className="size-[18px]" />,
     },
 ];
@@ -215,9 +223,6 @@ export default function DevelopersSection() {
                                 developer={
                                     developer
                                 }
-                                index={
-                                    index
-                                }
                                 reverse={
                                     index % 2 ===
                                     1
@@ -243,12 +248,10 @@ export default function DevelopersSection() {
 
 function DeveloperProfile({
     developer,
-    index,
     reverse,
     light,
 }: {
     developer: Developer;
-    index: number;
     reverse: boolean;
     light: boolean;
 }) {
@@ -351,7 +354,7 @@ function DeveloperProfile({
                             : ""
                     }
                 >
-                    <DeveloperPhotoPlaceholder
+                    <DeveloperPhoto
                         developer={
                             developer
                         }
@@ -602,10 +605,10 @@ function DeveloperProfile({
 }
 
 /* ============================================================
-   PHOTO PLACEHOLDER
+   DEVELOPER PHOTO
 ============================================================ */
 
-function DeveloperPhotoPlaceholder({
+function DeveloperPhoto({
     developer,
     light,
 }: {
@@ -630,31 +633,31 @@ function DeveloperPhotoPlaceholder({
                 className={[
                     "absolute inset-0",
                     light
-                        ? "opacity-[0.22]"
-                        : "opacity-[0.12]",
+                        ? "opacity-[0.18]"
+                        : "opacity-[0.10]",
                 ].join(" ")}
                 style={{
                     backgroundImage:
                         light
                             ? "linear-gradient(rgba(0,122,88,0.12) 1px, transparent 1px), linear-gradient(90deg, rgba(0,122,88,0.12) 1px, transparent 1px)"
-                            : "linear-gradient(rgba(52,211,153,0.16) 1px, transparent 1px), linear-gradient(90deg, rgba(52,211,153,0.16) 1px, transparent 1px)",
+                            : "linear-gradient(rgba(52,211,153,0.13) 1px, transparent 1px), linear-gradient(90deg, rgba(52,211,153,0.13) 1px, transparent 1px)",
                     backgroundSize:
                         "34px 34px",
                 }}
             />
 
-            {/* LIGHT */}
+            {/* AMBIENT LIGHT */}
 
             <div
                 className={[
-                    "absolute left-1/2 top-[42%] size-[280px] -translate-x-1/2 -translate-y-1/2 rounded-full blur-[70px]",
+                    "absolute left-1/2 top-[42%] size-[320px] -translate-x-1/2 -translate-y-1/2 rounded-full blur-[80px]",
                     light
-                        ? "bg-[#10B981]/[0.09]"
-                        : "bg-[#10B981]/[0.07]",
+                        ? "bg-[#10B981]/[0.08]"
+                        : "bg-[#10B981]/[0.06]",
                 ].join(" ")}
             />
 
-            {/* CIRCLE 1 */}
+            {/* ORBIT 1 */}
 
             <motion.div
                 animate={
@@ -670,14 +673,14 @@ function DeveloperPhotoPlaceholder({
                     ease: "linear",
                 }}
                 className={[
-                    "absolute left-1/2 top-[42%] size-[240px] -translate-x-1/2 -translate-y-1/2 rounded-full border",
+                    "absolute left-1/2 top-[42%] size-[270px] -translate-x-1/2 -translate-y-1/2 rounded-full border",
                     light
-                        ? "border-[#007A58]/12"
+                        ? "border-[#007A58]/10"
                         : "border-[#34D399]/10",
                 ].join(" ")}
             />
 
-            {/* CIRCLE 2 */}
+            {/* ORBIT 2 */}
 
             <motion.div
                 animate={
@@ -693,52 +696,82 @@ function DeveloperPhotoPlaceholder({
                     ease: "linear",
                 }}
                 className={[
-                    "absolute left-1/2 top-[42%] size-[190px] -translate-x-1/2 -translate-y-1/2 rounded-full border",
+                    "absolute left-1/2 top-[42%] size-[218px] -translate-x-1/2 -translate-y-1/2 rounded-full border",
                     light
-                        ? "border-[#007A58]/8"
-                        : "border-white/[0.06]",
+                        ? "border-[#007A58]/7"
+                        : "border-white/[0.055]",
                 ].join(" ")}
             />
 
-            {/* PERSON PLACEHOLDER */}
+            {/* DEVELOPER PHOTO */}
 
             <motion.div
                 whileHover={
                     reduceMotion
                         ? undefined
                         : {
-                            scale: 1.035,
+                            scale: 1.025,
                         }
                 }
                 transition={{
                     duration: 0.3,
                 }}
                 className={[
-                    "absolute left-1/2 top-[42%] flex size-[150px] -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full border shadow-[0_20px_60px_rgba(0,0,0,0.13)]",
+                    "absolute left-1/2 top-[42%] size-[190px] -translate-x-1/2 -translate-y-1/2 overflow-hidden rounded-full border shadow-[0_24px_70px_rgba(0,0,0,0.18)] sm:size-[210px]",
                     light
                         ? "border-[#AFCFC2] bg-white"
-                        : "border-[#34D399]/20 bg-[#10281E]",
+                        : "border-[#34D399]/18 bg-[#10281E]",
                 ].join(" ")}
             >
-                <span
+                <Image
+                    src={
+                        developer.image
+                    }
+                    alt={`${developer.name} — SmartGuard development team`}
+                    fill
+                    sizes="(min-width: 640px) 210px, 190px"
+                    className="object-cover object-center"
+                    onError={(
+                        event,
+                    ) => {
+                        event.currentTarget.style.display =
+                            "none";
+
+                        const fallback =
+                            event.currentTarget
+                                .nextElementSibling as HTMLElement | null;
+
+                        if (
+                            fallback
+                        ) {
+                            fallback.style.display =
+                                "flex";
+                        }
+                    }}
+                />
+
+                <div
                     className={[
-                        "text-[38px] font-semibold tracking-[-0.06em]",
+                        "absolute inset-0 hidden items-center justify-center",
                         light
-                            ? "text-[#007A58]"
-                            : "text-[#6BE6B5]",
+                            ? "bg-white text-[#007A58]"
+                            : "bg-[#10281E] text-[#6BE6B5]",
                     ].join(" ")}
+                    aria-hidden="true"
                 >
-                    {developer.initials}
-                </span>
+                    <span className="text-[38px] font-semibold tracking-[-0.06em]">
+                        {developer.initials}
+                    </span>
+                </div>
             </motion.div>
 
             {/* PHOTO LABEL */}
 
-            <div className="absolute left-1/2 top-[calc(42%+115px)] -translate-x-1/2">
+            <div className="absolute left-1/2 top-[calc(42%+135px)] -translate-x-1/2">
 
                 <div
                     className={[
-                        "flex items-center gap-2 rounded-full border px-3 py-2",
+                        "flex items-center gap-2 rounded-full border px-3 py-2 backdrop-blur-md",
                         light
                             ? "border-[#C8D8D1] bg-white/85"
                             : "border-white/[0.07] bg-[#08140F]/85",
@@ -755,7 +788,7 @@ function DeveloperPhotoPlaceholder({
                                 : "text-white/38",
                         ].join(" ")}
                     >
-                        Developer Photo Placeholder
+                        SmartGuard Development Team
                     </span>
 
                 </div>
@@ -787,7 +820,7 @@ function DeveloperPhotoPlaceholder({
                                 : "text-white/50",
                         ].join(" ")}
                     >
-                        SmartGuard Development Team
+                        {developer.name}
                     </p>
 
                 </div>

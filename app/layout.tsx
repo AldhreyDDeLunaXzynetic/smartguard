@@ -12,13 +12,60 @@ export const metadata: Metadata = {
     "IoT-Based Smart Plug Monitoring and Protection System",
 };
 
+const THEME_BOOTSTRAP_SCRIPT = `
+(function () {
+    var theme = "light";
+
+    try {
+        var raw =
+            window.localStorage.getItem(
+                "smartguard-ui-settings"
+            );
+
+        if (raw) {
+            var parsed =
+                JSON.parse(raw);
+
+            if (
+                parsed &&
+                parsed.appearance === "dark"
+            ) {
+                theme = "dark";
+            }
+        }
+    } catch (error) {
+        theme = "light";
+    }
+
+    document.documentElement.dataset.smartguardTheme =
+        theme;
+
+    document.documentElement.style.colorScheme =
+        theme;
+})();
+`;
+
 export default function RootLayout({
   children,
 }: Readonly<{
-  children: React.ReactNode;
+  children:
+  React.ReactNode;
 }>) {
   return (
-    <html lang="en">
+    <html
+      lang="en"
+      data-smartguard-theme="light"
+      suppressHydrationWarning
+    >
+      <head>
+        <script
+          dangerouslySetInnerHTML={{
+            __html:
+              THEME_BOOTSTRAP_SCRIPT,
+          }}
+        />
+      </head>
+
       <body>
         <BasicAppShell>
           {children}
