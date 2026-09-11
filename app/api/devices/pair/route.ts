@@ -1,501 +1,961 @@
+import crypto from "node:crypto";
+
 import {
-    createHmac,
-    timingSafeEqual,
-} from "node:crypto";
+    NextResponse,
+} from "next/server";
 
-import { NextResponse } from "next/server";
+import {
+    createClient as createAdminClient,
+} from "@supabase/supabase-js";
 
-import { createAdminClient } from "@/lib/supabase/admin";
-import { createClient } from "@/lib/supabase/server";
+import {
+    createClient as createServerClient,
+} from "@/lib/supabase/server";
 
-export const runtime = "nodejs";
 
 type PairRequestBody = {
-    deviceCode?: unknown;
+    deviceId?: unknown;
     pairingCode?: unknown;
 };
 
-const pairingAttempts = new Map<
-    string,
-    {
-        count: number;
-        resetAt: number;
-    }
->();
 
-const RATE_LIMIT_WINDOW =
-    10 * 60 * 1000;
-
-const RATE_LIMIT_MAX_ATTEMPTS =
-    6;
-
-function checkRateLimit(
-    key: string,
-) {
-    const now = Date.now();
-
-    const existing =
-        pairingAttempts.get(key);
-
-    if (
-        !existing ||
-        existing.resetAt <= now
-    ) {
-        pairingAttempts.set(key, {
-            count: 1,
-            resetAt:
-                now +
-                RATE_LIMIT_WINDOW,
-        });
-
-        return true;
-    }
-
-    if (
-        existing.count >=
-        RATE_LIMIT_MAX_ATTEMPTS
-    ) {
-        return false;
-    }
-
-    existing.count += 1;
-
-    pairingAttempts.set(
-        key,
-        existing,
-    );
-
-    return true;
-}
-
-function normalizeDeviceCode(
-    value: string,
-) {
-    return value
-        .trim()
-        .toUpperCase();
-}
-
-function normalizePairingCode(
-    value: string,
-) {
-    return value
-        .replace(/\s/g, "")
-        .trim();
-}
-
-function createPairingHash(
-    deviceId: string,
-    pairingCode: string,
-) {
-    const pepper =
-        process.env
-            .DEVICE_PAIRING_PEPPER;
-
-    if (!pepper) {
-        throw new Error(
-            "DEVICE_PAIRING_PEPPER is not configured.",
-        );
-    }
-
-    return createHmac(
-        "sha256",
-        pepper,
-    )
-        .update(
-            `${deviceId}:${pairingCode}`,
-        )
-        .digest("hex");
-}
-
-function hashesMatch(
-    expectedHash: string,
-    storedHash: string,
-) {
-    try {
-        const expected =
-            Buffer.from(
-                expectedHash,
-                "hex",
-            );
-
-        const stored =
-            Buffer.from(
-                storedHash,
-                "hex",
-            );
-
-        if (
-            expected.length !==
-            stored.length
-        ) {
-            return false;
-        }
-
-        return timingSafeEqual(
-            expected,
-            stored,
-        );
-    } catch {
-        return false;
-    }
-}
+/*
+ * ============================================================
+ * SMARTGUARD DEVICE PAIRING
+ *
+ * POST /api/devices/pair
+ *
+ * Customer:
+ *
+ * Device ID:
+ * 482731
+ *
+ * Pairing Code:
+ * SG-K7P4-82MX
+ *
+ * First successful pairing:
+ *
+ * role = owner
+ * primary owner = true
+ * ============================================================
+ */
 
 export async function POST(
     request: Request,
 ) {
+
+    /*
+     * ========================================================
+     * 1. AUTHENTICATE USER
+     * ========================================================
+     */
+
+    const supabase =
+        await createServerClient();
+
+
+    const {
+        data: {
+            user,
+        },
+        error:
+        userError,
+    } =
+        await supabase
+            .auth
+            .getUser();
+
+
+    if (
+        userError ||
+        !user
+    ) {
+
+        return NextResponse.json(
+            {
+                error:
+                    "You must be signed in to pair a SmartGuard device.",
+            },
+            {
+                status: 401,
+            },
+        );
+
+    }
+
+
+    /*
+     * ========================================================
+     * 2. READ REQUEST BODY
+     * ========================================================
+     */
+
+    let body:
+        PairRequestBody |
+        null =
+        null;
+
+
     try {
-        const supabase =
-            await createClient();
 
-        const {
-            data: { user },
-            error: userError,
-        } =
-            await supabase.auth.getUser();
+        body =
+            await request
+                .json();
 
-        if (
-            userError ||
-            !user
-        ) {
-            return NextResponse.json(
-                {
-                    error:
-                        "You must be signed in to pair a SmartGuard device.",
-                },
-                {
-                    status: 401,
-                },
-            );
-        }
+    } catch {
 
-        const forwardedFor =
-            request.headers.get(
-                "x-forwarded-for",
-            );
+        return NextResponse.json(
+            {
+                error:
+                    "Invalid pairing request.",
+            },
+            {
+                status: 400,
+            },
+        );
 
-        const ip =
-            request.headers.get(
-                "cf-connecting-ip",
-            ) ||
-            forwardedFor
-                ?.split(",")[0]
-                ?.trim() ||
-            "local";
+    }
 
-        const rateLimitKey =
-            `${user.id}:${ip}`;
 
-        if (
-            !checkRateLimit(
-                rateLimitKey,
-            )
-        ) {
-            return NextResponse.json(
-                {
-                    error:
-                        "Too many pairing attempts. Please wait a few minutes and try again.",
-                },
-                {
-                    status: 429,
-                },
-            );
-        }
+    /*
+     * ========================================================
+     * 3. NORMALIZE INPUT
+     * ========================================================
+     */
 
-        let body: PairRequestBody;
-
-        try {
-            body =
-                (await request.json()) as PairRequestBody;
-        } catch {
-            return NextResponse.json(
-                {
-                    error:
-                        "Invalid request.",
-                },
-                {
-                    status: 400,
-                },
-            );
-        }
-
-        if (
-            typeof body.deviceCode !==
-            "string" ||
-            typeof body.pairingCode !==
+    const deviceId =
+        typeof body
+            ?.deviceId ===
             "string"
-        ) {
-            return NextResponse.json(
-                {
-                    error:
-                        "Device ID and pairing code are required.",
-                },
-                {
-                    status: 400,
-                },
-            );
-        }
+            ? body
+                .deviceId
+                .trim()
+            : "";
 
-        const deviceCode =
-            normalizeDeviceCode(
-                body.deviceCode,
-            );
 
-        const pairingCode =
-            normalizePairingCode(
-                body.pairingCode,
-            );
+    const pairingCode =
+        typeof body
+            ?.pairingCode ===
+            "string"
+            ? body
+                .pairingCode
+                .trim()
+                .toUpperCase()
+            : "";
 
-        if (
-            !deviceCode ||
-            deviceCode.length > 64
-        ) {
-            return NextResponse.json(
-                {
-                    error:
-                        "Enter a valid SmartGuard Device ID.",
+
+    /*
+     * ========================================================
+     * 4. VALIDATE DEVICE ID
+     * ========================================================
+     */
+
+    if (
+        !/^\d{6}$/.test(
+            deviceId,
+        )
+    ) {
+
+        return NextResponse.json(
+            {
+                error:
+                    "Device ID must contain exactly 6 numbers.",
+            },
+            {
+                status: 400,
+            },
+        );
+
+    }
+
+
+    /*
+     * ========================================================
+     * 5. VALIDATE PAIRING CODE
+     * ========================================================
+     */
+
+    if (
+        !/^SG-[A-Z0-9]{4}-[A-Z0-9]{4}$/.test(
+            pairingCode,
+        )
+    ) {
+
+        return NextResponse.json(
+            {
+                error:
+                    "Enter the pairing code supplied with your SmartGuard device.",
+            },
+            {
+                status: 400,
+            },
+        );
+
+    }
+
+
+    /*
+     * ========================================================
+     * 6. LOAD PRIVATE SERVER CONFIGURATION
+     * ========================================================
+     */
+
+    const supabaseUrl =
+        process.env
+            .NEXT_PUBLIC_SUPABASE_URL;
+
+
+    const serviceRoleKey =
+        process.env
+            .SUPABASE_SERVICE_ROLE_KEY;
+
+
+    const pepper =
+        process.env
+            .DEVICE_PAIRING_PEPPER;
+
+
+    if (
+        !supabaseUrl ||
+        !serviceRoleKey ||
+        !pepper
+    ) {
+
+        console.error(
+            "SmartGuard pairing configuration missing.",
+            {
+                hasSupabaseUrl:
+                    Boolean(
+                        supabaseUrl,
+                    ),
+
+                hasServiceRoleKey:
+                    Boolean(
+                        serviceRoleKey,
+                    ),
+
+                hasPairingPepper:
+                    Boolean(
+                        pepper,
+                    ),
+            },
+        );
+
+
+        return NextResponse.json(
+            {
+                error:
+                    "Device pairing is temporarily unavailable.",
+            },
+            {
+                status: 500,
+            },
+        );
+
+    }
+
+
+    /*
+     * ========================================================
+     * 7. ADMIN CLIENT
+     *
+     * SERVER ONLY.
+     * ========================================================
+     */
+
+    const admin =
+        createAdminClient(
+            supabaseUrl,
+            serviceRoleKey,
+            {
+                auth: {
+
+                    persistSession:
+                        false,
+
+                    autoRefreshToken:
+                        false,
+
+                    detectSessionInUrl:
+                        false,
+
                 },
-                {
-                    status: 400,
-                },
-            );
-        }
+            },
+        );
 
-        if (
-            !/^\d{6}$/.test(
-                pairingCode,
+
+    /*
+     * ========================================================
+     * 8. SELF-HEAL USER PROFILE
+     *
+     * This handles older accounts created before
+     * the automatic auth-user trigger existed.
+     *
+     * IMPORTANT:
+     *
+     * We only create a profile for the CURRENT
+     * authenticated user.
+     * ========================================================
+     */
+
+    const {
+        data:
+        existingProfile,
+        error:
+        existingProfileError,
+    } =
+        await admin
+            .from(
+                "profiles",
             )
-        ) {
-            return NextResponse.json(
-                {
-                    error:
-                        "Enter the 6-digit pairing code printed with the device.",
-                },
-                {
-                    status: 400,
-                },
-            );
-        }
+            .select(
+                "id",
+            )
+            .eq(
+                "id",
+                user.id,
+            )
+            .maybeSingle();
 
-        const admin =
-            createAdminClient();
+
+    if (existingProfileError) {
+
+        console.error(
+            "SmartGuard admin profile lookup failed:",
+            {
+                message:
+                    existingProfileError.message,
+
+                code:
+                    existingProfileError.code,
+
+                details:
+                    existingProfileError.details,
+
+                hint:
+                    existingProfileError.hint,
+
+                userId:
+                    user.id,
+            },
+        );
+
+
+        return NextResponse.json(
+            {
+                error:
+                    "Unable to initialize your SmartGuard profile.",
+            },
+            {
+                status: 500,
+            },
+        );
+
+    }
+
+
+    if (!existingProfile) {
+
+        const metadataName =
+            typeof user
+                .user_metadata
+                ?.full_name ===
+                "string"
+                ? user
+                    .user_metadata
+                    .full_name
+                    .trim()
+                : "";
+
+
+        const emailName =
+            user
+                .email
+                ?.split(
+                    "@",
+                )[0]
+                ?.trim() ??
+            "";
+
+
+        const fullName =
+            metadataName ||
+            emailName ||
+            "SmartGuard User";
+
 
         const {
-            data: device,
-            error: deviceError,
-        } =
-            await admin
-                .from("devices")
-                .select(
-                    "id, device_code, name",
-                )
-                .ilike(
-                    "device_code",
-                    deviceCode,
-                )
-                .maybeSingle();
-
-        if (
-            deviceError ||
-            !device
-        ) {
-            return NextResponse.json(
-                {
-                    error:
-                        "Invalid Device ID or pairing code.",
-                },
-                {
-                    status: 400,
-                },
-            );
-        }
-
-        const {
-            data: secret,
-            error: secretError,
+            error:
+            createProfileError,
         } =
             await admin
                 .from(
-                    "device_pairing_secrets",
+                    "profiles",
                 )
-                .select(
-                    "pairing_hash, is_active",
-                )
-                .eq(
-                    "device_id",
-                    device.id,
-                )
-                .maybeSingle();
-
-        if (
-            secretError ||
-            !secret ||
-            !secret.is_active
-        ) {
-            return NextResponse.json(
-                {
-                    error:
-                        "This SmartGuard device cannot currently be paired.",
-                },
-                {
-                    status: 409,
-                },
-            );
-        }
-
-        const expectedHash =
-            createPairingHash(
-                device.id,
-                pairingCode,
-            );
-
-        if (
-            !hashesMatch(
-                expectedHash,
-                secret.pairing_hash,
-            )
-        ) {
-            return NextResponse.json(
-                {
-                    error:
-                        "Invalid Device ID or pairing code.",
-                },
-                {
-                    status: 400,
-                },
-            );
-        }
-
-        const {
-            data: claimResult,
-            error: claimError,
-        } =
-            await admin.rpc(
-                "claim_device_after_pairing_verification",
-                {
-                    p_user_id:
+                .insert({
+                    id:
                         user.id,
 
-                    p_device_id:
-                        device.id,
-                },
-            );
+                    full_name:
+                        fullName,
+                });
 
-        if (claimError) {
-            console.error(
-                "SmartGuard device claim failed:",
-                claimError,
-            );
 
-            return NextResponse.json(
-                {
-                    error:
-                        "SmartGuard could not complete device pairing.",
-                },
-                {
-                    status: 500,
-                },
-            );
+        if (createProfileError) {
+
+            /*
+             * Another request may have created
+             * the row at the same time.
+             */
+
+            if (
+                createProfileError.code !==
+                "23505"
+            ) {
+
+                console.error(
+                    "SmartGuard profile auto-creation failed:",
+                    {
+                        message:
+                            createProfileError.message,
+
+                        code:
+                            createProfileError.code,
+
+                        details:
+                            createProfileError.details,
+
+                        hint:
+                            createProfileError.hint,
+
+                        userId:
+                            user.id,
+                    },
+                );
+
+
+                return NextResponse.json(
+                    {
+                        error:
+                            "Unable to initialize your SmartGuard profile.",
+                    },
+                    {
+                        status: 500,
+                    },
+                );
+
+            }
+
         }
 
+    }
+
+
+    /*
+     * ========================================================
+     * 9. FIND DEVICE BY CUSTOMER-FACING DEVICE ID
+     * ========================================================
+     */
+
+    const {
+        data:
+        device,
+        error:
+        deviceError,
+    } =
+        await admin
+            .from(
+                "devices",
+            )
+            .select(
+                `
+                id,
+                pairing_id,
+                device_code,
+                name,
+                location,
+                is_pairable,
+                claimed_at
+                `,
+            )
+            .eq(
+                "pairing_id",
+                deviceId,
+            )
+            .maybeSingle();
+
+
+    if (deviceError) {
+
+        console.error(
+            "SmartGuard device lookup failed:",
+            {
+                message:
+                    deviceError.message,
+
+                code:
+                    deviceError.code,
+
+                details:
+                    deviceError.details,
+
+                hint:
+                    deviceError.hint,
+            },
+        );
+
+
+        return NextResponse.json(
+            {
+                error:
+                    "Unable to verify this SmartGuard device.",
+            },
+            {
+                status: 500,
+            },
+        );
+
+    }
+
+
+    /*
+     * Deliberately do not reveal whether
+     * the Device ID specifically exists.
+     */
+
+    if (!device) {
+
+        return NextResponse.json(
+            {
+                error:
+                    "The Device ID or pairing code is incorrect.",
+            },
+            {
+                status: 400,
+            },
+        );
+
+    }
+
+
+    /*
+     * ========================================================
+     * 10. LOAD PAIRING SECRET
+     * ========================================================
+     */
+
+    const {
+        data:
+        secret,
+        error:
+        secretError,
+    } =
+        await admin
+            .from(
+                "device_pairing_secrets",
+            )
+            .select(
+                `
+                pairing_hash,
+                is_active,
+                claimed_at
+                `,
+            )
+            .eq(
+                "device_id",
+                device.id,
+            )
+            .maybeSingle();
+
+
+    if (secretError) {
+
+        console.error(
+            "SmartGuard pairing secret lookup failed:",
+            {
+                message:
+                    secretError.message,
+
+                code:
+                    secretError.code,
+
+                details:
+                    secretError.details,
+
+                hint:
+                    secretError.hint,
+
+                deviceId:
+                    device.id,
+            },
+        );
+
+
+        return NextResponse.json(
+            {
+                error:
+                    "Unable to verify this SmartGuard device.",
+            },
+            {
+                status: 500,
+            },
+        );
+
+    }
+
+
+    if (!secret) {
+
+        return NextResponse.json(
+            {
+                error:
+                    "This SmartGuard device is not available for pairing.",
+            },
+            {
+                status: 409,
+            },
+        );
+
+    }
+
+
+    /*
+     * ========================================================
+     * 11. DEVICE MUST STILL BE UNCLAIMED
+     * ========================================================
+     */
+
+    if (
+        secret.is_active !==
+        true ||
+        secret.claimed_at
+    ) {
+
+        return NextResponse.json(
+            {
+                error:
+                    "This SmartGuard device has already been claimed. Ask an owner to share it with you.",
+            },
+            {
+                status: 409,
+            },
+        );
+
+    }
+
+
+    /*
+     * ========================================================
+     * 12. RECREATE PAIRING HASH
+     * ========================================================
+     */
+
+    const submittedHash =
+        crypto
+            .createHmac(
+                "sha256",
+                pepper,
+            )
+            .update(
+                `${device.id}:${pairingCode}`,
+            )
+            .digest(
+                "hex",
+            );
+
+
+    const storedHash =
+        typeof secret
+            .pairing_hash ===
+            "string"
+            ? secret
+                .pairing_hash
+                .trim()
+                .toLowerCase()
+            : "";
+
+
+    if (
+        !/^[a-f0-9]{64}$/.test(
+            storedHash,
+        )
+    ) {
+
+        console.error(
+            "SmartGuard pairing hash is malformed.",
+            {
+                deviceId:
+                    device.id,
+            },
+        );
+
+
+        return NextResponse.json(
+            {
+                error:
+                    "Unable to verify this SmartGuard device.",
+            },
+            {
+                status: 500,
+            },
+        );
+
+    }
+
+
+    /*
+     * ========================================================
+     * 13. CONSTANT-TIME HASH COMPARISON
+     * ========================================================
+     */
+
+    const storedBuffer =
+        Buffer.from(
+            storedHash,
+            "hex",
+        );
+
+
+    const submittedBuffer =
+        Buffer.from(
+            submittedHash,
+            "hex",
+        );
+
+
+    let validPairingCode =
+        false;
+
+
+    if (
+        storedBuffer.length ===
+        submittedBuffer.length
+    ) {
+
+        validPairingCode =
+            crypto
+                .timingSafeEqual(
+                    storedBuffer,
+                    submittedBuffer,
+                );
+
+    }
+
+
+    if (!validPairingCode) {
+
+        return NextResponse.json(
+            {
+                error:
+                    "The Device ID or pairing code is incorrect.",
+            },
+            {
+                status: 400,
+            },
+        );
+
+    }
+
+
+    /*
+     * ========================================================
+     * 14. ATOMIC CLAIM
+     *
+     * RPC NAME MUST MATCH SQL:
+     *
+     * finalize_smartguard_device_claim
+     * ========================================================
+     */
+
+    const {
+        data:
+        claimedDeviceId,
+        error:
+        claimError,
+    } =
+        await admin
+            .rpc(
+                "finalize_smartguard_device_claim",
+                {
+                    p_device_id:
+                        device.id,
+
+                    p_user_id:
+                        user.id,
+                },
+            );
+
+
+    if (claimError) {
+
+        const message =
+            claimError
+                .message ??
+            "";
+
+
+        console.error(
+            "SmartGuard device claim failed:",
+            {
+                message:
+                    claimError.message,
+
+                code:
+                    claimError.code,
+
+                details:
+                    claimError.details,
+
+                hint:
+                    claimError.hint,
+
+                userId:
+                    user.id,
+
+                deviceId:
+                    device.id,
+            },
+        );
+
+
         if (
-            claimResult ===
-            "already_owned"
+            message.includes(
+                "PROFILE_NOT_READY",
+            )
         ) {
+
             return NextResponse.json(
                 {
                     error:
-                        "This SmartGuard device is already registered to another owner.",
+                        "Your SmartGuard account profile could not be initialized.",
                 },
                 {
                     status: 409,
                 },
             );
+
         }
 
+
         if (
-            claimResult ===
-            "device_not_found"
+            message.includes(
+                "DEVICE_ALREADY_CLAIMED",
+            )
         ) {
+
             return NextResponse.json(
                 {
                     error:
-                        "SmartGuard could not find this device.",
+                        "This SmartGuard device has already been claimed. Ask an owner to share it with you.",
                 },
                 {
-                    status: 404,
+                    status: 409,
                 },
             );
+
         }
 
-        if (
-            claimResult ===
-            "already_paired"
-        ) {
-            return NextResponse.json({
-                success: true,
-                alreadyPaired: true,
-
-                device: {
-                    id:
-                        device.id,
-
-                    deviceCode:
-                        device.device_code,
-
-                    name:
-                        device.name,
-                },
-            });
-        }
 
         if (
-            claimResult !==
-            "paired"
+            message.includes(
+                "PAIRING_NOT_AVAILABLE",
+            )
         ) {
+
             return NextResponse.json(
                 {
                     error:
-                        "SmartGuard could not complete device pairing.",
+                        "This SmartGuard device is not available for pairing.",
                 },
                 {
-                    status: 500,
+                    status: 409,
                 },
             );
+
         }
 
-        pairingAttempts.delete(
-            rateLimitKey,
+
+        return NextResponse.json(
+            {
+                error:
+                    "Unable to pair this SmartGuard device.",
+            },
+            {
+                status: 500,
+            },
         );
 
-        return NextResponse.json({
-            success: true,
+    }
+
+
+    /*
+     * ========================================================
+     * 15. SUCCESS
+     * ========================================================
+     */
+
+    return NextResponse.json(
+        {
+            success:
+                true,
+
+            message:
+                "SmartGuard paired successfully. You are now the Primary Owner.",
 
             device: {
+
                 id:
-                    device.id,
+                    claimedDeviceId,
+
+                pairingId:
+                    device.pairing_id,
 
                 deviceCode:
                     device.device_code,
 
                 name:
                     device.name,
-            },
-        });
-    } catch (error) {
-        console.error(
-            "Unexpected SmartGuard pairing error:",
-            error,
-        );
 
-        return NextResponse.json(
-            {
-                error:
-                    "Something went wrong while pairing the device.",
+                location:
+                    device.location,
+
+                role:
+                    "owner",
+
+                primaryOwner:
+                    true,
+
             },
-            {
-                status: 500,
+        },
+        {
+            status: 200,
+        },
+    );
+
+}
+
+
+/*
+ * ============================================================
+ * PAIRING IS POST ONLY
+ * ============================================================
+ */
+
+export async function GET() {
+
+    return NextResponse.json(
+        {
+            error:
+                "Method not allowed. SmartGuard device pairing requires POST.",
+        },
+        {
+            status: 405,
+
+            headers: {
+                Allow:
+                    "POST",
             },
-        );
-    }
+        },
+    );
+
 }

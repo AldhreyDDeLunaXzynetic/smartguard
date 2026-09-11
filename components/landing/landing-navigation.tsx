@@ -542,6 +542,10 @@ export default function LandingNavigation({
                 ================================================= */}
 
                 <motion.div
+                    initial={{
+                        maxWidth: 1420,
+                        y: 0,
+                    }}
                     animate={{
                         maxWidth:
                             scrolled

@@ -5,62 +5,31 @@ import { createClient } from "@supabase/supabase-js";
 
 const { loadEnvConfig } = nextEnv;
 
+
 /*
  * Load .env.local and other Next.js environment files.
  */
 loadEnvConfig(process.cwd());
 
-const [
-    ,
-    ,
-    rawDeviceCode,
-    rawPairingCode,
-    ...nameParts
-] = process.argv;
 
-const deviceCode =
-    rawDeviceCode
-        ?.trim()
-        .toUpperCase();
-
-const pairingCode =
-    rawPairingCode
-        ?.trim();
+/*
+ * Optional device name.
+ *
+ * Example:
+ *
+ * node scripts/provision-device.mjs "Rice Cooker"
+ *
+ * If no name is supplied:
+ *
+ * SmartGuard Device
+ */
+const nameParts =
+    process.argv.slice(2);
 
 const deviceName =
     nameParts.join(" ").trim() ||
-    "SmartGuard Test Device";
+    "SmartGuard Device";
 
-/*
- * Validate Device ID.
- */
-if (!deviceCode) {
-    console.error(
-        "Missing Device ID.",
-    );
-
-    console.error(
-        'Example: node scripts/provision-device.mjs SG-002 482731 "SmartGuard Test Device"',
-    );
-
-    process.exit(1);
-}
-
-/*
- * SmartGuard prototype pairing codes
- * currently use six numeric digits.
- */
-if (
-    !/^\d{6}$/.test(
-        pairingCode || "",
-    )
-) {
-    console.error(
-        "Pairing code must contain exactly 6 digits.",
-    );
-
-    process.exit(1);
-}
 
 /*
  * Required server-side environment variables.
@@ -77,6 +46,7 @@ const pepper =
     process.env
         .DEVICE_PAIRING_PEPPER;
 
+
 if (!supabaseUrl) {
     console.error(
         "NEXT_PUBLIC_SUPABASE_URL is missing from .env.local.",
@@ -84,6 +54,7 @@ if (!supabaseUrl) {
 
     process.exit(1);
 }
+
 
 if (!serviceRoleKey) {
     console.error(
@@ -93,6 +64,7 @@ if (!serviceRoleKey) {
     process.exit(1);
 }
 
+
 if (!pepper) {
     console.error(
         "DEVICE_PAIRING_PEPPER is missing from .env.local.",
@@ -101,11 +73,12 @@ if (!pepper) {
     process.exit(1);
 }
 
+
 /*
  * Service-role Supabase client.
  *
- * This script runs only on the development/server side.
- * Never expose this key to browser code.
+ * NEVER expose this client or service-role key
+ * to browser/client-side code.
  */
 const admin =
     createClient(
@@ -113,97 +86,247 @@ const admin =
         serviceRoleKey,
         {
             auth: {
-                persistSession:
-                    false,
-
-                autoRefreshToken:
-                    false,
-
-                detectSessionInUrl:
-                    false,
+                persistSession: false,
+                autoRefreshToken: false,
+                detectSessionInUrl: false,
             },
         },
     );
 
+
 /*
- * Check whether this Device ID already exists.
+ * Pairing code alphabet.
+ *
+ * Ambiguous characters removed:
+ *
+ * 0 O
+ * 1 I L
  */
-let {
-    data: device,
-    error: findError,
-} =
-    await admin
-        .from("devices")
-        .select(
-            "id, device_code, name",
-        )
-        .ilike(
-            "device_code",
-            deviceCode,
-        )
-        .maybeSingle();
+const PAIRING_ALPHABET =
+    "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
 
-if (findError) {
-    console.error(
-        "Device lookup failed:",
-        findError,
-    );
 
-    process.exit(1);
+function randomCharacter() {
+    const index =
+        crypto.randomInt(
+            0,
+            PAIRING_ALPHABET.length,
+        );
+
+    return PAIRING_ALPHABET[index];
 }
 
+
 /*
- * Create the device when it does not yet exist.
+ * Generate:
+ *
+ * SG-K7P4-82MX
  */
-if (!device) {
+function generatePairingCode() {
+    let first = "";
+    let second = "";
+
+
+    for (let i = 0; i < 4; i++) {
+        first += randomCharacter();
+    }
+
+
+    for (let i = 0; i < 4; i++) {
+        second += randomCharacter();
+    }
+
+
+    return `SG-${first}-${second}`;
+}
+
+
+/*
+ * Generate customer-facing six-digit Device ID.
+ *
+ * Range:
+ *
+ * 100000 - 999999
+ */
+function generatePairingId() {
+    return String(
+        crypto.randomInt(
+            100000,
+            1000000,
+        ),
+    );
+}
+
+
+/*
+ * Check whether a six-digit Device ID
+ * already exists.
+ */
+async function pairingIdExists(
+    pairingId,
+) {
     const {
         data,
         error,
     } =
         await admin
             .from("devices")
-            .insert({
-                device_code:
-                    deviceCode,
-
-                name:
-                    deviceName,
-
-                safety_state:
-                    "OFFLINE",
-            })
-            .select(
-                "id, device_code, name",
+            .select("id")
+            .eq(
+                "pairing_id",
+                pairingId,
             )
-            .single();
+            .maybeSingle();
+
 
     if (error) {
-        console.error(
-            "Device creation failed:",
-            error,
+        throw new Error(
+            `Device ID lookup failed: ${error.message}`,
         );
-
-        process.exit(1);
     }
 
-    device = data;
-} else {
-    console.log(
-        `Existing device found: ${device.device_code}`,
+
+    return Boolean(data);
+}
+
+
+/*
+ * Generate a UNIQUE six-digit Device ID.
+ *
+ * Even though collisions are unlikely,
+ * SmartGuard verifies the database first.
+ */
+async function generateUniquePairingId() {
+    const MAX_ATTEMPTS = 100;
+
+
+    for (
+        let attempt = 1;
+        attempt <= MAX_ATTEMPTS;
+        attempt++
+    ) {
+        const candidate =
+            generatePairingId();
+
+
+        const exists =
+            await pairingIdExists(
+                candidate,
+            );
+
+
+        if (!exists) {
+            return candidate;
+        }
+    }
+
+
+    throw new Error(
+        "Unable to generate a unique six-digit Device ID.",
     );
 }
+
+
+/*
+ * Generate credentials.
+ */
+const pairingId =
+    await generateUniquePairingId();
+
+const pairingCode =
+    generatePairingCode();
+
+
+/*
+ * Internal SmartGuard device identity.
+ *
+ * Customer:
+ *
+ * 482731
+ *
+ * Internal:
+ *
+ * SG-482731
+ */
+const deviceCode =
+    `SG-${pairingId}`;
+
+
+/*
+ * Create the device.
+ *
+ * IMPORTANT:
+ *
+ * We create a NEW device.
+ *
+ * We DO NOT automatically reuse an existing
+ * claimed device because doing that could
+ * unintentionally reactivate its pairing code.
+ */
+const {
+    data: device,
+    error: createError,
+} =
+    await admin
+        .from("devices")
+        .insert({
+            device_code:
+                deviceCode,
+
+            pairing_id:
+                pairingId,
+
+            name:
+                deviceName,
+
+            location:
+                "Not set",
+
+            safety_state:
+                "OFFLINE",
+
+            image_mode:
+                "auto",
+        })
+        .select(
+            `
+            id,
+            device_code,
+            pairing_id,
+            name,
+            location
+            `,
+        )
+        .single();
+
+
+if (createError) {
+    console.error(
+        "Device creation failed:",
+        createError,
+    );
+
+    process.exit(1);
+}
+
 
 /*
  * Hash:
  *
  * device UUID
  * +
- * pairing code
+ * normalized Pairing Code
  * +
- * private server pepper
+ * private DEVICE_PAIRING_PEPPER
  *
- * The plain pairing code is NOT stored in Supabase.
+ * Pairing Code itself is never stored.
  */
+const normalizedPairingCode =
+    pairingCode
+        .trim()
+        .toUpperCase();
+
+
 const pairingHash =
     crypto
         .createHmac(
@@ -211,15 +334,18 @@ const pairingHash =
             pepper,
         )
         .update(
-            `${device.id}:${pairingCode}`,
+            `${device.id}:${normalizedPairingCode}`,
         )
         .digest("hex");
 
+
 /*
- * Create or replace this device's pairing secret.
+ * Create pairing credential.
  *
- * This also reactivates pairing for a development/test
- * device when the provisioning command is run again.
+ * New factory-provisioned device:
+ *
+ * is_active = true
+ * claimed_at = null
  */
 const {
     error: secretError,
@@ -228,31 +354,39 @@ const {
         .from(
             "device_pairing_secrets",
         )
-        .upsert(
-            {
-                device_id:
-                    device.id,
+        .insert({
+            device_id:
+                device.id,
 
-                pairing_hash:
-                    pairingHash,
+            pairing_hash:
+                pairingHash,
 
-                is_active:
-                    true,
+            is_active:
+                true,
 
-                claimed_at:
-                    null,
+            claimed_at:
+                null,
 
-                updated_at:
-                    new Date()
-                        .toISOString(),
-            },
-            {
-                onConflict:
-                    "device_id",
-            },
-        );
+            updated_at:
+                new Date()
+                    .toISOString(),
+        });
+
 
 if (secretError) {
+    /*
+     * Avoid leaving a partially provisioned
+     * device if pairing-secret creation fails.
+     */
+    await admin
+        .from("devices")
+        .delete()
+        .eq(
+            "id",
+            device.id,
+        );
+
+
     console.error(
         "Pairing secret creation failed:",
         secretError,
@@ -261,7 +395,15 @@ if (secretError) {
     process.exit(1);
 }
 
+
+/*
+ * Provisioning output.
+ *
+ * This is effectively the product pairing card
+ * that would accompany the physical SmartGuard.
+ */
 console.log("");
+
 console.log(
     "==========================================",
 );
@@ -276,8 +418,32 @@ console.log(
 
 console.log("");
 
+
 console.log(
-    `Device ID:    ${device.device_code}`,
+    "CUSTOMER PAIRING INFORMATION",
+);
+
+console.log(
+    "------------------------------------------",
+);
+
+console.log(
+    `Device ID:    ${device.pairing_id}`,
+);
+
+console.log(
+    `Pairing Code: ${pairingCode}`,
+);
+
+console.log("");
+
+
+console.log(
+    "DEVICE INFORMATION",
+);
+
+console.log(
+    "------------------------------------------",
 );
 
 console.log(
@@ -289,17 +455,40 @@ console.log(
 );
 
 console.log(
-    `Pairing Code: ${pairingCode}`,
+    `Internal ID:  ${device.device_code}`,
+);
+
+console.log("");
+
+
+console.log(
+    "IMPORTANT:",
+);
+
+console.log(
+    "Save or print the Device ID and Pairing Code.",
+);
+
+console.log(
+    "The plain Pairing Code is NOT stored in Supabase.",
+);
+
+console.log(
+    "The customer will need these credentials to claim the device.",
 );
 
 console.log("");
 
 console.log(
-    "The database stores only the pairing hash.",
+    "The ESP hardware authentication token remains separate.",
 );
 
 console.log(
-    "Keep the pairing code with the physical device.",
+    "Do not use the Pairing Code as the hardware API token.",
 );
 
 console.log("");
+
+console.log(
+    "==========================================",
+);

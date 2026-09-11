@@ -16,6 +16,7 @@ import {
     Bell,
     Command,
     Gauge,
+    Inbox,
     LayoutDashboard,
     LogOut,
     Menu,
@@ -42,6 +43,7 @@ type SidebarAccount = {
 const protectedRoutes = [
     "/dashboard",
     "/devices",
+    "/inbox",
     "/monitoring",
     "/alerts",
     "/history",
@@ -60,6 +62,11 @@ const navigationItems = [
         label: "Devices",
         href: "/devices",
         icon: PlugZap,
+    },
+    {
+        label: "Inbox",
+        href: "/inbox",
+        icon: Inbox,
     },
     {
         label: "Live Monitoring",
@@ -469,6 +476,14 @@ export default function BasicAppShell({
             SidebarAccount | null
         >(null);
 
+    const [unreadCounts, setUnreadCounts] = useState<{
+        inbox: number;
+        alerts: number;
+    }>({
+        inbox: 0,
+        alerts: 0,
+    });
+
     const isProtectedPage =
         protectedRoutes.some(
             (route) =>
@@ -638,6 +653,40 @@ export default function BasicAppShell({
             ],
         );
 
+    /* =========================================================
+       UNREAD COUNTS (INBOX & ALERTS)
+    ========================================================= */
+
+    const loadUnreadCounts =
+        useCallback(
+            async () => {
+                if (!isProtectedPage) return;
+
+                try {
+                    // Fetch inbox unread count
+                    const inboxRes = await fetch("/api/inbox");
+                    let inboxCount = 0;
+                    if (inboxRes.ok) {
+                        const inboxData = await inboxRes.json();
+                        inboxCount = inboxData.unreadCounts?.total ?? 0;
+                    }
+
+                    // Fetch unacknowledged alerts count
+                    const { count: alertsCount } = await supabase
+                        .from("alerts")
+                        .select("id", { count: "exact", head: true });
+
+                    setUnreadCounts({
+                        inbox: inboxCount,
+                        alerts: alertsCount ?? 0,
+                    });
+                } catch {
+                    // silent fallback
+                }
+            },
+            [isProtectedPage, supabase],
+        );
+
     useEffect(() => {
         if (
             !isProtectedPage
@@ -645,22 +694,26 @@ export default function BasicAppShell({
             return;
         }
 
-        /*
-         * Account/profile data comes from external Supabase state.
-         * Schedule the initial read from a browser callback so this
-         * effect does not synchronously trigger a state-updating
-         * async function under React 19 lint rules.
-         */
         const initialLoadTimer =
             window.setTimeout(
                 () => {
                     void loadAccount();
+                    void loadUnreadCounts();
                 },
                 0,
             );
 
+        // Polling interval for unread indicators
+        const intervalId = window.setInterval(() => {
+            void loadUnreadCounts();
+        }, 15000);
+
         function handleProfileChange() {
             void loadAccount();
+        }
+
+        function handleCountsChange() {
+            void loadUnreadCounts();
         }
 
         window.addEventListener(
@@ -668,19 +721,31 @@ export default function BasicAppShell({
             handleProfileChange,
         );
 
+        window.addEventListener(
+            "smartguard-inbox-change",
+            handleCountsChange,
+        );
+
         return () => {
             window.clearTimeout(
                 initialLoadTimer,
             );
+            window.clearInterval(intervalId);
 
             window.removeEventListener(
                 "smartguard-profile-change",
                 handleProfileChange,
             );
+
+            window.removeEventListener(
+                "smartguard-inbox-change",
+                handleCountsChange,
+            );
         };
     }, [
         isProtectedPage,
         loadAccount,
+        loadUnreadCounts,
     ]);
 
     /*
@@ -800,6 +865,9 @@ export default function BasicAppShell({
                             account={
                                 account
                             }
+                            unreadCounts={
+                                unreadCounts
+                            }
                             isActiveRoute={
                                 isActiveRoute
                             }
@@ -856,6 +924,9 @@ export default function BasicAppShell({
                                     account={
                                         account
                                     }
+                                    unreadCounts={
+                                        unreadCounts
+                                    }
                                     isActiveRoute={
                                         isActiveRoute
                                     }
@@ -897,7 +968,10 @@ export default function BasicAppShell({
 type SidebarContentProps = {
     account:
     SidebarAccount | null;
-
+    unreadCounts?: {
+        inbox: number;
+        alerts: number;
+    };
     isActiveRoute: (
         href: string,
     ) => boolean;
@@ -908,6 +982,7 @@ type SidebarContentProps = {
 
 function SidebarContent({
     account,
+    unreadCounts = { inbox: 0, alerts: 0 },
     isActiveRoute,
     onNavigate,
     onLogout,
@@ -975,6 +1050,15 @@ function SidebarContent({
                                     item.href,
                                 );
 
+                            const badgeCount =
+                                item.href === "/inbox"
+                                    ? unreadCounts.inbox
+                                    : item.href === "/alerts"
+                                        ? unreadCounts.alerts
+                                        : 0;
+
+                            const isInbox = item.href === "/inbox";
+
                             return (
                                 <Link
                                     key={
@@ -989,6 +1073,7 @@ function SidebarContent({
                                     className={`
                                         flex
                                         items-center
+                                        justify-between
                                         gap-3
                                         rounded-lg
                                         px-3
@@ -1002,18 +1087,32 @@ function SidebarContent({
                                         }
                                     `}
                                 >
-                                    <Icon
-                                        className="size-[18px] shrink-0"
-                                        strokeWidth={
-                                            1.8
-                                        }
-                                    />
+                                    <div className="flex items-center gap-3 min-w-0">
+                                        <Icon
+                                            className="size-[18px] shrink-0"
+                                            strokeWidth={
+                                                1.8
+                                            }
+                                        />
 
-                                    <span>
-                                        {
-                                            item.label
-                                        }
-                                    </span>
+                                        <span className="truncate">
+                                            {
+                                                item.label
+                                            }
+                                        </span>
+                                    </div>
+
+                                    {badgeCount > 0 && (
+                                        <span
+                                            className={`flex h-5 min-w-[20px] items-center justify-center rounded-full px-1.5 text-[10px] font-bold shadow-sm ${
+                                                isInbox
+                                                    ? "bg-[#007A58] text-white"
+                                                    : "bg-amber-500 text-white"
+                                            }`}
+                                        >
+                                            {badgeCount > 99 ? "99+" : badgeCount}
+                                        </span>
+                                    )}
                                 </Link>
                             );
                         },
