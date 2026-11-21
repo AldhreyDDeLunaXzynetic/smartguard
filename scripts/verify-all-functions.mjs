@@ -49,6 +49,10 @@ async function runVerification() {
         .eq("name", "Rice Cooker")
         .limit(1);
 
+    if (devErr) {
+        console.error("Error loading test device:", devErr);
+    }
+
     const testDevice = devices?.[0];
     if (!testDevice) {
         console.error("Test device Rice Cooker not found.");
@@ -204,6 +208,10 @@ async function runVerification() {
         })
         .select()
         .single();
+
+    if (accessErr) {
+        console.error("Error creating new access:", accessErr);
+    }
 
     recordResult(
         "Invitation acceptance creates user_devices with is_primary_owner=false",

@@ -9,8 +9,6 @@ import {
 } from "react";
 
 import {
-    AlertTriangle,
-    Check,
     CheckCircle2,
     Clock,
     Crown,
@@ -19,7 +17,6 @@ import {
     Mail,
     Plus,
     RefreshCw,
-    Shield,
     ShieldAlert,
     ShieldCheck,
     Trash2,
@@ -102,8 +99,37 @@ export default function DeviceAccessManager({
     }, [deviceId]);
 
     useEffect(() => {
-        void loadAccessData();
-    }, [loadAccessData]);
+        let isCancelled = false;
+
+        async function fetchInitialData() {
+            try {
+                const res = await fetch(`/api/devices/${deviceId}/members`);
+                if (res.ok && !isCancelled) {
+                    const data = await res.json();
+                    setMembers(data.members ?? []);
+                    setPendingInvitations(data.pendingInvitations ?? []);
+                }
+            } catch (err) {
+                if (!isCancelled) {
+                    console.error("Failed to load device members:", err);
+                    setActionMessage({
+                        type: "error",
+                        text: "Failed to load device members.",
+                    });
+                }
+            } finally {
+                if (!isCancelled) {
+                    setLoading(false);
+                }
+            }
+        }
+
+        void fetchInitialData();
+
+        return () => {
+            isCancelled = true;
+        };
+    }, [deviceId]);
 
     // Send invitation
     async function handleSendInvite(e: React.FormEvent) {

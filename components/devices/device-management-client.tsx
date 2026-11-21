@@ -4,7 +4,6 @@
 
 import {
     ChangeEvent,
-    useEffect,
     useMemo,
     useRef,
     useState,
@@ -121,15 +120,11 @@ export default function DeviceManagementClient({
         );
 
 
-    useEffect(() => {
-
-        setDevices(
-            initialDevices,
-        );
-
-    }, [
-        initialDevices,
-    ]);
+    const [prevInitialDevices, setPrevInitialDevices] = useState(initialDevices);
+    if (prevInitialDevices !== initialDevices) {
+        setPrevInitialDevices(initialDevices);
+        setDevices(initialDevices);
+    }
 
 
     function updateDevice(
@@ -338,46 +333,24 @@ function DeviceCard({
         );
 
 
-    useEffect(() => {
-
-        if (!editing) {
-
-            setName(
-                device.name,
-            );
-
-            setLocation(
-                device.location ??
-                "",
-            );
-
-            setImageMode(
-                device.image_mode ===
-                    "builtin"
-                    ? "builtin"
-                    : device.image_mode ===
-                        "custom"
-                        ? "custom"
-                        : "auto",
-            );
-
-            setImageKey(
-                device.image_key ??
-                detectApplianceImage(
-                    device.name,
-                ),
-            );
-
-            setCustomImageUrl(
-                device.custom_image_url,
-            );
-
-        }
-
-    }, [
-        device,
-        editing,
-    ]);
+    const [prevDevice, setPrevDevice] = useState(device);
+    if (!editing && prevDevice !== device) {
+        setPrevDevice(device);
+        setName(device.name);
+        setLocation(device.location ?? "");
+        setImageMode(
+            device.image_mode === "builtin"
+                ? "builtin"
+                : device.image_mode === "custom"
+                    ? "custom"
+                    : "auto",
+        );
+        setImageKey(
+            device.image_key ??
+            detectApplianceImage(device.name),
+        );
+        setCustomImageUrl(device.custom_image_url);
+    }
 
 
     const isOwner =

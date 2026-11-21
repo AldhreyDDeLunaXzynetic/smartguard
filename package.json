@@ -4,9 +4,13 @@
   "private": true,
   "scripts": {
     "dev": "next dev",
+    "dev:clean": "node -e \"fs.rmSync('.next', {recursive: true, force: true})\" && next dev",
     "build": "next build",
     "start": "next start",
-    "lint": "eslint"
+    "lint": "eslint",
+    "telemetry:simulate": "node scripts/simulate-telemetry.mjs",
+    "telemetry:seed": "node scripts/simulate-telemetry.mjs --seed",
+    "telemetry:reset": "node scripts/simulate-telemetry.mjs --reset"
   },
   "dependencies": {
     "@supabase/ssr": "^0.12.5",

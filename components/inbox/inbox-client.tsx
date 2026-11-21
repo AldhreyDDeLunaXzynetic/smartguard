@@ -4,7 +4,6 @@
 
 import {
     useCallback,
-    useEffect,
     useState,
 } from "react";
 
@@ -19,19 +18,16 @@ import {
     Inbox as InboxIcon,
     Loader2,
     Mail,
-    PlugZap,
     RefreshCw,
     Shield,
     ShieldAlert,
     Trash2,
     UserCheck,
     UserMinus,
-    Users,
     X,
     XCircle,
 } from "lucide-react";
 
-import Link from "next/link";
 import { useRouter } from "next/navigation";
 
 import { getBuiltInApplianceImageUrl } from "@/lib/appliance-images";

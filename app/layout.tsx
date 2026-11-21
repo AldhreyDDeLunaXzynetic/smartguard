@@ -5,6 +5,7 @@ import type {
 import "./globals.css";
 
 import BasicAppShell from "@/components/navigation/basic-app-shell";
+import ServiceWorkerRegister from "@/components/pwa/service-worker-register";
 
 export const metadata: Metadata = {
   title: "SmartGuard",
@@ -67,6 +68,7 @@ export default function RootLayout({
       </head>
 
       <body>
+        <ServiceWorkerRegister />
         <BasicAppShell>
           {children}
         </BasicAppShell>

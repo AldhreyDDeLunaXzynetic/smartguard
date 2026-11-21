@@ -451,6 +451,8 @@ html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] *::-
 }
 `;
 
+let memoryCachedAccount: SidebarAccount | null = null;
+
 export default function BasicAppShell({
     children,
 }: BasicAppShellProps) {
@@ -474,7 +476,7 @@ export default function BasicAppShell({
     ] =
         useState<
             SidebarAccount | null
-        >(null);
+        >(() => memoryCachedAccount);
 
     const [unreadCounts, setUnreadCounts] = useState<{
         inbox: number;
@@ -636,7 +638,7 @@ export default function BasicAppShell({
                     }
                 }
 
-                setAccount({
+                const nextAccount: SidebarAccount = {
                     name,
                     email,
                     initials:
@@ -645,7 +647,10 @@ export default function BasicAppShell({
                             email,
                         ),
                     avatarUrl,
-                });
+                };
+
+                memoryCachedAccount = nextAccount;
+                setAccount(nextAccount);
             },
             [
                 isProtectedPage,
@@ -764,6 +769,7 @@ export default function BasicAppShell({
         setLoggingOut(true);
 
         try {
+            memoryCachedAccount = null;
             await supabase.auth.signOut();
 
             router.replace("/login");
@@ -822,6 +828,7 @@ export default function BasicAppShell({
                         {account ? (
                             <Link
                                 href="/profile"
+                                prefetch={true}
                                 aria-label="Open profile"
                                 title={account.name}
                                 className="flex size-9 items-center justify-center overflow-hidden rounded-full border border-[#D9E1DE] bg-[#ECFDF7] text-[10px] font-bold text-[#007A58]"
@@ -988,6 +995,8 @@ function SidebarContent({
     onLogout,
     loggingOut,
 }: SidebarContentProps) {
+    const router = useRouter();
+
     return (
         <>
             <div className="flex h-20 items-center justify-between gap-3 border-b border-[#D9E1DE] px-5">
@@ -1013,6 +1022,7 @@ function SidebarContent({
                 {account ? (
                     <Link
                         href="/profile"
+                        prefetch={true}
                         onClick={
                             onNavigate
                         }
@@ -1067,6 +1077,10 @@ function SidebarContent({
                                     href={
                                         item.href
                                     }
+                                    prefetch={true}
+                                    onMouseEnter={() => {
+                                        router.prefetch(item.href);
+                                    }}
                                     onClick={
                                         onNavigate
                                     }

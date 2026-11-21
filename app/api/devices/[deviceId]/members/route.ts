@@ -139,7 +139,7 @@ export async function GET(
         );
 
         // Also fetch auth users for emails if not in profiles
-        let authUsersMap = new Map<string, { email?: string; fullName?: string }>();
+        const authUsersMap = new Map<string, { email?: string; fullName?: string }>();
         try {
             const { data: authUsers } = await admin.auth.admin.listUsers();
             if (authUsers?.users) {

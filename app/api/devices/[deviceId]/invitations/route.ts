@@ -197,7 +197,6 @@ export async function POST(
 
         // Check if the invited email already belongs to a registered user
         let recipientUserId: string | null = null;
-        let recipientName: string | null = null;
 
         // Try profiles lookup or auth lookup
         const { data: profileMatch } = await admin
@@ -208,7 +207,6 @@ export async function POST(
 
         if (profileMatch) {
             recipientUserId = profileMatch.id;
-            recipientName = profileMatch.full_name;
         } else {
             // Check auth.users via admin api
             const { data: authUserMatch } = await admin.auth.admin.listUsers();
@@ -217,7 +215,6 @@ export async function POST(
             );
             if (matchedUser) {
                 recipientUserId = matchedUser.id;
-                recipientName = (matchedUser.user_metadata?.full_name as string) || null;
             }
         }
 

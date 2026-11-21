@@ -276,6 +276,12 @@ export default function LiveDashboard({
         );
 
     const [
+        realtimeRetryCount,
+        setRealtimeRetryCount,
+    ] =
+        useState(0);
+
+    const [
         syncing,
         setSyncing,
     ] =
@@ -879,7 +885,26 @@ export default function LiveDashboard({
         selectedDeviceId,
         supabase,
         loadActiveAlerts,
+        realtimeRetryCount,
     ]);
+
+    /*
+     * Auto-reconnect Realtime channel with backoff when disconnected
+     */
+    useEffect(() => {
+        if (realtimeState !== "DISCONNECTED") {
+            return;
+        }
+
+        const timer = window.setTimeout(() => {
+            setRealtimeRetryCount((current) => current + 1);
+            setRealtimeState("CONNECTING");
+        }, 5000);
+
+        return () => {
+            window.clearTimeout(timer);
+        };
+    }, [realtimeState]);
 
     /*
      * =========================================================

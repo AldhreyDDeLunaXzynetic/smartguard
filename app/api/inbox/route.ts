@@ -129,7 +129,17 @@ export async function GET() {
         const inviterIds = Array.from(new Set(pendingInvites.map((i) => i.invited_by)));
 
         // Load devices
-        let deviceMap = new Map<string, any>();
+        type DeviceRecord = {
+            id: string;
+            name: string;
+            device_code: string;
+            location?: string | null;
+            appliance_type?: string | null;
+            image_mode?: string;
+            image_key?: string | null;
+            custom_image_path?: string | null;
+        };
+        const deviceMap = new Map<string, DeviceRecord>();
         if (deviceIds.length > 0) {
             const { data: devices } = await admin
                 .from("devices")
@@ -138,13 +148,13 @@ export async function GET() {
 
             if (devices) {
                 for (const d of devices) {
-                    deviceMap.set(d.id, d);
+                    deviceMap.set(d.id, d as DeviceRecord);
                 }
             }
         }
 
         // Load inviter profiles
-        let inviterMap = new Map<string, { fullName: string; email: string }>();
+        const inviterMap = new Map<string, { fullName: string; email: string }>();
         if (inviterIds.length > 0) {
             const { data: profiles } = await admin
                 .from("profiles")

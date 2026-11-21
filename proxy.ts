@@ -88,6 +88,7 @@ export async function proxy(
     const protectedRoutes = [
         "/dashboard",
         "/devices",
+        "/inbox",
         "/alerts",
         "/history",
         "/audit",
@@ -145,7 +146,7 @@ export async function proxy(
 
     if (
         user &&
-        pathname === "/login"
+        (pathname === "/login" || pathname === "/signup")
     ) {
         const url =
             request.nextUrl.clone();
