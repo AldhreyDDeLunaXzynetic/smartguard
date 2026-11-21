@@ -61,8 +61,11 @@ export type InboxSystemMessage = {
  * ============================================================
  */
 
-export async function GET() {
+export async function GET(request: Request) {
     try {
+        const { searchParams } = new URL(request.url);
+        const countOnly = searchParams.get("countOnly") === "true";
+
         const supabase = await createServerClient();
 
         const {
@@ -96,6 +99,33 @@ export async function GET() {
         }
 
         const admin = createAdminClient();
+
+        // High-speed count-only mode for shell navigation badges
+        if (countOnly) {
+            const [invitesCountRes, messagesCountRes] = await Promise.all([
+                admin
+                    .from("device_invitations")
+                    .select("id", { count: "exact", head: true })
+                    .or(`recipient_user_id.eq.${user.id},invited_email.ilike.${userEmail}`)
+                    .eq("status", "pending"),
+                admin
+                    .from("inbox_messages")
+                    .select("id", { count: "exact", head: true })
+                    .eq("user_id", user.id)
+                    .is("read_at", null),
+            ]);
+
+            const requestsCount = invitesCountRes.count ?? 0;
+            const systemCount = messagesCountRes.count ?? 0;
+
+            return NextResponse.json({
+                unreadCounts: {
+                    total: requestsCount + systemCount,
+                    requests: requestsCount,
+                    system: systemCount,
+                },
+            });
+        }
 
         // 1. Fetch pending invitations for this user's email or user id
         const {
@@ -170,21 +200,24 @@ export async function GET() {
                 }
             }
 
-            // Fill missing with auth list
-            try {
-                const { data: authList } = await admin.auth.admin.listUsers();
-                if (authList?.users) {
-                    for (const u of authList.users) {
-                        if (!inviterMap.has(u.id)) {
-                            inviterMap.set(u.id, {
-                                fullName: (u.user_metadata?.full_name as string) || "SmartGuard User",
-                                email: u.email || "",
-                            });
+            // Fill missing with auth list only if someone was not in profiles
+            const missingInviterIds = inviterIds.filter((id) => !inviterMap.has(id));
+            if (missingInviterIds.length > 0) {
+                try {
+                    const { data: authList } = await admin.auth.admin.listUsers();
+                    if (authList?.users) {
+                        for (const u of authList.users) {
+                            if (!inviterMap.has(u.id)) {
+                                inviterMap.set(u.id, {
+                                    fullName: (u.user_metadata?.full_name as string) || "SmartGuard User",
+                                    email: u.email || "",
+                                });
+                            }
                         }
                     }
+                } catch (e) {
+                    console.warn("Could not list auth users for inbox:", e);
                 }
-            } catch (e) {
-                console.warn("Could not list auth users for inbox:", e);
             }
         }
 

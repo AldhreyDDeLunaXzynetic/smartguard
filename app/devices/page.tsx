@@ -59,13 +59,13 @@ export default async function DevicesPage() {
 
     /*
      * ========================================================
-     * ASSIGNMENTS
+     * ASSIGNMENTS & DEVICES (JOINED IN ONE QUERY)
      * ========================================================
      */
 
     const {
         data:
-        assignments,
+        assignmentData,
         error:
         assignmentsError,
     } =
@@ -75,71 +75,9 @@ export default async function DevicesPage() {
             )
             .select(
                 `
-                device_id,
                 access_role,
-                is_primary_owner
-                `,
-            )
-            .eq(
-                "user_id",
-                user.id,
-            );
-
-
-    if (
-        assignmentsError
-    ) {
-
-        console.error(
-            "SmartGuard device assignments:",
-            assignmentsError,
-        );
-
-    }
-
-
-    const safeAssignments =
-        assignments ??
-        [];
-
-
-    const deviceIds =
-        safeAssignments.map(
-            (
-                assignment,
-            ) =>
-                assignment.device_id,
-        );
-
-
-    let devices:
-        ManagedDevice[] =
-        [];
-
-
-    /*
-     * ========================================================
-     * DEVICE DATA
-     * ========================================================
-     */
-
-    if (
-        deviceIds.length >
-        0
-    ) {
-
-        const {
-            data:
-            deviceRows,
-            error:
-            deviceError,
-        } =
-            await supabase
-                .from(
-                    "devices",
-                )
-                .select(
-                    `
+                is_primary_owner,
+                devices (
                     id,
                     pairing_id,
                     device_code,
@@ -153,33 +91,55 @@ export default async function DevicesPage() {
                     relay_on,
                     last_seen,
                     created_at
-                    `,
                 )
-                .in(
-                    "id",
-                    deviceIds,
-                )
-                .order(
-                    "created_at",
-                    {
-                        ascending:
-                            false,
-                    },
-                );
-
-
-        if (
-            deviceError
-        ) {
-
-            console.error(
-                "SmartGuard device list:",
-                deviceError,
+                `,
+            )
+            .eq(
+                "user_id",
+                user.id,
             );
 
-        }
+    if (
+        assignmentsError
+    ) {
+        console.error(
+            "SmartGuard device assignments:",
+            assignmentsError,
+        );
+    }
 
+    type DeviceRow = {
+        id: string;
+        pairing_id: string | null;
+        device_code: string;
+        name: string;
+        location: string | null;
+        appliance_type: string | null;
+        image_mode: string | null;
+        image_key: string | null;
+        custom_image_path: string | null;
+        safety_state: string;
+        relay_on: boolean;
+        last_seen: string | null;
+        created_at: string;
+    };
 
+    type JoinedAssignment = {
+        access_role: string;
+        is_primary_owner: boolean;
+        devices: DeviceRow | DeviceRow[] | null;
+    };
+
+    const safeAssignments = (assignmentData ?? []) as unknown as JoinedAssignment[];
+
+    let devices:
+        ManagedDevice[] =
+        [];
+
+    if (
+        safeAssignments.length >
+        0
+    ) {
         /*
          * ====================================================
          * PRIVATE STORAGE SIGNED URL CLIENT
@@ -190,11 +150,9 @@ export default async function DevicesPage() {
             process.env
                 .NEXT_PUBLIC_SUPABASE_URL;
 
-
         const serviceRoleKey =
             process.env
                 .SUPABASE_SERVICE_ROLE_KEY;
-
 
         const admin =
             supabaseUrl &&
@@ -204,21 +162,16 @@ export default async function DevicesPage() {
                     serviceRoleKey,
                     {
                         auth: {
-
                             persistSession:
                                 false,
-
                             autoRefreshToken:
                                 false,
-
                             detectSessionInUrl:
                                 false,
-
                         },
                     },
                 )
                 : null;
-
 
         /*
          * ====================================================
@@ -228,36 +181,28 @@ export default async function DevicesPage() {
 
         devices =
             await Promise.all(
-                (
-                    deviceRows ??
-                    []
-                ).map(
+                safeAssignments.map(
                     async (
-                        device,
+                        assignment,
                     ) => {
+                        const device = Array.isArray(assignment.devices)
+                            ? assignment.devices[0]
+                            : assignment.devices;
 
-                        const assignment =
-                            safeAssignments.find(
-                                (
-                                    item,
-                                ) =>
-                                    item.device_id ===
-                                    device.id,
-                            );
-
+                        if (!device) {
+                            return null;
+                        }
 
                         let customImageUrl:
                             string |
                             null =
                             null;
 
-
                         if (
                             admin &&
                             device
                                 .custom_image_path
                         ) {
-
                             const {
                                 data:
                                 signedData,
@@ -275,88 +220,63 @@ export default async function DevicesPage() {
                                         60 * 60,
                                     );
 
-
                             if (
                                 signedError
                             ) {
-
                                 console.warn(
                                     "SmartGuard device image signed URL:",
                                     signedError,
                                 );
-
                             } else {
-
                                 customImageUrl =
                                     signedData
                                         ?.signedUrl ??
                                     null;
-
                             }
-
                         }
 
-
                         return {
-
                             id:
                                 device.id,
-
                             pairing_id:
                                 device.pairing_id,
-
                             device_code:
                                 device.device_code,
-
                             name:
                                 device.name,
-
                             location:
                                 device.location,
-
                             appliance_type:
                                 device.appliance_type,
-
                             image_mode:
                                 device.image_mode ??
                                 "auto",
-
                             image_key:
                                 device.image_key,
-
                             custom_image_path:
                                 device.custom_image_path,
-
                             custom_image_url:
                                 customImageUrl,
-
                             safety_state:
                                 device.safety_state,
-
                             relay_on:
                                 device.relay_on,
-
                             last_seen:
                                 device.last_seen,
-
                             access_role:
                                 assignment
-                                    ?.access_role ===
+                                    .access_role ===
                                     "viewer"
                                     ? "viewer"
                                     : "owner",
-
                             is_primary_owner:
                                 assignment
-                                    ?.is_primary_owner ??
+                                    .is_primary_owner ??
                                 false,
-
                         } satisfies ManagedDevice;
-
                     },
                 ),
-            );
-
+            ).then((items) => items.filter((d): d is ManagedDevice => d !== null));
     }
 
 

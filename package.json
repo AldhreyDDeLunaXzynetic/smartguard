@@ -4,8 +4,11 @@
   "private": true,
   "scripts": {
     "dev": "next dev",
+    "dev:fast": "next dev --webpack",
+    "dev:turbo": "next dev --turbopack",
     "dev:clean": "node -e \"fs.rmSync('.next', {recursive: true, force: true})\" && next dev",
     "build": "next build",
+    "build:webpack": "next build --webpack",
     "start": "next start",
     "lint": "eslint",
     "telemetry:simulate": "node scripts/simulate-telemetry.mjs",

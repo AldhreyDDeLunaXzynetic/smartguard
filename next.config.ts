@@ -1,15 +1,21 @@
 import type { NextConfig } from "next";
 
 const nextConfig: NextConfig = {
+  reactStrictMode: false,
   allowedDevOrigins: [
     "smartguard.xzynetic.engineer",
     "192.168.1.22",
     "localhost",
     "127.0.0.1",
   ],
-  compress: true,
+  compress: process.env.NODE_ENV === "production",
   experimental: {
     optimizePackageImports: ["lucide-react", "recharts", "motion"],
+    staleTimes: {
+      dynamic: 180,
+      static: 300,
+    },
+    turbopackFileSystemCacheForDev: false,
   },
   async headers() {
     return [

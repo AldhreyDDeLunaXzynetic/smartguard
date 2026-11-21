@@ -32,20 +32,32 @@ export default async function CommandsPage() {
 
     /*
      * =========================================================
-     * DEVICE ACCESS
+     * DEVICE ACCESS & DEVICES (JOINED IN ONE QUERY)
      * =========================================================
      */
 
     const {
-        data: assignments,
+        data: assignmentData,
         error: assignmentError,
     } =
         await supabase
             .from("user_devices")
             .select(
                 `
-                device_id,
-                access_role
+                access_role,
+                devices (
+                    id,
+                    device_code,
+                    name,
+                    location,
+                    remote_on_allowed,
+                    relay_on,
+                    safety_state,
+                    trip_reason,
+                    last_seen,
+                    firmware_version,
+                    created_at
+                )
                 `,
             )
             .eq(
@@ -62,30 +74,24 @@ export default async function CommandsPage() {
         );
     }
 
-    const deviceIds =
-        (
-            assignments ??
-            []
-        )
-            .map(
-                (
-                    assignment,
-                ) =>
-                    assignment.device_id,
-            )
-            .filter(
-                (
-                    id,
-                ): id is string =>
-                    typeof id ===
-                    "string" &&
-                    id.length > 0,
-            );
+    type JoinedAssignment = {
+        access_role: string;
+        devices: CommandDevice | CommandDevice[] | null;
+    };
 
-    if (
-        deviceIds.length ===
-        0
-    ) {
+    const rawAssignments = (assignmentData ?? []) as unknown as JoinedAssignment[];
+    const devices: CommandDevice[] = [];
+    const accessRoles: Record<string, string> = {};
+
+    for (const item of rawAssignments) {
+        const dev = Array.isArray(item.devices) ? item.devices[0] : item.devices;
+        if (dev && dev.id) {
+            devices.push(dev);
+            accessRoles[dev.id] = item.access_role ?? "viewer";
+        }
+    }
+
+    if (devices.length === 0) {
         return (
             <CommandsClient
                 initialDevices={[]}
@@ -95,52 +101,7 @@ export default async function CommandsPage() {
         );
     }
 
-    /*
-     * =========================================================
-     * DEVICES
-     * =========================================================
-     */
-
-    const {
-        data: deviceData,
-        error: deviceError,
-    } =
-        await supabase
-            .from("devices")
-            .select(
-                `
-                id,
-                device_code,
-                name,
-                location,
-                remote_on_allowed,
-                relay_on,
-                safety_state,
-                trip_reason,
-                last_seen,
-                firmware_version
-                `,
-            )
-            .in(
-                "id",
-                deviceIds,
-            )
-            .order(
-                "created_at",
-                {
-                    ascending:
-                        true,
-                },
-            );
-
-    if (deviceError) {
-        return (
-            <CommandsError
-                title="Unable to load devices"
-                description="Your SmartGuard assignments were found, but the corresponding devices could not be loaded."
-            />
-        );
-    }
+    const deviceIds = devices.map((d) => d.id);
 
     /*
      * =========================================================
@@ -175,42 +136,9 @@ export default async function CommandsPage() {
         );
     }
 
-    /*
-     * =========================================================
-     * ROLE MAP
-     * =========================================================
-     */
-
-    const accessRoles:
-        Record<
-            string,
-            string
-        > =
-        {};
-
-    for (
-        const assignment of
-        assignments ?? []
-    ) {
-        if (
-            assignment.device_id
-        ) {
-            accessRoles[
-                assignment.device_id
-            ] =
-                assignment.access_role ??
-                "viewer";
-        }
-    }
-
     return (
         <CommandsClient
-            initialDevices={
-                (
-                    deviceData ??
-                    []
-                ) as CommandDevice[]
-            }
+            initialDevices={devices}
             initialCommands={
                 commandError
                     ? []

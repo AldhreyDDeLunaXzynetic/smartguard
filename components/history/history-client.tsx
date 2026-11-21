@@ -186,6 +186,9 @@ const TABLE_ROW_LIMIT =
  * ============================================================
  */
 
+let memoryCachedHistoryRows: HistoryTelemetry[] = [];
+let memoryCachedHistoryBuckets: HistoryBucket[] = [];
+
 export default function HistoryClient({
     devices,
 }: Props) {
@@ -218,9 +221,11 @@ export default function HistoryClient({
     ] =
         useState<
             HistoryTelemetry[]
-        >(
-            [],
-        );
+        >(() => memoryCachedHistoryRows);
+
+    useEffect(() => {
+        memoryCachedHistoryRows = rows;
+    }, [rows]);
 
     const [
         buckets,
@@ -228,9 +233,11 @@ export default function HistoryClient({
     ] =
         useState<
             HistoryBucket[]
-        >(
-            [],
-        );
+        >(() => memoryCachedHistoryBuckets);
+
+    useEffect(() => {
+        memoryCachedHistoryBuckets = buckets;
+    }, [buckets]);
 
     const [
         loading,

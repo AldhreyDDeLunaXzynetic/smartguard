@@ -136,6 +136,8 @@ type SeverityFilter =
  * ============================================================
  */
 
+let memoryCachedAlerts: AlertRow[] | null = null;
+
 export default function AlertsClient({
     initialAlerts,
     devices,
@@ -154,9 +156,22 @@ export default function AlertsClient({
     ] =
         useState<
             AlertRow[]
-        >(
-            initialAlerts,
-        );
+        >(() => {
+            if (initialAlerts && initialAlerts.length > 0) {
+                return initialAlerts;
+            }
+            return memoryCachedAlerts ?? [];
+        });
+
+    const [prevInitialAlerts, setPrevInitialAlerts] = useState(initialAlerts);
+    if (prevInitialAlerts !== initialAlerts) {
+        setPrevInitialAlerts(initialAlerts);
+        setAlerts(initialAlerts);
+    }
+
+    useEffect(() => {
+        memoryCachedAlerts = alerts;
+    }, [alerts]);
 
     const [
         statusFilter,

@@ -501,7 +501,7 @@ export default function BasicAppShell({
 
     const loadAccount =
         useCallback(
-            async () => {
+            async (force = false) => {
                 if (
                     !isProtectedPage
                 ) {
@@ -509,6 +509,11 @@ export default function BasicAppShell({
                         null,
                     );
 
+                    return;
+                }
+
+                if (!force && memoryCachedAccount) {
+                    setAccount(memoryCachedAccount);
                     return;
                 }
 
@@ -668,8 +673,8 @@ export default function BasicAppShell({
                 if (!isProtectedPage) return;
 
                 try {
-                    // Fetch inbox unread count
-                    const inboxRes = await fetch("/api/inbox");
+                    // Fetch inbox unread count in fast count-only mode
+                    const inboxRes = await fetch("/api/inbox?countOnly=true");
                     let inboxCount = 0;
                     if (inboxRes.ok) {
                         const inboxData = await inboxRes.json();
@@ -679,7 +684,9 @@ export default function BasicAppShell({
                     // Fetch unacknowledged alerts count
                     const { count: alertsCount } = await supabase
                         .from("alerts")
-                        .select("id", { count: "exact", head: true });
+                        .select("id", { count: "exact", head: true })
+                        .is("acknowledged_at", null)
+                        .in("severity", ["WARNING", "CRITICAL"]);
 
                     setUnreadCounts({
                         inbox: inboxCount,
@@ -708,13 +715,13 @@ export default function BasicAppShell({
                 0,
             );
 
-        // Polling interval for unread indicators
+        // Polling interval for unread indicators (every 30s instead of 15s to reduce network chatter)
         const intervalId = window.setInterval(() => {
             void loadUnreadCounts();
-        }, 15000);
+        }, 30000);
 
         function handleProfileChange() {
-            void loadAccount();
+            void loadAccount(true);
         }
 
         function handleCountsChange() {
@@ -752,6 +759,30 @@ export default function BasicAppShell({
         loadAccount,
         loadUnreadCounts,
     ]);
+
+    /* =========================================================
+       IDLE ROUTE PREFETCHING & CLIENT CACHE WARMING
+       Prefetches primary routes into Next.js router cache during
+       idle time so navigating between pages feels instant.
+    ========================================================= */
+    useEffect(() => {
+        if (!isProtectedPage) {
+            return;
+        }
+
+        const prefetchTimer = window.setTimeout(() => {
+            for (const item of navigationItems) {
+                if (item.href !== pathname) {
+                    router.prefetch(item.href);
+                }
+            }
+            router.prefetch("/profile");
+        }, 1200);
+
+        return () => {
+            window.clearTimeout(prefetchTimer);
+        };
+    }, [isProtectedPage, pathname, router]);
 
     /*
      * Authentication pages and public pages

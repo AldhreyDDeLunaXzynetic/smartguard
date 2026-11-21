@@ -206,6 +206,8 @@ const FALLBACK_SYNC_MS =
  * ============================================================
  */
 
+const memoryCachedTelemetryByDevice = new Map<string, TelemetryRow[]>();
+
 export default function LiveDashboard({
     initialDevices,
     initialSelectedDeviceId,
@@ -245,9 +247,30 @@ export default function LiveDashboard({
     ] =
         useState<
             TelemetryRow[]
-        >(
-            initialTelemetry,
-        );
+        >(() => {
+            const cached = memoryCachedTelemetryByDevice.get(initialSelectedDeviceId);
+            if (cached && cached.length > 0) {
+                return cached;
+            }
+            if (initialTelemetry && initialTelemetry.length > 0) {
+                return initialTelemetry;
+            }
+            return [];
+        });
+
+    const [prevInitialTelemetry, setPrevInitialTelemetry] = useState(initialTelemetry);
+    if (prevInitialTelemetry !== initialTelemetry) {
+        setPrevInitialTelemetry(initialTelemetry);
+        if (initialTelemetry && initialTelemetry.length > 0) {
+            setTelemetry(initialTelemetry);
+        }
+    }
+
+    useEffect(() => {
+        if (selectedDeviceId && telemetry.length > 0) {
+            memoryCachedTelemetryByDevice.set(selectedDeviceId, telemetry);
+        }
+    }, [selectedDeviceId, telemetry]);
 
     const [
         activeAlerts,

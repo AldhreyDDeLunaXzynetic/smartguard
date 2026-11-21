@@ -145,6 +145,9 @@ const ONLINE_THRESHOLD_MS =
  * ============================================================
  */
 
+let memoryCachedCommandDevices: CommandDevice[] | null = null;
+let memoryCachedCommands: CommandRow[] | null = null;
+
 export default function CommandsClient({
     initialDevices,
     initialCommands,
@@ -163,9 +166,16 @@ export default function CommandsClient({
     ] =
         useState<
             CommandDevice[]
-        >(
-            initialDevices,
-        );
+        >(() => {
+            if (initialDevices && initialDevices.length > 0) {
+                return initialDevices;
+            }
+            return memoryCachedCommandDevices ?? [];
+        });
+
+    useEffect(() => {
+        memoryCachedCommandDevices = devices;
+    }, [devices]);
 
     const [
         commands,
@@ -173,9 +183,16 @@ export default function CommandsClient({
     ] =
         useState<
             CommandRow[]
-        >(
-            initialCommands,
-        );
+        >(() => {
+            if (initialCommands && initialCommands.length > 0) {
+                return initialCommands;
+            }
+            return memoryCachedCommands ?? [];
+        });
+
+    useEffect(() => {
+        memoryCachedCommands = commands;
+    }, [commands]);
 
     const [
         selectedDeviceId,

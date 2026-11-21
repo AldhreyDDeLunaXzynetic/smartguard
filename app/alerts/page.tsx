@@ -32,20 +32,24 @@ export default async function AlertsPage() {
 
     /*
      * =========================================================
-     * USER DEVICE ASSIGNMENTS
+     * USER DEVICE ASSIGNMENTS & DEVICES (JOINED IN ONE QUERY)
      * =========================================================
      */
 
     const {
-        data: assignments,
+        data: assignmentData,
         error: assignmentError,
     } =
         await supabase
             .from("user_devices")
             .select(
                 `
-                device_id,
-                access_role
+                access_role,
+                devices (
+                    id,
+                    device_code,
+                    name
+                )
                 `,
             )
             .eq(
@@ -62,25 +66,22 @@ export default async function AlertsPage() {
         );
     }
 
-    const deviceIds =
-        (
-            assignments ??
-            []
-        )
-            .map(
-                (
-                    assignment,
-                ) =>
-                    assignment.device_id,
-            )
-            .filter(
-                (
-                    id,
-                ): id is string =>
-                    typeof id ===
-                    "string" &&
-                    id.length > 0,
-            );
+    type JoinedAssignment = {
+        access_role: string;
+        devices: AlertDevice | AlertDevice[] | null;
+    };
+
+    const assignments = (assignmentData ?? []) as unknown as JoinedAssignment[];
+    const devices: AlertDevice[] = [];
+    const accessRoles: Record<string, string> = {};
+
+    for (const item of assignments) {
+        const dev = Array.isArray(item.devices) ? item.devices[0] : item.devices;
+        if (dev && dev.id) {
+            devices.push(dev);
+            accessRoles[dev.id] = item.access_role ?? "viewer";
+        }
+    }
 
     /*
      * =========================================================
@@ -88,10 +89,7 @@ export default async function AlertsPage() {
      * =========================================================
      */
 
-    if (
-        deviceIds.length ===
-        0
-    ) {
+    if (devices.length === 0) {
         return (
             <AlertsClient
                 initialAlerts={[]}
@@ -101,51 +99,11 @@ export default async function AlertsPage() {
         );
     }
 
-    /*
-     * =========================================================
-     * DEVICES
-     * =========================================================
-     */
-
-    const {
-        data: deviceData,
-        error: deviceError,
-    } =
-        await supabase
-            .from("devices")
-            .select(
-                `
-                id,
-                device_code,
-                name
-                `,
-            )
-            .in(
-                "id",
-                deviceIds,
-            );
-
-    if (deviceError) {
-        return (
-            <AlertsError
-                title="Unable to load SmartGuard devices"
-                description="Your assignments were found, but SmartGuard could not load the corresponding devices."
-            />
-        );
-    }
-
-    const devices =
-        (
-            deviceData ??
-            []
-        ) as AlertDevice[];
+    const deviceIds = devices.map((d) => d.id);
 
     /*
      * =========================================================
      * ALERTS
-     *
-     * select("*") is intentional here because we haven't
-     * restricted the UI to one exact message-column name.
      * =========================================================
      */
 
@@ -160,41 +118,19 @@ export default async function AlertsPage() {
                 "device_id",
                 deviceIds,
             )
-            .limit(200);
+            .order(
+                "created_at",
+                {
+                    ascending: false,
+                },
+            )
+            .limit(100);
 
     if (alertsError) {
         console.warn(
             "SmartGuard alerts query:",
             alertsError,
         );
-    }
-
-    /*
-     * =========================================================
-     * ACCESS ROLE MAP
-     * =========================================================
-     */
-
-    const accessRoles:
-        Record<
-            string,
-            string
-        > =
-        {};
-
-    for (
-        const assignment of
-        assignments ?? []
-    ) {
-        if (
-            assignment.device_id
-        ) {
-            accessRoles[
-                assignment.device_id
-            ] =
-                assignment.access_role ??
-                "viewer";
-        }
     }
 
     /*

@@ -33,32 +33,35 @@ export default async function DashboardPage() {
 
   /*
    * =========================================================
-   * 2. LOAD ALL DEVICE ASSIGNMENTS
-   *
-   * IMPORTANT:
-   * Do NOT use .limit(1).
-   *
-   * A user may now have:
-   *
-   * SG-001
-   * SG-002
-   * SG-003
-   * ...
-   *
+   * 2. LOAD ALL DEVICE ASSIGNMENTS & DEVICES (JOINED)
    * =========================================================
    */
 
   const {
-    data: assignments,
+    data: assignmentData,
     error: assignmentError,
   } =
     await supabase
       .from("user_devices")
       .select(
         `
-                device_id,
-                access_role
-                `,
+        access_role,
+        devices (
+          id,
+          device_code,
+          name,
+          location,
+          remote_on_allowed,
+          rated_current,
+          relay_on,
+          safety_state,
+          trip_reason,
+          last_seen,
+          firmware_version,
+          created_at,
+          updated_at
+        )
+        `,
       )
       .eq(
         "user_id",
@@ -79,16 +82,35 @@ export default async function DashboardPage() {
     );
   }
 
+  type JoinedAssignment = {
+    access_role: string;
+    devices: SmartGuardDevice | SmartGuardDevice[] | null;
+  };
+
+  const rawAssignments = (assignmentData ?? []) as unknown as JoinedAssignment[];
+  const devices: SmartGuardDevice[] = [];
+
+  for (const item of rawAssignments) {
+    const dev = Array.isArray(item.devices) ? item.devices[0] : item.devices;
+    if (dev && dev.id) {
+      devices.push(dev);
+    }
+  }
+
+  // Sort oldest to newest
+  devices.sort((a, b) => {
+    const timeA = a.created_at ? new Date(a.created_at).getTime() : 0;
+    const timeB = b.created_at ? new Date(b.created_at).getTime() : 0;
+    return timeA - timeB;
+  });
+
   /*
    * =========================================================
    * 3. NO-DEVICE STATE
    * =========================================================
    */
 
-  if (
-    !assignments ||
-    assignments.length === 0
-  ) {
+  if (devices.length === 0) {
     return (
       <NoDeviceDashboard
         email={
@@ -104,154 +126,17 @@ export default async function DashboardPage() {
     );
   }
 
-  /*
-   * =========================================================
-   * 4. DEVICE IDS
-   * =========================================================
-   */
-
-  const deviceIds =
-    assignments
-      .map(
-        (
-          assignment,
-        ) =>
-          assignment.device_id,
-      )
-      .filter(
-        (
-          deviceId,
-        ): deviceId is string =>
-          typeof deviceId ===
-          "string" &&
-          deviceId.length > 0,
-      );
-
-  if (
-    deviceIds.length === 0
-  ) {
-    return (
-      <NoDeviceDashboard
-        email={
-          user.email ??
-          ""
-        }
-        fullName={
-          getUserName(
-            user.user_metadata,
-          )
-        }
-      />
-    );
-  }
+  const deviceIds = devices.map((d) => d.id);
+  const initialDevice = devices[0];
 
   /*
    * =========================================================
-   * 5. LOAD ALL ASSIGNED DEVICES
-   *
-   * RLS remains responsible for ensuring the current
-   * authenticated user can only see authorized devices.
+   * 4. PARALLEL FETCH: TELEMETRY & ACTIVE ALERT COUNT
    * =========================================================
    */
 
-  const {
-    data: deviceData,
-    error: devicesError,
-  } =
-    await supabase
-      .from("devices")
-      .select(
-        `
-                id,
-                device_code,
-                name,
-                location,
-                remote_on_allowed,
-                rated_current,
-                relay_on,
-                safety_state,
-                trip_reason,
-                last_seen,
-                firmware_version,
-                created_at,
-                updated_at
-                `,
-      )
-      .in(
-        "id",
-        deviceIds,
-      )
-      .order(
-        "created_at",
-        {
-          ascending:
-            true,
-        },
-      );
-
-  if (devicesError) {
-    console.warn(
-      "SmartGuard dashboard devices query:",
-      devicesError,
-    );
-
-    return (
-      <DashboardMessage
-        title="Unable to load assigned devices"
-        description="Your account has SmartGuard device assignments, but the device records could not be loaded."
-      />
-    );
-  }
-
-  const devices =
-    (
-      deviceData ??
-      []
-    ) as unknown as SmartGuardDevice[];
-
-  if (
-    devices.length === 0
-  ) {
-    return (
-      <DashboardMessage
-        title="Assigned devices unavailable"
-        description="SmartGuard found device assignments for this account, but no corresponding device records were available."
-      />
-    );
-  }
-
-  /*
-   * =========================================================
-   * 6. INITIAL SELECTED DEVICE
-   *
-   * For now the first assigned device becomes the initial
-   * selected device.
-   *
-   * The browser dashboard provides a selector when the user
-   * has more than one device.
-   * =========================================================
-   */
-
-  const initialDevice =
-    devices[0];
-
-  /*
-   * =========================================================
-   * 7. LOAD INITIAL TELEMETRY
-   *
-   * Only telemetry for the currently selected device is
-   * required initially.
-   *
-   * The browser loads another device's telemetry when the
-   * user switches devices.
-   * =========================================================
-   */
-
-  const {
-    data: telemetryData,
-    error: telemetryError,
-  } =
-    await supabase
+  const [telemetryResult, alertsResult] = await Promise.all([
+    supabase
       .from("telemetry")
       .select("*")
       .eq(
@@ -265,43 +150,9 @@ export default async function DashboardPage() {
             false,
         },
       )
-      .limit(60);
+      .limit(60),
 
-  if (telemetryError) {
-    console.warn(
-      "SmartGuard dashboard telemetry query:",
-      telemetryError,
-    );
-  }
-
-  /*
-   * Database returns newest first.
-   *
-   * Reverse it so charts run oldest -> newest.
-   */
-  const initialTelemetry =
-    (
-      (
-        telemetryData ??
-        []
-      ) as unknown as TelemetryRow[]
-    ).reverse();
-
-  /*
-   * =========================================================
-   * 8. ACTIVE ALERT COUNT
-   *
-   * IMPORTANT:
-   * This counts alerts across ALL devices assigned to the
-   * current user.
-   * =========================================================
-   */
-
-  const {
-    count: activeAlertCount,
-    error: alertsError,
-  } =
-    await supabase
+    supabase
       .from("alerts")
       .select(
         "id",
@@ -325,7 +176,25 @@ export default async function DashboardPage() {
           "WARNING",
           "CRITICAL",
         ],
-      );
+      ),
+  ]);
+
+  const {
+    data: telemetryData,
+    error: telemetryError,
+  } = telemetryResult;
+
+  if (telemetryError) {
+    console.warn(
+      "SmartGuard dashboard telemetry query:",
+      telemetryError,
+    );
+  }
+
+  const {
+    count: activeAlertCount,
+    error: alertsError,
+  } = alertsResult;
 
   if (alertsError) {
     console.warn(
@@ -333,6 +202,18 @@ export default async function DashboardPage() {
       alertsError,
     );
   }
+
+  /*
+   * Database returns newest first.
+   * Reverse it so charts run oldest -> newest.
+   */
+  const initialTelemetry =
+    (
+      (
+        telemetryData ??
+        []
+      ) as unknown as TelemetryRow[]
+    ).reverse();
 
   /*
    * =========================================================

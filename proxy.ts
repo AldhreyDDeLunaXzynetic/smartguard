@@ -7,84 +7,25 @@ import {
 export async function proxy(
     request: NextRequest,
 ) {
-    let response =
-        NextResponse.next({
-            request,
-        });
-
-    const supabase =
-        createServerClient(
-            process.env
-                .NEXT_PUBLIC_SUPABASE_URL!,
-            process.env
-                .NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY!,
-            {
-                cookies: {
-                    getAll() {
-                        return request.cookies.getAll();
-                    },
-
-                    setAll(cookiesToSet) {
-                        /*
-                         * Update request cookies so the
-                         * current request sees refreshed
-                         * Supabase auth state.
-                         */
-                        cookiesToSet.forEach(
-                            ({
-                                name,
-                                value,
-                            }) => {
-                                request.cookies.set(
-                                    name,
-                                    value,
-                                );
-                            },
-                        );
-
-                        /*
-                         * Rebuild the normal response
-                         * with the updated request.
-                         */
-                        response =
-                            NextResponse.next({
-                                request,
-                            });
-
-                        /*
-                         * Return refreshed auth cookies
-                         * to the browser.
-                         */
-                        cookiesToSet.forEach(
-                            ({
-                                name,
-                                value,
-                                options,
-                            }) => {
-                                response.cookies.set(
-                                    name,
-                                    value,
-                                    options,
-                                );
-                            },
-                        );
-                    },
-                },
-            },
-        );
-
-    const {
-        data: { user },
-    } =
-        await supabase.auth.getUser();
-
-    const pathname =
-        request.nextUrl.pathname;
+    const pathname = request.nextUrl.pathname;
 
     /* =========================================================
-       PROTECTED SMARTGUARD ROUTES
+       FAST-PATH BYPASS FOR ASSETS & INTERNAL ENDPOINTS
+       Avoid any middleware overhead for assets or internal APIs.
        ========================================================= */
+    if (
+        pathname.startsWith("/_next") ||
+        pathname.startsWith("/api") ||
+        pathname === "/sw.js" ||
+        pathname === "/manifest.webmanifest" ||
+        pathname === "/favicon.ico"
+    ) {
+        return NextResponse.next();
+    }
 
+    /* =========================================================
+       ROUTE CLASSIFICATION
+       ========================================================= */
     const protectedRoutes = [
         "/dashboard",
         "/devices",
@@ -98,92 +39,102 @@ export async function proxy(
         "/profile",
     ];
 
-    const isProtected =
-        protectedRoutes.some(
-            (route) =>
-                pathname === route ||
-                pathname.startsWith(
-                    `${route}/`,
-                ),
-        );
+    const isProtected = protectedRoutes.some(
+        (route) =>
+            pathname === route ||
+            pathname.startsWith(`${route}/`),
+    );
+
+    const isAuthPage = pathname === "/login" || pathname === "/signup";
+
+    // Public pages that don't need auth checks at all (e.g. "/", "/forgot-password", "/update-password")
+    if (!isProtected && !isAuthPage) {
+        return NextResponse.next();
+    }
 
     /* =========================================================
-       AUTHENTICATION REQUIRED
+       ZERO-NETWORK FAST-PATH FOR UNAUTHENTICATED USERS
+       If the request has no Supabase auth cookies, we don't
+       need to waste 500ms-1500ms making a network call to Supabase.
        ========================================================= */
+    const allCookies = request.cookies.getAll();
+    const hasAuthCookie = allCookies.some((cookie) =>
+        cookie.name.startsWith("sb-") && cookie.name.includes("-auth-token"),
+    );
 
-    if (
-        !user &&
-        isProtected
-    ) {
-        const url =
-            request.nextUrl.clone();
+    if (isProtected && !hasAuthCookie) {
+        const url = request.nextUrl.clone();
+        url.pathname = "/login";
+        return NextResponse.redirect(url);
+    }
 
+    if (isAuthPage && !hasAuthCookie) {
+        return NextResponse.next();
+    }
+
+    /* =========================================================
+       AUTHENTICATED / COOKIE REFRESH PATH
+       Only execute network auth validation when auth cookies exist.
+       ========================================================= */
+    let response = NextResponse.next({
+        request,
+    });
+
+    const supabase = createServerClient(
+        process.env.NEXT_PUBLIC_SUPABASE_URL!,
+        process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY!,
+        {
+            cookies: {
+                getAll() {
+                    return request.cookies.getAll();
+                },
+
+                setAll(cookiesToSet) {
+                    cookiesToSet.forEach(({ name, value }) => {
+                        request.cookies.set(name, value);
+                    });
+
+                    response = NextResponse.next({
+                        request,
+                    });
+
+                    cookiesToSet.forEach(({ name, value, options }) => {
+                        response.cookies.set(name, value, options);
+                    });
+                },
+            },
+        },
+    );
+
+    const {
+        data: { user },
+    } = await supabase.auth.getUser();
+
+    // Authentication required but token expired / invalid
+    if (!user && isProtected) {
+        const url = request.nextUrl.clone();
         url.pathname = "/login";
 
-        /*
-         * Preserve Supabase cookies that may have
-         * been refreshed during getUser().
-         */
-        const redirectResponse =
-            NextResponse.redirect(url);
-
-        response.cookies
-            .getAll()
-            .forEach(
-                (cookie) => {
-                    redirectResponse.cookies.set(
-                        cookie,
-                    );
-                },
-            );
+        const redirectResponse = NextResponse.redirect(url);
+        response.cookies.getAll().forEach((cookie) => {
+            redirectResponse.cookies.set(cookie);
+        });
 
         return redirectResponse;
     }
 
-    /* =========================================================
-       ALREADY LOGGED IN
-       ========================================================= */
+    // Already logged in visitor accessing login or signup
+    if (user && isAuthPage) {
+        const url = request.nextUrl.clone();
+        url.pathname = "/dashboard";
 
-    if (
-        user &&
-        (pathname === "/login" || pathname === "/signup")
-    ) {
-        const url =
-            request.nextUrl.clone();
-
-        url.pathname =
-            "/dashboard";
-
-        const redirectResponse =
-            NextResponse.redirect(url);
-
-        response.cookies
-            .getAll()
-            .forEach(
-                (cookie) => {
-                    redirectResponse.cookies.set(
-                        cookie,
-                    );
-                },
-            );
+        const redirectResponse = NextResponse.redirect(url);
+        response.cookies.getAll().forEach((cookie) => {
+            redirectResponse.cookies.set(cookie);
+        });
 
         return redirectResponse;
     }
-
-    /*
-     * IMPORTANT:
-     *
-     * These routes are intentionally PUBLIC:
-     *
-     * /forgot-password
-     * /update-password
-     * /auth/*
-     * /signup
-     * /login
-     *
-     * Password recovery must be accessible
-     * without an existing authenticated session.
-     */
 
     return response;
 }

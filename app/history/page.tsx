@@ -31,20 +31,26 @@ export default async function HistoryPage() {
 
     /*
      * =========================================================
-     * DEVICE ASSIGNMENTS
+     * DEVICE ASSIGNMENTS & DEVICES (JOINED IN ONE QUERY)
      * =========================================================
      */
 
     const {
-        data: assignments,
+        data: assignmentData,
         error: assignmentError,
     } =
         await supabase
             .from("user_devices")
             .select(
                 `
-                device_id,
-                access_role
+                access_role,
+                devices (
+                    id,
+                    device_code,
+                    name,
+                    location,
+                    created_at
+                )
                 `,
             )
             .eq(
@@ -61,92 +67,24 @@ export default async function HistoryPage() {
         );
     }
 
-    const deviceIds =
-        (
-            assignments ??
-            []
-        )
-            .map(
-                (
-                    assignment,
-                ) =>
-                    assignment.device_id,
-            )
-            .filter(
-                (
-                    id,
-                ): id is string =>
-                    typeof id ===
-                    "string" &&
-                    id.length > 0,
-            );
+    type JoinedAssignment = {
+        access_role: string;
+        devices: HistoryDevice | HistoryDevice[] | null;
+    };
 
-    /*
-     * =========================================================
-     * NO DEVICES
-     * =========================================================
-     */
+    const rawAssignments = (assignmentData ?? []) as unknown as JoinedAssignment[];
+    const devices: HistoryDevice[] = [];
 
-    if (
-        deviceIds.length ===
-        0
-    ) {
-        return (
-            <HistoryClient
-                devices={[]}
-            />
-        );
-    }
-
-    /*
-     * =========================================================
-     * LOAD DEVICES
-     * =========================================================
-     */
-
-    const {
-        data: deviceData,
-        error: deviceError,
-    } =
-        await supabase
-            .from("devices")
-            .select(
-                `
-                id,
-                device_code,
-                name,
-                location
-                `,
-            )
-            .in(
-                "id",
-                deviceIds,
-            )
-            .order(
-                "created_at",
-                {
-                    ascending:
-                        true,
-                },
-            );
-
-    if (deviceError) {
-        return (
-            <HistoryError
-                title="Unable to load devices"
-                description="Your SmartGuard assignments exist, but the corresponding devices could not be loaded."
-            />
-        );
+    for (const item of rawAssignments) {
+        const dev = Array.isArray(item.devices) ? item.devices[0] : item.devices;
+        if (dev && dev.id) {
+            devices.push(dev);
+        }
     }
 
     return (
         <HistoryClient
-            devices={
-                (
-                    deviceData ??
-                    []
-                ) as HistoryDevice[]
-            }
+            devices={devices}
         />
     );
 }

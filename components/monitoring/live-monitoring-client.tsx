@@ -50,6 +50,7 @@ export type MonitoringDevice = {
     trip_reason: string | null;
     last_seen: string | null;
     remote_on_allowed: boolean;
+    created_at?: string;
 };
 
 export type MonitoringTelemetry = {
@@ -174,6 +175,8 @@ const COMPARE_METRICS: Record<
     },
 };
 
+const memoryMonitoringTelemetryByDevice = new Map<string, MonitoringTelemetry[]>();
+
 export default function LiveMonitoringClient({
     initialDevices,
     initialTelemetry,
@@ -207,9 +210,30 @@ export default function LiveMonitoringClient({
         telemetry,
         setTelemetry,
     ] =
-        useState(
-            initialTelemetry,
-        );
+        useState<MonitoringTelemetry[]>(() => {
+            const firstId = initialDevices[0]?.id;
+            if (firstId) {
+                const cached = memoryMonitoringTelemetryByDevice.get(firstId);
+                if (cached && cached.length > 0) {
+                    return cached;
+                }
+            }
+            return initialTelemetry;
+        });
+
+    const [prevInitialTelemetry, setPrevInitialTelemetry] = useState(initialTelemetry);
+    if (prevInitialTelemetry !== initialTelemetry) {
+        setPrevInitialTelemetry(initialTelemetry);
+        if (initialTelemetry && initialTelemetry.length > 0) {
+            setTelemetry(initialTelemetry);
+        }
+    }
+
+    useEffect(() => {
+        if (selectedDeviceId && telemetry.length > 0) {
+            memoryMonitoringTelemetryByDevice.set(selectedDeviceId, telemetry);
+        }
+    }, [selectedDeviceId, telemetry]);
 
     const [
         compareMode,

@@ -4,6 +4,7 @@
 
 import {
     ChangeEvent,
+    useEffect,
     useMemo,
     useRef,
     useState,
@@ -105,6 +106,8 @@ type Props = {
 };
 
 
+let memoryCachedManagedDevices: ManagedDevice[] | null = null;
+
 export default function DeviceManagementClient({
     initialDevices,
 }: Props) {
@@ -115,16 +118,22 @@ export default function DeviceManagementClient({
     ] =
         useState<
             ManagedDevice[]
-        >(
-            initialDevices,
-        );
-
+        >(() => {
+            if (initialDevices && initialDevices.length > 0) {
+                return initialDevices;
+            }
+            return memoryCachedManagedDevices ?? [];
+        });
 
     const [prevInitialDevices, setPrevInitialDevices] = useState(initialDevices);
     if (prevInitialDevices !== initialDevices) {
         setPrevInitialDevices(initialDevices);
         setDevices(initialDevices);
     }
+
+    useEffect(() => {
+        memoryCachedManagedDevices = devices;
+    }, [devices]);
 
 
     function updateDevice(

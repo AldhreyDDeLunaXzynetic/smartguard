@@ -25,15 +25,26 @@ export default async function MonitoringPage() {
     }
 
     const {
-        data: assignments,
+        data: assignmentData,
         error: assignmentError,
     } =
         await supabase
             .from("user_devices")
             .select(
                 `
-                device_id,
-                access_role
+                access_role,
+                devices (
+                    id,
+                    device_code,
+                    name,
+                    location,
+                    relay_on,
+                    safety_state,
+                    trip_reason,
+                    last_seen,
+                    remote_on_allowed,
+                    created_at
+                )
                 `,
             )
             .eq(
@@ -47,24 +58,22 @@ export default async function MonitoringPage() {
         );
     }
 
-    const deviceIds =
-        (assignments ?? [])
-            .map(
-                (item) =>
-                    item.device_id,
-            )
-            .filter(
-                (
-                    id,
-                ): id is string =>
-                    typeof id ===
-                    "string",
-            );
+    type JoinedAssignment = {
+        access_role: string;
+        devices: MonitoringDevice | MonitoringDevice[] | null;
+    };
 
-    if (
-        deviceIds.length ===
-        0
-    ) {
+    const rawAssignments = (assignmentData ?? []) as unknown as JoinedAssignment[];
+    const devices: MonitoringDevice[] = [];
+
+    for (const item of rawAssignments) {
+        const dev = Array.isArray(item.devices) ? item.devices[0] : item.devices;
+        if (dev && dev.id) {
+            devices.push(dev);
+        }
+    }
+
+    if (devices.length === 0) {
         return (
             <LiveMonitoringClient
                 initialDevices={[]}
@@ -73,46 +82,13 @@ export default async function MonitoringPage() {
         );
     }
 
-    const {
-        data: devices,
-        error: deviceError,
-    } =
-        await supabase
-            .from("devices")
-            .select(
-                `
-                id,
-                device_code,
-                name,
-                location,
-                relay_on,
-                safety_state,
-                trip_reason,
-                last_seen,
-                remote_on_allowed
-                `,
-            )
-            .in(
-                "id",
-                deviceIds,
-            )
-            .order(
-                "created_at",
-                {
-                    ascending:
-                        true,
-                },
-            );
+    devices.sort((a, b) => {
+        const timeA = a.created_at ? new Date(a.created_at).getTime() : 0;
+        const timeB = b.created_at ? new Date(b.created_at).getTime() : 0;
+        return timeA - timeB;
+    });
 
-    if (deviceError) {
-        return (
-            <MonitoringError />
-        );
-    }
-
-    const firstDeviceId =
-        devices?.[0]?.id ??
-        null;
+    const firstDeviceId = devices[0].id;
 
     let telemetry:
         MonitoringTelemetry[] =
