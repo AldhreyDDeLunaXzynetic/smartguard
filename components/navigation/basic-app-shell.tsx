@@ -14,6 +14,7 @@ import {
 import {
     BarChart3,
     Bell,
+    ClipboardCheck,
     Command,
     Gauge,
     Inbox,
@@ -47,6 +48,7 @@ const protectedRoutes = [
     "/monitoring",
     "/alerts",
     "/history",
+    "/testing",
     "/commands",
     "/profile",
     "/settings",
@@ -82,6 +84,11 @@ const navigationItems = [
         label: "History",
         href: "/history",
         icon: BarChart3,
+    },
+    {
+        label: "36h Testing",
+        href: "/testing",
+        icon: ClipboardCheck,
     },
     {
         label: "Commands",

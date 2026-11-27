@@ -32,6 +32,7 @@ export async function proxy(
         "/inbox",
         "/alerts",
         "/history",
+        "/testing",
         "/audit",
         "/settings",
         "/monitoring",

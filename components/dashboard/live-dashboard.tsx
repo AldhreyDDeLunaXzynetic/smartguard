@@ -44,6 +44,8 @@ import {
     createClient,
 } from "@/lib/supabase/client";
 
+import ModeControlHub from "@/components/dashboard/mode-control-hub";
+
 /*
  * ============================================================
  * TYPES
@@ -999,6 +1001,7 @@ export default function LiveDashboard({
         getNumber(
             latestTelemetry,
             [
+                "temp_c",
                 "temperature_c",
                 "temperature",
             ],
@@ -1581,6 +1584,32 @@ export default function LiveDashboard({
                 </div>
 
             </section>
+
+            {/* ==================================================
+                OPERATING MODES (AUTO / MAINTENANCE / SLEEP)
+                + OUTPUT DEVICES + RECOMMENDATIONS + LOGS + SYNC
+            ================================================== */}
+
+            <ModeControlHub
+                deviceId={selectedDevice.id}
+                deviceCode={selectedDevice.device_code}
+                deviceName={selectedDevice.name}
+                ratedCurrentA={
+                    selectedDevice.rated_current !== null &&
+                    selectedDevice.rated_current !== undefined &&
+                    Number.isFinite(Number(selectedDevice.rated_current))
+                        ? Number(selectedDevice.rated_current)
+                        : null
+                }
+                liveVoltage={voltage}
+                liveCurrent={current}
+                livePower={power}
+                liveTemp={temperature}
+                liveRelayOn={selectedDevice.relay_on}
+                liveSafetyState={displaySafetyState}
+                nowMs={nowMs}
+                onHardwareStateChanged={() => void syncDashboard()}
+            />
 
             {/* ==================================================
                 CHART + SYSTEM HEALTH

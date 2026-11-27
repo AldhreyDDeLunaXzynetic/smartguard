@@ -20,6 +20,7 @@ import {
     ChevronRight,
     CirclePower,
     Download,
+    FileText,
     Gauge,
     History,
     PlugZap,
@@ -27,6 +28,10 @@ import {
     Thermometer,
     Zap,
 } from "lucide-react";
+
+import {
+    downloadSmartGuardPdf,
+} from "@/lib/pdf-report";
 
 import {
     Area,
@@ -933,6 +938,135 @@ export default function HistoryClient({
         );
     }
 
+    async function exportPdf() {
+        if (rows.length === 0) {
+            return;
+        }
+
+        const selectedIds =
+            selectedDevice === "all" ? deviceIds : [selectedDevice];
+
+        let sleepRows: Array<{
+            startedAt: string;
+            wokeAt: string;
+            duration: string;
+            trigger: string;
+            wakeSource: string;
+            status: string;
+        }> = [];
+
+        try {
+            const { data: sleepData } = await supabase
+                .from("sleep_logs")
+                .select("*")
+                .in("device_id", selectedIds)
+                .order("started_at", { ascending: false })
+                .limit(50);
+
+            if (Array.isArray(sleepData)) {
+                sleepRows = sleepData.map((s) => {
+                    const dur =
+                        typeof s.duration_s === "number"
+                            ? `${Math.floor(s.duration_s / 60)}m ${s.duration_s % 60}s`
+                            : "Active";
+                    return {
+                        startedAt: formatDateTime(String(s.started_at)),
+                        wokeAt: s.woke_at
+                            ? formatDateTime(String(s.woke_at))
+                            : "Still asleep",
+                        duration: dur,
+                        trigger: String(s.trigger_source ?? "WEB"),
+                        wakeSource: String(s.wake_source ?? "-"),
+                        status: String(s.status ?? "COMPLETED"),
+                    };
+                });
+            }
+        } catch {
+            // Sleep table optional if v3 migration not yet applied
+        }
+
+        const activeDeviceLabel =
+            selectedDevice === "all"
+                ? `All assigned devices (${devices.length})`
+                : (() => {
+                      const d = deviceMap.get(selectedDevice);
+                      return d ? `${d.device_code} - ${d.name}` : selectedDevice;
+                  })();
+
+        downloadSmartGuardPdf(
+            {
+                title: "SmartGuard Telemetry & Sleep History Log Report",
+                subtitle: `Database export (${rows.length} telemetry records, ${sleepRows.length} sleep sessions)`,
+                deviceLabel: activeDeviceLabel,
+                timeRangeLabel: getRangeLabel(timeRange),
+                generatedAt: new Date().toLocaleString(),
+                summaryStats: [
+                    {
+                        label: "Avg Voltage",
+                        value: `${formatMetricValue(metrics.avgVoltage, 1)} V`,
+                    },
+                    {
+                        label: "Avg Current",
+                        value: `${formatMetricValue(metrics.avgCurrent, 3)} A`,
+                    },
+                    {
+                        label: "Avg Power",
+                        value: `${formatMetricValue(metrics.avgPower, 1)} W`,
+                    },
+                    {
+                        label: "Peak Power",
+                        value: `${formatMetricValue(metrics.peakPower, 1)} W`,
+                    },
+                    {
+                        label: "Avg Temp",
+                        value: `${formatMetricValue(metrics.avgTemperature, 1)} C`,
+                    },
+                    {
+                        label: "Energy Counter",
+                        value: `${formatMetricValue(metrics.latestEnergy, 2)} Wh`,
+                    },
+                ],
+                telemetryRows: rows.slice(0, 200).map((row) => {
+                    const dev = deviceMap.get(row.device_id);
+                    return {
+                        timestamp: formatDateTime(row.ts),
+                        deviceCode: dev?.device_code ?? row.device_id.slice(0, 8),
+                        voltage: formatMeasurement(
+                            row,
+                            ["voltage_v", "voltage"],
+                            1,
+                            "V",
+                        ),
+                        current: formatMeasurement(
+                            row,
+                            ["current_a", "current"],
+                            3,
+                            "A",
+                        ),
+                        power: formatMeasurement(row, ["power_w", "power"], 1, "W"),
+                        temp: formatMeasurement(
+                            row,
+                            ["temperature_c", "temp_c", "temperature"],
+                            1,
+                            "C",
+                        ),
+                        relay: row.relay_on ? "ON" : "OFF",
+                        mode:
+                            typeof row.operating_mode === "string"
+                                ? row.operating_mode
+                                : "AUTO",
+                        safety:
+                            typeof row.safety_state === "string"
+                                ? row.safety_state
+                                : "NORMAL",
+                    };
+                }),
+                sleepRows,
+            },
+            `smartguard-history-${new Date().toISOString().slice(0, 10)}.pdf`,
+        );
+    }
+
     /*
      * =========================================================
      * NO DEVICES
@@ -952,6 +1086,7 @@ export default function HistoryClient({
                     }
                     onRefresh={() => { }}
                     onExport={() => { }}
+                    onExportPdf={() => { }}
                     exportDisabled
                 />
 
@@ -991,6 +1126,9 @@ export default function HistoryClient({
                 }
                 onExport={
                     exportCsv
+                }
+                onExportPdf={() =>
+                    void exportPdf()
                 }
                 exportDisabled={
                     rows.length ===
@@ -1713,6 +1851,7 @@ function HistoryHeader({
     loading,
     onRefresh,
     onExport,
+    onExportPdf,
     exportDisabled,
 }: {
     loading:
@@ -1722,6 +1861,9 @@ function HistoryHeader({
     () => void;
 
     onExport:
+    () => void;
+
+    onExportPdf:
     () => void;
 
     exportDisabled:
@@ -1745,12 +1887,27 @@ function HistoryHeader({
                     </h1>
 
                     <p className="mt-1 max-w-xl text-[12px] leading-5 text-[#66736E]">
-                        Review stored electrical measurements and historical SmartGuard device activity.
+                        Review stored electrical measurements, sleep session history, and export CSV or PDF log reports.
                     </p>
 
                 </div>
 
                 <div className="flex flex-wrap gap-2">
+
+                    <button
+                        type="button"
+                        disabled={
+                            exportDisabled
+                        }
+                        onClick={
+                            onExportPdf
+                        }
+                        className="flex h-10 items-center gap-2 rounded-[9px] border border-[#A7E4CF] bg-[#ECFDF7] px-4 text-[11px] font-semibold text-[#007A58] transition hover:bg-[#DCFCE7] disabled:opacity-40"
+                    >
+                        <FileText className="size-4" />
+
+                        Export PDF Report
+                    </button>
 
                     <button
                         type="button"

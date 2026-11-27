@@ -1,0 +1,12 @@
+SmartGuardSensors	KEYWORD1
+SensorReadings	KEYWORD1
+begin	KEYWORD2
+powerOn	KEYWORD2
+powerOff	KEYWORD2
+isPowered	KEYWORD2
+isReady	KEYWORD2
+setCalibration	KEYWORD2
+update	KEYWORD2
+triggerImmediateRead	KEYWORD2
+getReadings	KEYWORD2
+resetEnergyCounter	KEYWORD2

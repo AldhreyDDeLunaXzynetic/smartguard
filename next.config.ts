@@ -4,6 +4,7 @@ const nextConfig: NextConfig = {
   reactStrictMode: false,
   allowedDevOrigins: [
     "smartguard.xzynetic.engineer",
+    "192.168.254.135",
     "192.168.1.22",
     "localhost",
     "127.0.0.1",

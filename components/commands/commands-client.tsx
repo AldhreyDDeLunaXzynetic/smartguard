@@ -2081,31 +2081,28 @@ function commandLabel(
             .trim()
             .toUpperCase();
 
-    if (
-        normalized ===
-        "TURN_ON"
-    ) {
-        return "Turn On";
-    }
+    const labels: Record<string, string> = {
+        TURN_ON: "Turn On Relay",
+        TURN_OFF: "Turn Off Relay",
+        RESET_TRIP: "Reset Protection Trip",
+        SET_MODE_AUTO: "Switch to AUTO Mode",
+        SET_MODE_MAINTENANCE: "Switch to MAINTENANCE Mode",
+        SLEEP_CMD: "Enter Power-Down Sleep",
+        WAKE_CMD: "Wake Microcontroller (Interrupt)",
+        READ_SENSORS: "On-Demand Sensor Check",
+        TEST_BUZZER_ON: "Buzzer ON Test",
+        TEST_BUZZER_OFF: "Buzzer OFF Test",
+        TEST_BUZZER_BEEP: "Buzzer 3x Beep Test",
+        TEST_LED_OFF: "RGB LED OFF",
+        TEST_LED_RED: "RGB LED Red Test",
+        TEST_LED_GREEN: "RGB LED Green Test",
+        TEST_LED_BLUE: "RGB LED Blue Test",
+        TEST_LED_YELLOW: "RGB LED Yellow Test",
+        TEST_LED_PWM: "RGB LED PWM Brightness",
+        SET_LOG_INTERVAL: "Set Data Log Interval",
+    };
 
-    if (
-        normalized ===
-        "TURN_OFF"
-    ) {
-        return "Turn Off";
-    }
-
-    if (
-        normalized ===
-        "RESET_TRIP"
-    ) {
-        return "Reset Trip";
-    }
-
-    return command.replace(
-        /_/g,
-        " ",
-    );
+    return labels[normalized] ?? command.replace(/_/g, " ");
 }
 
 function commandIcon(

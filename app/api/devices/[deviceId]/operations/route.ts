@@ -1,0 +1,259 @@
+import { NextResponse } from "next/server";
+
+import {
+    getOfflineDbStatus,
+    getOfflineRecordsForDevice,
+    isConnectivityError,
+    isSimulatedOfflineEnabled,
+    syncOfflineDatabaseToSupabase,
+} from "@/lib/offline-db";
+import { createAdminClient } from "@/lib/supabase/admin";
+import { createClient } from "@/lib/supabase/server";
+
+export const runtime = "nodejs";
+
+type RouteContext = {
+    params: Promise<{
+        deviceId: string;
+    }>;
+};
+
+export async function GET(_request: Request, context: RouteContext) {
+    try {
+        const { deviceId } = await context.params;
+
+        const supabase = await createClient();
+        const {
+            data: { user },
+            error: userError,
+        } = await supabase.auth.getUser();
+
+        if (userError || !user) {
+            return NextResponse.json(
+                { error: "Authentication required." },
+                { status: 401 },
+            );
+        }
+
+        const offlineBundle = await getOfflineRecordsForDevice(deviceId);
+        const simulatedOffline = await isSimulatedOfflineEnabled();
+
+        let accessRole = "viewer";
+        let onlineDevice: Record<string, unknown> | null = null;
+        let onlineSleepLogs: Record<string, unknown>[] = [];
+        let onlineLogs: Record<string, unknown>[] = [];
+        let latestSensorCheck: Record<string, unknown> | null = null;
+        let recentCommands: Record<string, unknown>[] = [];
+        let onlineReachable = !simulatedOffline;
+
+        if (!simulatedOffline) {
+            try {
+                const admin = createAdminClient();
+
+                // Verify access
+                const { data: assignment, error: assignErr } = await admin
+                    .from("user_devices")
+                    .select("access_role")
+                    .eq("user_id", user.id)
+                    .eq("device_id", deviceId)
+                    .maybeSingle();
+
+                if (assignErr) {
+                    if (isConnectivityError(assignErr)) throw assignErr;
+                } else if (!assignment) {
+                    return NextResponse.json(
+                        { error: "You do not have access to this device." },
+                        { status: 403 },
+                    );
+                } else {
+                    accessRole = assignment.access_role ?? "viewer";
+                }
+
+                // Auto-sync any pending offline records when online!
+                const preStatus = await getOfflineDbStatus();
+                if (preStatus.pendingTotal > 0) {
+                    await syncOfflineDatabaseToSupabase();
+                }
+
+                // Fetch device, sleep_logs, recent telemetry logs, and commands in parallel
+                const [devRes, sleepRes, telRes, cmdRes] = await Promise.all([
+                    admin
+                        .from("devices")
+                        .select("*")
+                        .eq("id", deviceId)
+                        .maybeSingle(),
+                    admin
+                        .from("sleep_logs")
+                        .select("*")
+                        .eq("device_id", deviceId)
+                        .order("started_at", { ascending: false })
+                        .limit(50),
+                    admin
+                        .from("telemetry")
+                        .select("*")
+                        .eq("device_id", deviceId)
+                        .order("ts", { ascending: false })
+                        .limit(100),
+                    admin
+                        .from("commands")
+                        .select("*")
+                        .eq("device_id", deviceId)
+                        .order("created_at", { ascending: false })
+                        .limit(20),
+                ]);
+
+                if (devRes.error && isConnectivityError(devRes.error)) {
+                    throw devRes.error;
+                }
+
+                onlineDevice = (devRes.data as Record<string, unknown> | null) ?? null;
+
+                if (!sleepRes.error && Array.isArray(sleepRes.data)) {
+                    onlineSleepLogs = sleepRes.data as Record<string, unknown>[];
+                }
+
+                if (!telRes.error && Array.isArray(telRes.data)) {
+                    onlineLogs = telRes.data as Record<string, unknown>[];
+                }
+
+                if (!cmdRes.error && Array.isArray(cmdRes.data)) {
+                    recentCommands = cmdRes.data as Record<string, unknown>[];
+                    latestSensorCheck =
+                        recentCommands.find(
+                            (c) =>
+                                c.command === "READ_SENSORS" &&
+                                c.status === "ACKNOWLEDGED",
+                        ) ?? null;
+                }
+            } catch (err) {
+                if (isConnectivityError(err)) {
+                    onlineReachable = false;
+                } else {
+                    console.warn("Operations endpoint partial warning:", err);
+                }
+            }
+        }
+
+        // Merge online + unsynced local offline telemetry logs (deduped by client_record_id)
+        const seenTelIds = new Set(
+            onlineLogs
+                .map((r) => r.client_record_id)
+                .filter((id): id is string => typeof id === "string"),
+        );
+
+        const mergedLogs: Array<Record<string, unknown>> = [
+            ...offlineBundle.telemetry
+                .filter((r) => !r.synced && !seenTelIds.has(r.client_record_id))
+                .map((r): Record<string, unknown> => ({
+                    ...r,
+                    id: r.client_record_id,
+                    _offlinePending: true,
+                })),
+            ...onlineLogs.map((r): Record<string, unknown> => ({
+                ...r,
+                _offlinePending: false,
+            })),
+        ]
+            .sort(
+                (a, b) =>
+                    new Date(String(b.ts ?? 0)).getTime() -
+                    new Date(String(a.ts ?? 0)).getTime(),
+            )
+            .slice(0, 120);
+
+        // Merge online + unsynced local offline sleep logs
+        const seenSleepIds = new Set(
+            onlineSleepLogs
+                .map((r) => r.client_record_id)
+                .filter((id): id is string => typeof id === "string"),
+        );
+
+        const mergedSleepLogs: Array<Record<string, unknown>> = [
+            ...offlineBundle.sleepLogs
+                .filter((r) => !r.synced && !seenSleepIds.has(r.client_record_id))
+                .map((r): Record<string, unknown> => ({
+                    ...r,
+                    id: r.client_record_id,
+                    _offlinePending: true,
+                })),
+            ...onlineSleepLogs.map((r): Record<string, unknown> => ({
+                ...r,
+                _offlinePending: false,
+            })),
+        ]
+            .sort(
+                (a, b) =>
+                    new Date(String(b.started_at ?? 0)).getTime() -
+                    new Date(String(a.started_at ?? 0)).getTime(),
+            )
+            .slice(0, 60);
+
+        const snap = offlineBundle.snapshot;
+        const deviceState = {
+            operating_mode:
+                (onlineDevice?.operating_mode as string) ??
+                snap?.operating_mode ??
+                "AUTO",
+            mode_changed_at:
+                (onlineDevice?.mode_changed_at as string) ??
+                snap?.mode_changed_at ??
+                null,
+            is_sleeping: Boolean(
+                onlineDevice?.is_sleeping ?? snap?.is_sleeping ?? false,
+            ),
+            sleep_state_changed_at:
+                (onlineDevice?.sleep_state_changed_at as string) ??
+                snap?.sleep_state_changed_at ??
+                null,
+            relay_on: Boolean(onlineDevice?.relay_on ?? snap?.relay_on ?? false),
+            buzzer_on: Boolean(onlineDevice?.buzzer_on ?? snap?.buzzer_on ?? false),
+            led_state:
+                (onlineDevice?.led_state as string) ??
+                snap?.led_state ??
+                (onlineDevice?.safety_state === "TRIPPED" ? "RED" : "GREEN"),
+            led_brightness: Number(
+                onlineDevice?.led_brightness ?? snap?.led_brightness ?? 100,
+            ),
+            sensors_powered: Boolean(
+                onlineDevice?.sensors_powered ??
+                    snap?.sensors_powered ??
+                    !(onlineDevice?.is_sleeping ?? false),
+            ),
+            log_interval_s: Number(
+                onlineDevice?.log_interval_s ?? snap?.log_interval_s ?? 180,
+            ),
+            safety_state:
+                (onlineDevice?.safety_state as string) ??
+                snap?.safety_state ??
+                "OFFLINE",
+            trip_reason:
+                (onlineDevice?.trip_reason as string | null) ??
+                snap?.trip_reason ??
+                null,
+            last_seen:
+                (onlineDevice?.last_seen as string | null) ??
+                snap?.last_seen ??
+                null,
+        };
+
+        const syncStatus = await getOfflineDbStatus();
+
+        return NextResponse.json({
+            success: true,
+            accessRole,
+            onlineReachable,
+            deviceState,
+            telemetryLogs: mergedLogs,
+            sleepLogs: mergedSleepLogs,
+            latestSensorCheck,
+            recentCommands,
+            syncStatus,
+        });
+    } catch (error) {
+        console.error("GET /api/devices/[deviceId]/operations failed:", error);
+        return NextResponse.json(
+            { error: "Unable to load device operations state." },
+            { status: 500 },
+        );
+    }
+}

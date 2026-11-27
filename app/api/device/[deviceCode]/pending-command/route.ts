@@ -57,8 +57,16 @@ export async function GET(
         const {
             admin,
             device,
+            offline,
         } =
             auth;
+
+        if (offline || !admin) {
+            return NextResponse.json({
+                command: null,
+                offline: true,
+            });
+        }
 
         /*
          * =====================================================

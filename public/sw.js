@@ -22,6 +22,7 @@ const PROTECTED_ROUTE_PREFIXES = [
     "/devices",
     "/alerts",
     "/history",
+    "/testing",
     "/audit",
     "/settings",
     "/monitoring",
