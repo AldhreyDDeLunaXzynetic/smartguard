@@ -374,6 +374,7 @@ export async function closeOpenSleepLogOffline(
     deviceId: string,
     wokeAtIso: string,
     wakeSource: OfflineSleepLogRecord["wake_source"],
+    alreadySynced = false,
 ): Promise<OfflineSleepLogRecord | null> {
     return withLock(async () => {
         const db = await readDbUnsafe();
@@ -391,8 +392,8 @@ export async function closeOpenSleepLogOffline(
                 log.duration_s = durationS;
                 log.wake_source = wakeSource ?? "WEB_INTERRUPT";
                 log.status = "COMPLETED";
-                log.synced = false;
-                log.synced_at = null;
+                log.synced = alreadySynced;
+                log.synced_at = alreadySynced ? new Date().toISOString() : null;
                 await writeDbUnsafe(db);
                 return log;
             }
@@ -514,6 +515,7 @@ export async function getOfflineDbStatus() {
     const pendingTelemetry = db.telemetry.filter((r) => !r.synced).length;
     const pendingSleepLogs = db.sleep_logs.filter((r) => !r.synced).length;
     const pendingAlerts = db.alerts.filter((r) => !r.synced).length;
+    const pendingTestingSessions = db.testing_sessions.filter((r) => !r.synced).length;
 
     return {
         storageEngine: "Local JSON-WAL Offline Database (data/smartguard-offline-db.json)",
@@ -522,10 +524,16 @@ export async function getOfflineDbStatus() {
         totalLocalTelemetry: db.telemetry.length,
         totalLocalSleepLogs: db.sleep_logs.length,
         totalLocalAlerts: db.alerts.length,
+        totalLocalTestingSessions: db.testing_sessions.length,
         pendingTelemetry,
         pendingSleepLogs,
         pendingAlerts,
-        pendingTotal: pendingTelemetry + pendingSleepLogs + pendingAlerts,
+        pendingTestingSessions,
+        pendingTotal:
+            pendingTelemetry +
+            pendingSleepLogs +
+            pendingAlerts +
+            pendingTestingSessions,
         meta: db.meta,
     };
 }
@@ -541,6 +549,7 @@ export async function syncOfflineDatabaseToSupabase(): Promise<{
     syncedTelemetry: number;
     syncedSleepLogs: number;
     syncedAlerts: number;
+    syncedTestingSessions: number;
     pendingRemaining: number;
     error: string | null;
 }> {
@@ -549,20 +558,23 @@ export async function syncOfflineDatabaseToSupabase(): Promise<{
         const attemptIso = new Date().toISOString();
         db.meta.last_sync_attempt_at = attemptIso;
 
+        const countPending = () =>
+            db.telemetry.filter((r) => !r.synced).length +
+            db.sleep_logs.filter((r) => !r.synced).length +
+            db.alerts.filter((r) => !r.synced).length +
+            db.testing_sessions.filter((r) => !r.synced).length;
+
         if (db.meta.simulated_offline) {
             db.meta.online_reachable = false;
             db.meta.last_error = "Offline test mode is enabled.";
             await writeDbUnsafe(db);
-            const pendingRemaining =
-                db.telemetry.filter((r) => !r.synced).length +
-                db.sleep_logs.filter((r) => !r.synced).length +
-                db.alerts.filter((r) => !r.synced).length;
             return {
                 online: false,
                 syncedTelemetry: 0,
                 syncedSleepLogs: 0,
                 syncedAlerts: 0,
-                pendingRemaining,
+                syncedTestingSessions: 0,
+                pendingRemaining: countPending(),
                 error: db.meta.last_error,
             };
         }
@@ -580,10 +592,8 @@ export async function syncOfflineDatabaseToSupabase(): Promise<{
                 syncedTelemetry: 0,
                 syncedSleepLogs: 0,
                 syncedAlerts: 0,
-                pendingRemaining:
-                    db.telemetry.filter((r) => !r.synced).length +
-                    db.sleep_logs.filter((r) => !r.synced).length +
-                    db.alerts.filter((r) => !r.synced).length,
+                syncedTestingSessions: 0,
+                pendingRemaining: countPending(),
                 error: db.meta.last_error,
             };
         }
@@ -608,10 +618,8 @@ export async function syncOfflineDatabaseToSupabase(): Promise<{
                 syncedTelemetry: 0,
                 syncedSleepLogs: 0,
                 syncedAlerts: 0,
-                pendingRemaining:
-                    db.telemetry.filter((r) => !r.synced).length +
-                    db.sleep_logs.filter((r) => !r.synced).length +
-                    db.alerts.filter((r) => !r.synced).length,
+                syncedTestingSessions: 0,
+                pendingRemaining: countPending(),
                 error: db.meta.last_error,
             };
         }
@@ -619,6 +627,7 @@ export async function syncOfflineDatabaseToSupabase(): Promise<{
         let syncedTelemetry = 0;
         let syncedSleepLogs = 0;
         let syncedAlerts = 0;
+        let syncedTestingSessions = 0;
         let syncError: string | null = null;
 
         // 1. Sync pending telemetry in batches of 50
@@ -776,11 +785,55 @@ export async function syncOfflineDatabaseToSupabase(): Promise<{
             }
         }
 
-        const totalJustSynced = syncedTelemetry + syncedSleepLogs + syncedAlerts;
-        const pendingRemaining =
-            db.telemetry.filter((r) => !r.synced).length +
-            db.sleep_logs.filter((r) => !r.synced).length +
-            db.alerts.filter((r) => !r.synced).length;
+        // 4. Sync pending testing sessions
+        const unsyncedSessions = db.testing_sessions.filter((r) => !r.synced);
+        for (const sess of unsyncedSessions) {
+            const payload = {
+                device_id: sess.device_id,
+                user_id: sess.user_id,
+                started_at: sess.started_at,
+                ended_at: sess.ended_at,
+                duration_minutes: sess.duration_minutes,
+                log_interval_min: sess.log_interval_min,
+                notes: sess.notes,
+                status: sess.status,
+                client_record_id: sess.client_record_id,
+            };
+
+            const { error: sessErr } = await admin
+                .from("testing_sessions")
+                .upsert(payload, { onConflict: "client_record_id" });
+
+            if (sessErr) {
+                if (sessErr.code === "42P10") {
+                    const { error: insErr } = await admin
+                        .from("testing_sessions")
+                        .insert(payload);
+                    if (!insErr || insErr.code === "23505") {
+                        sess.synced = true;
+                        sess.synced_at = new Date().toISOString();
+                        syncedTestingSessions += 1;
+                        continue;
+                    }
+                }
+                syncError = sessErr.message;
+                if (isConnectivityError(sessErr)) {
+                    db.meta.online_reachable = false;
+                    break;
+                }
+            } else {
+                sess.synced = true;
+                sess.synced_at = new Date().toISOString();
+                syncedTestingSessions += 1;
+            }
+        }
+
+        const totalJustSynced =
+            syncedTelemetry +
+            syncedSleepLogs +
+            syncedAlerts +
+            syncedTestingSessions;
+        const pendingRemaining = countPending();
 
         if (!syncError) {
             db.meta.online_reachable = true;
@@ -798,6 +851,7 @@ export async function syncOfflineDatabaseToSupabase(): Promise<{
             syncedTelemetry,
             syncedSleepLogs,
             syncedAlerts,
+            syncedTestingSessions,
             pendingRemaining,
             error: syncError,
         };

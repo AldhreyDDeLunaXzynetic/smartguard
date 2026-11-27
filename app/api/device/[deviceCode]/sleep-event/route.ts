@@ -30,6 +30,7 @@ type SleepEventBody = {
 function normalizeTrigger(v: unknown): "WEB" | "BUTTON" | "HARDWARE" | "SYSTEM" {
     const s = typeof v === "string" ? v.trim().toUpperCase() : "";
     if (s === "BUTTON" || s === "HARDWARE" || s === "SYSTEM") return s;
+    if (s === "USB" || s === "SERIAL" || s === "HW") return "HARDWARE";
     return "WEB";
 }
 
@@ -332,7 +333,7 @@ export async function POST(request: Request, context: RouteContext) {
                     })
                     .eq("id", device.id);
 
-                await closeOpenSleepLogOffline(device.id, nowIso, wakeSource);
+                await closeOpenSleepLogOffline(device.id, nowIso, wakeSource, true);
                 await syncOfflineDatabaseToSupabase();
 
                 return NextResponse.json({

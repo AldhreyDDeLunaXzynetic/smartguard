@@ -3,9 +3,11 @@ import { NextResponse } from "next/server";
 
 import {
     deleteTestingSessionOffline,
+    getOfflineDbStatus,
     getOfflineTestingSessions,
     isConnectivityError,
     isSimulatedOfflineEnabled,
+    syncOfflineDatabaseToSupabase,
     upsertTestingSessionOffline,
 } from "@/lib/offline-db";
 import { createAdminClient } from "@/lib/supabase/admin";
@@ -109,6 +111,11 @@ export async function GET() {
 
         if (!simulatedOffline) {
             try {
+                const status = await getOfflineDbStatus();
+                if (status.pendingTestingSessions > 0) {
+                    await syncOfflineDatabaseToSupabase();
+                }
+
                 const { data, error } = await admin
                     .from("testing_sessions")
                     .select("*")
@@ -220,13 +227,30 @@ export async function POST(request: Request) {
                 return NextResponse.json({ error: "sessionId is required." }, { status: 400 });
             }
 
-            await deleteTestingSessionOffline(sessionId);
+            const { data: assignments } = await admin
+                .from("user_devices")
+                .select("device_id")
+                .eq("user_id", user.id);
+            const allowedDeviceIds = (assignments ?? []).map((a) => String(a.device_id));
+            if (allowedDeviceIds.length === 0) {
+                return NextResponse.json({ error: "Device access denied." }, { status: 403 });
+            }
+
+            const offlineList = await getOfflineTestingSessions(allowedDeviceIds);
+            const localMatch = offlineList.find(
+                (s) => s.id === sessionId || s.client_record_id === sessionId,
+            );
+            if (localMatch) {
+                await deleteTestingSessionOffline(sessionId);
+            }
+
             if (!simulatedOffline) {
                 try {
                     await admin
                         .from("testing_sessions")
                         .delete()
-                        .eq("id", sessionId);
+                        .eq("id", sessionId)
+                        .in("device_id", allowedDeviceIds);
                 } catch {
                     // Ignore if offline or local-only ID
                 }
@@ -244,6 +268,15 @@ export async function POST(request: Request) {
                 return NextResponse.json({ error: "sessionId is required." }, { status: 400 });
             }
 
+            const { data: assignments } = await admin
+                .from("user_devices")
+                .select("device_id")
+                .eq("user_id", user.id);
+            const allowedDeviceIds = (assignments ?? []).map((a) => String(a.device_id));
+            if (allowedDeviceIds.length === 0) {
+                return NextResponse.json({ error: "Device access denied." }, { status: 403 });
+            }
+
             const nowIso = new Date().toISOString();
             let startedAtIso = nowIso;
             let deviceId = typeof body.deviceId === "string" ? body.deviceId : "";
@@ -255,6 +288,7 @@ export async function POST(request: Request) {
                         .from("testing_sessions")
                         .select("*")
                         .eq("id", sessionId)
+                        .in("device_id", allowedDeviceIds)
                         .maybeSingle();
 
                     if (existing) {
@@ -278,6 +312,7 @@ export async function POST(request: Request) {
                                 notes: notes ?? existing.notes,
                             })
                             .eq("id", sessionId)
+                            .in("device_id", allowedDeviceIds)
                             .select("*")
                             .single();
 
@@ -303,12 +338,7 @@ export async function POST(request: Request) {
             }
 
             // Offline session stop
-            const { data: assignments } = await admin
-                .from("user_devices")
-                .select("device_id")
-                .eq("user_id", user.id);
-            const deviceIds = (assignments ?? []).map((a) => String(a.device_id));
-            const offlineList = await getOfflineTestingSessions(deviceIds);
+            const offlineList = await getOfflineTestingSessions(allowedDeviceIds);
             const match = offlineList.find(
                 (s) => s.id === sessionId || s.client_record_id === sessionId,
             );

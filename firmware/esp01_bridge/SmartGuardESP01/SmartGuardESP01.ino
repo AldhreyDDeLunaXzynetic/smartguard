@@ -5,7 +5,8 @@
  * Companion firmware for U2 (ESP-01v090) wired to U1 (Arduino Pro Mini):
  *   - UTXD (Pin 1)  -> Pro Mini D10 (RX)
  *   - URXD (Pin 8)  <- R9(1K)/R10(2K) <- Pro Mini D11 (TX)
- *   - GPIO2 (Pin 4) -> 1N5819/1N4148 diode (cathode->GPIO2, anode->Pro Mini D3 INT1)
+ *   - GPIO2 (Pin 4) -> 1N5819/1N4148 diode (cathode->GPIO2, anode->Pro Mini D2 INT0
+ *                      wired-OR with SW1, or D3 INT1 if HARDWARE_REV_DUAL_INT == 1)
  *
  * Key Features:
  *   1. Stays AWAKE while Arduino Pro Mini is in SLEEP_MODE_PWR_DOWN
@@ -89,9 +90,12 @@ uint32_t lastOfflineSyncMs = 0;
 bool     wakePulseActive   = false;
 uint32_t wakePulseStartMs  = 0;
 
-bool     arduinoSleeping   = false;
-String   pendingWakeCmdId  = "";
-String   lastHandledCmdId  = "";
+bool     arduinoSleeping    = false;
+String   pendingWakeCmdId   = "";
+String   lastHandledCmdId   = "";
+uint32_t lastHandledCmdMs   = 0;
+uint32_t bootNonce          = 0;
+uint32_t telemetrySeq       = 0;
 uint32_t offlineQueuedCount = 0;
 
 /* ============================================================================
@@ -411,7 +415,9 @@ void handleArduinoLine(char* line) {
 
     arduinoSleeping = (strcmp(modeStr, "SLEEP") == 0);
 
-    String clientRecId = String("esp_") + cfg.deviceCode + "_" + String(millis());
+    telemetrySeq++;
+    String clientRecId = String("esp_") + cfg.deviceCode + "_" +
+                         String(bootNonce, HEX) + "_" + String(telemetrySeq);
     String body = "{";
     body += "\"voltageV\":" + String(vStr) + ",";
     body += "\"currentA\":" + String(iStr) + ",";
@@ -612,8 +618,10 @@ void pollWebsiteCommands() {
   String cmdVal  = extractJsonString(resp, "value");
 
   if (cmdId.length() == 0 || cmdType.length() == 0) return;
-  if (cmdId == lastHandledCmdId) return;
+  // Deduplicate immediate polls, but allow retry after 15 s if still PENDING on server
+  if (cmdId == lastHandledCmdId && (millis() - lastHandledCmdMs < 15000UL)) return;
   lastHandledCmdId = cmdId;
+  lastHandledCmdMs = millis();
 
   if (cmdType == "WAKE_CMD") {
     if (arduinoSleeping) {
@@ -690,15 +698,22 @@ void handlePortalSave() {
     cfg.wifiPass[sizeof(cfg.wifiPass) - 1] = '\0';
   }
   if (webServer.hasArg("url")) {
-    strncpy(cfg.serverUrl, webServer.arg("url").c_str(), sizeof(cfg.serverUrl) - 1);
+    String u = webServer.arg("url");
+    u.trim();
+    strncpy(cfg.serverUrl, u.c_str(), sizeof(cfg.serverUrl) - 1);
     cfg.serverUrl[sizeof(cfg.serverUrl) - 1] = '\0';
   }
   if (webServer.hasArg("code")) {
-    strncpy(cfg.deviceCode, webServer.arg("code").c_str(), sizeof(cfg.deviceCode) - 1);
+    String c = webServer.arg("code");
+    c.trim();
+    c.toUpperCase();
+    strncpy(cfg.deviceCode, c.c_str(), sizeof(cfg.deviceCode) - 1);
     cfg.deviceCode[sizeof(cfg.deviceCode) - 1] = '\0';
   }
   if (webServer.hasArg("tok")) {
-    strncpy(cfg.deviceToken, webServer.arg("tok").c_str(), sizeof(cfg.deviceToken) - 1);
+    String t = webServer.arg("tok");
+    t.trim();
+    strncpy(cfg.deviceToken, t.c_str(), sizeof(cfg.deviceToken) - 1);
     cfg.deviceToken[sizeof(cfg.deviceToken) - 1] = '\0';
   }
   if (webServer.hasArg("ov"))  cfg.overVoltageV  = webServer.arg("ov").toFloat();
@@ -736,6 +751,7 @@ void setup() {
   digitalWrite(PIN_WAKE_ARDUINO, HIGH);
 
   Serial.begin(ARDUINO_UART_BAUD);
+  bootNonce = ESP.random() ^ ESP.getChipId();
   LittleFS.begin();
   recountOfflineQueue();
   loadConfigFromEeprom();

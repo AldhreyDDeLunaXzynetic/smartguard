@@ -737,7 +737,7 @@ void loop() {
   updateNonBlockingBuzzerPattern();
 
   if (pendingSensorCheck && currentMode != MODE_SLEEP &&
-      (now - sensorCheckRequestedMs >= 900UL)) {
+      (now - sensorCheckRequestedMs >= 950UL)) {
     pendingSensorCheck = false;
     comm.sendSensorCheckAck(
       pendingSensorCheckId,

@@ -81,9 +81,9 @@ alter table public.telemetry
   add column if not exists sync_source text not null default 'ONLINE',
   add column if not exists client_record_id text;
 
+drop index if exists public.idx_telemetry_client_record_id;
 create unique index if not exists idx_telemetry_client_record_id
-  on public.telemetry(client_record_id)
-  where client_record_id is not null;
+  on public.telemetry(client_record_id);
 
 create index if not exists idx_telemetry_device_scheduled_ts
   on public.telemetry(device_id, is_scheduled_log, ts desc);
@@ -112,9 +112,9 @@ create table if not exists public.sleep_logs (
   updated_at timestamptz not null default now()
 );
 
+drop index if exists public.idx_sleep_logs_client_record_id;
 create unique index if not exists idx_sleep_logs_client_record_id
-  on public.sleep_logs(client_record_id)
-  where client_record_id is not null;
+  on public.sleep_logs(client_record_id);
 
 create index if not exists idx_sleep_logs_device_started
   on public.sleep_logs(device_id, started_at desc);
@@ -206,9 +206,9 @@ alter table public.commands
 alter table public.alerts
   add column if not exists client_record_id text;
 
+drop index if exists public.idx_alerts_client_record_id;
 create unique index if not exists idx_alerts_client_record_id
-  on public.alerts(client_record_id)
-  where client_record_id is not null;
+  on public.alerts(client_record_id);
 
 -- ============================================================
 -- 7. TESTING SESSIONS (36-HOUR CpE 414 SYSTEM TESTING TRACKER)
@@ -235,9 +235,9 @@ create table if not exists public.testing_sessions (
   updated_at timestamptz not null default now()
 );
 
+drop index if exists public.idx_testing_sessions_client_record_id;
 create unique index if not exists idx_testing_sessions_client_record_id
-  on public.testing_sessions(client_record_id)
-  where client_record_id is not null;
+  on public.testing_sessions(client_record_id);
 
 create index if not exists idx_testing_sessions_device_started
   on public.testing_sessions(device_id, started_at desc);

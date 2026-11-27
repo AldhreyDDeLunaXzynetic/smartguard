@@ -77,45 +77,60 @@ export async function GET(
          * =====================================================
          */
 
-        const {
-            data: pending,
-            error: pendingError,
-        } =
-            await admin
-                .from(
-                    "commands",
-                )
-                .select(
-                    `
-                    id,
-                    device_id,
-                    command,
-                    value,
-                    status,
-                    created_at,
-                    delivered_at,
-                    delivery_count
-                    `,
-                )
-                .eq(
-                    "device_id",
-                    device.id,
-                )
-                .eq(
-                    "status",
-                    "PENDING",
-                )
-                .order(
-                    "created_at",
-                    {
-                        ascending:
-                            true,
-                    },
-                )
-                .limit(
-                    1,
-                )
+        type PendingCommandRow = {
+            id: string;
+            device_id: string;
+            command: string;
+            value?: string | null;
+            status: string;
+            created_at: string;
+            delivered_at?: string | null;
+            delivery_count?: number | null;
+        };
+
+        let pending: PendingCommandRow | null = null;
+        let hasV3Cols = true;
+
+        const extRes = await admin
+            .from("commands")
+            .select(
+                `
+                id,
+                device_id,
+                command,
+                value,
+                status,
+                created_at,
+                delivered_at,
+                delivery_count
+                `,
+            )
+            .eq("device_id", device.id)
+            .eq("status", "PENDING")
+            .order("created_at", { ascending: true })
+            .limit(1)
+            .maybeSingle();
+
+        let pendingError = extRes.error;
+        if (
+            pendingError &&
+            (pendingError.code === "42703" ||
+                String(pendingError.message).includes("column"))
+        ) {
+            hasV3Cols = false;
+            const legRes = await admin
+                .from("commands")
+                .select("id, device_id, command, status, created_at")
+                .eq("device_id", device.id)
+                .eq("status", "PENDING")
+                .order("created_at", { ascending: true })
+                .limit(1)
                 .maybeSingle();
+            pendingError = legRes.error;
+            pending = (legRes.data as PendingCommandRow | null) ?? null;
+        } else {
+            pending = (extRes.data as PendingCommandRow | null) ?? null;
+        }
 
         if (
             pendingError
@@ -170,29 +185,17 @@ export async function GET(
                 1
                 : 1;
 
-        await admin
-            .from(
-                "commands",
-            )
-            .update({
-                delivered_at:
-                    pending.delivered_at ??
-                    now,
-
-                delivery_count:
-                    deliveryCount,
-
-                updated_at:
-                    now,
-            })
-            .eq(
-                "id",
-                pending.id,
-            )
-            .eq(
-                "status",
-                "PENDING",
-            );
+        if (hasV3Cols) {
+            await admin
+                .from("commands")
+                .update({
+                    delivered_at: pending.delivered_at ?? now,
+                    delivery_count: deliveryCount,
+                    updated_at: now,
+                })
+                .eq("id", pending.id)
+                .eq("status", "PENDING");
+        }
 
         /*
          * =====================================================

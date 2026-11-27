@@ -96,9 +96,11 @@ type SyncStatusInfo = {
     totalLocalTelemetry: number;
     totalLocalSleepLogs: number;
     totalLocalAlerts: number;
+    totalLocalTestingSessions?: number;
     pendingTelemetry: number;
     pendingSleepLogs: number;
     pendingAlerts: number;
+    pendingTestingSessions?: number;
     pendingTotal: number;
     meta: {
         online_reachable: boolean;
@@ -292,7 +294,8 @@ export default function ModeControlHub({
                     const total =
                         (data.syncResult.syncedTelemetry ?? 0) +
                         (data.syncResult.syncedSleepLogs ?? 0) +
-                        (data.syncResult.syncedAlerts ?? 0);
+                        (data.syncResult.syncedAlerts ?? 0) +
+                        (data.syncResult.syncedTestingSessions ?? 0);
                     setNotice({
                         tone: data.syncResult.online ? "success" : "error",
                         text: data.syncResult.online
@@ -685,7 +688,8 @@ export default function ModeControlHub({
                             <HardDrive className="size-3.5 text-[#007A58]" />
                             Local Offline DB:{" "}
                             {(syncStatus?.totalLocalTelemetry ?? 0) +
-                                (syncStatus?.totalLocalSleepLogs ?? 0)}{" "}
+                                (syncStatus?.totalLocalSleepLogs ?? 0) +
+                                (syncStatus?.totalLocalTestingSessions ?? 0)}{" "}
                             stored
                         </span>
 

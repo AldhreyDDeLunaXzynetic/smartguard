@@ -214,12 +214,40 @@ export async function POST(request: Request, context: RouteContext) {
             );
         }
 
-        const { data: command, error: commandError } = await admin
+        let command: {
+            id: string;
+            device_id: string;
+            command: string;
+            value?: string | null;
+            status: string;
+            rejection_reason: string | null;
+            executed_at: string | null;
+        } | null = null;
+
+        const cmdExt = await admin
             .from("commands")
-            .select("id, device_id, command, status, rejection_reason, executed_at")
+            .select("id, device_id, command, value, status, rejection_reason, executed_at")
             .eq("id", commandId)
             .eq("device_id", device.id)
             .maybeSingle();
+
+        let commandError = cmdExt.error;
+        if (
+            commandError &&
+            (commandError.code === "42703" ||
+                String(commandError.message).includes("column"))
+        ) {
+            const cmdLeg = await admin
+                .from("commands")
+                .select("id, device_id, command, status, rejection_reason, executed_at")
+                .eq("id", commandId)
+                .eq("device_id", device.id)
+                .maybeSingle();
+            commandError = cmdLeg.error;
+            command = cmdLeg.data;
+        } else {
+            command = cmdExt.data;
+        }
 
         if (commandError) {
             console.error("Device command acknowledgement lookup failed:", commandError);
@@ -359,8 +387,26 @@ export async function POST(request: Request, context: RouteContext) {
             extendedDevicePatch.is_sleeping = body.isSleeping;
             extendedDevicePatch.sleep_state_changed_at = now;
         }
-        if (logIntervalS !== undefined) {
-            extendedDevicePatch.log_interval_s = logIntervalS;
+        const cmdName = String(command.command).toUpperCase();
+        let resolvedLogIntervalS = logIntervalS;
+        if (
+            resolvedLogIntervalS === undefined &&
+            status === "ACKNOWLEDGED" &&
+            cmdName === "SET_LOG_INTERVAL" &&
+            command.value != null
+        ) {
+            const parsed = Number(command.value);
+            if (Number.isFinite(parsed) && parsed >= 180 && parsed <= 300) {
+                resolvedLogIntervalS = Math.round(parsed);
+            }
+        }
+        if (resolvedLogIntervalS !== undefined) {
+            extendedDevicePatch.log_interval_s = resolvedLogIntervalS;
+            await cacheDeviceAuthSnapshot({
+                id: device.id,
+                device_code: device.device_code,
+                log_interval_s: resolvedLogIntervalS,
+            });
         }
 
         let { error: deviceUpdateError } = await admin
@@ -381,7 +427,6 @@ export async function POST(request: Request, context: RouteContext) {
         }
 
         // Automatically create/close sleep_logs when SLEEP_CMD or WAKE_CMD is acknowledged!
-        const cmdName = String(command.command).toUpperCase();
         if (status === "ACKNOWLEDGED" && cmdName === "SLEEP_CMD") {
             const clientRecordId = `slp_${randomUUID()}`;
             try {
@@ -455,9 +500,9 @@ export async function POST(request: Request, context: RouteContext) {
                         .eq("id", openLog.id);
                 }
 
-                await closeOpenSleepLogOffline(device.id, now, "WEB_INTERRUPT");
+                await closeOpenSleepLogOffline(device.id, now, "WEB_INTERRUPT", true);
             } catch {
-                await closeOpenSleepLogOffline(device.id, now, "WEB_INTERRUPT");
+                await closeOpenSleepLogOffline(device.id, now, "WEB_INTERRUPT", false);
             }
         }
 

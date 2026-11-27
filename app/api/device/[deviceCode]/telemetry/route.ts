@@ -238,6 +238,17 @@ export async function POST(request: Request, context: RouteContext) {
         });
 
         const latest = normalizedRows[normalizedRows.length - 1];
+        const sensorRows = normalizedRows.filter(
+            (row) =>
+                row.voltage_v !== null ||
+                row.current_a !== null ||
+                row.temp_c !== null ||
+                row.power_w !== null,
+        );
+        const isModeOnlyHeartbeat = sensorRows.length === 0;
+        const modeChanged =
+            latest.operating_mode !== (device.operating_mode ?? "AUTO");
+
         const evaluation = evaluateRecommendations({
             voltageV: latest.voltage_v,
             currentA: latest.current_a,
@@ -261,7 +272,12 @@ export async function POST(request: Request, context: RouteContext) {
             led_brightness: latest.led_brightness,
             sensors_powered: latest.sensors_powered,
             operating_mode: latest.operating_mode,
+            mode_changed_at: modeChanged ? latest.ts : undefined,
             is_sleeping: latest.operating_mode === "SLEEP",
+            sleep_state_changed_at:
+                modeChanged && latest.operating_mode === "SLEEP"
+                    ? latest.ts
+                    : undefined,
             safety_state: latest.safety_state,
             trip_reason: latest.trip_reason,
             last_seen: latest.ts,
@@ -269,7 +285,7 @@ export async function POST(request: Request, context: RouteContext) {
 
         // OFFLINE PATH: save everything locally with synced = false
         if (offline || !admin) {
-            for (const row of normalizedRows) {
+            for (const row of sensorRows) {
                 await saveTelemetryOffline({
                     device_id: device.id,
                     device_code: device.device_code,
@@ -292,7 +308,7 @@ export async function POST(request: Request, context: RouteContext) {
                 });
             }
 
-            if (latest.operating_mode === "AUTO") {
+            if (!isModeOnlyHeartbeat && latest.operating_mode === "AUTO") {
                 for (const candidate of evaluation.alertCandidates) {
                     await saveAlertOffline({
                         device_id: device.id,
@@ -309,7 +325,8 @@ export async function POST(request: Request, context: RouteContext) {
                 {
                     success: true,
                     storedOffline: true,
-                    ingested: normalizedRows.length,
+                    ingested: sensorRows.length,
+                    modeUpdated: isModeOnlyHeartbeat,
                     recommendations: evaluation.recommendations,
                 },
                 { status: 202 },
@@ -318,40 +335,8 @@ export async function POST(request: Request, context: RouteContext) {
 
         // ONLINE PATH: push to Supabase, fail over cleanly to offline DB on network outage
         try {
-            const extendedInsert = normalizedRows.map((row) => ({
-                device_id: device.id,
-                ts: row.ts,
-                voltage_v: row.voltage_v,
-                current_a: row.current_a,
-                temp_c: row.temp_c,
-                power_w: row.power_w,
-                energy_wh: row.energy_wh,
-                relay_on: row.relay_on,
-                buzzer_on: row.buzzer_on,
-                led_state: row.led_state,
-                operating_mode: row.operating_mode,
-                safety_state: row.safety_state,
-                uptime_s: row.uptime_s,
-                is_scheduled_log: row.is_scheduled_log,
-                sync_source: row.sync_source,
-                client_record_id: row.client_record_id,
-            }));
-
-            let { error: insertError } = await admin
-                .from("telemetry")
-                .insert(extendedInsert);
-
-            if (insertError && isConnectivityError(insertError)) {
-                throw insertError;
-            }
-
-            // Graceful compatibility if modes-and-sleep-v3.sql hasn't been executed yet
-            if (
-                insertError &&
-                (insertError.code === "42703" ||
-                    String(insertError.message).includes("column"))
-            ) {
-                const legacyInsert = normalizedRows.map((row) => ({
+            if (sensorRows.length > 0) {
+                const extendedInsert = sensorRows.map((row) => ({
                     device_id: device.id,
                     ts: row.ts,
                     voltage_v: row.voltage_v,
@@ -360,34 +345,76 @@ export async function POST(request: Request, context: RouteContext) {
                     power_w: row.power_w,
                     energy_wh: row.energy_wh,
                     relay_on: row.relay_on,
+                    buzzer_on: row.buzzer_on,
+                    led_state: row.led_state,
+                    operating_mode: row.operating_mode,
                     safety_state: row.safety_state,
                     uptime_s: row.uptime_s,
+                    is_scheduled_log: row.is_scheduled_log,
+                    sync_source: row.sync_source,
+                    client_record_id: row.client_record_id,
                 }));
-                const legacyRes = await admin.from("telemetry").insert(legacyInsert);
-                insertError = legacyRes.error;
-            }
 
-            if (insertError && insertError.code !== "23505") {
-                throw insertError;
+                let { error: insertError } = await admin
+                    .from("telemetry")
+                    .insert(extendedInsert);
+
+                if (insertError && isConnectivityError(insertError)) {
+                    throw insertError;
+                }
+
+                // Graceful compatibility if modes-and-sleep-v3.sql hasn't been executed yet
+                if (
+                    insertError &&
+                    (insertError.code === "42703" ||
+                        String(insertError.message).includes("column"))
+                ) {
+                    const legacyInsert = sensorRows.map((row) => ({
+                        device_id: device.id,
+                        ts: row.ts,
+                        voltage_v: row.voltage_v,
+                        current_a: row.current_a,
+                        temp_c: row.temp_c,
+                        power_w: row.power_w,
+                        energy_wh: row.energy_wh,
+                        relay_on: row.relay_on,
+                        safety_state: row.safety_state,
+                        uptime_s: row.uptime_s,
+                    }));
+                    const legacyRes = await admin.from("telemetry").insert(legacyInsert);
+                    insertError = legacyRes.error;
+                }
+
+                if (insertError && insertError.code !== "23505") {
+                    throw insertError;
+                }
             }
 
             // Update device state with v3 columns (graceful fallback to legacy)
             const nowIso = new Date().toISOString();
+            const deviceUpdatePayload: Record<string, unknown> = {
+                last_seen: nowIso,
+                relay_on: latest.relay_on,
+                buzzer_on: latest.buzzer_on,
+                led_state: latest.led_state,
+                led_brightness: latest.led_brightness,
+                sensors_powered: latest.sensors_powered,
+                operating_mode: latest.operating_mode,
+                is_sleeping: latest.operating_mode === "SLEEP",
+                safety_state: latest.safety_state,
+                trip_reason: latest.trip_reason,
+                updated_at: nowIso,
+            };
+            if (modeChanged) {
+                deviceUpdatePayload.mode_changed_at = nowIso;
+                if (latest.operating_mode === "SLEEP") {
+                    deviceUpdatePayload.sleep_state_changed_at = nowIso;
+                }
+            }
+
             const devExtended = await admin
                 .from("devices")
-                .update({
-                    last_seen: nowIso,
-                    relay_on: latest.relay_on,
-                    buzzer_on: latest.buzzer_on,
-                    led_state: latest.led_state,
-                    led_brightness: latest.led_brightness,
-                    sensors_powered: latest.sensors_powered,
-                    operating_mode: latest.operating_mode,
-                    is_sleeping: latest.operating_mode === "SLEEP",
-                    safety_state: latest.safety_state,
-                    trip_reason: latest.trip_reason,
-                    updated_at: nowIso,
-                })
+                .update(deviceUpdatePayload)
                 .eq("id", device.id);
 
             if (
@@ -409,6 +436,7 @@ export async function POST(request: Request, context: RouteContext) {
 
             // Record alerts in AUTO mode if thresholds breached (avoid flooding same alert within 60s)
             if (
+                !isModeOnlyHeartbeat &&
                 latest.operating_mode === "AUTO" &&
                 evaluation.alertCandidates.length > 0
             ) {
@@ -439,7 +467,7 @@ export async function POST(request: Request, context: RouteContext) {
             }
 
             // Mirror scheduled/latest telemetry to local DB as synced = true
-            for (const row of normalizedRows) {
+            for (const row of sensorRows) {
                 await saveTelemetryOffline({
                     device_id: device.id,
                     device_code: device.device_code,
@@ -468,16 +496,18 @@ export async function POST(request: Request, context: RouteContext) {
             return NextResponse.json({
                 success: true,
                 storedOffline: false,
-                ingested: normalizedRows.length,
+                ingested: sensorRows.length,
+                modeUpdated: isModeOnlyHeartbeat,
                 autoSyncedOfflineCount:
                     syncSummary.syncedTelemetry +
                     syncSummary.syncedSleepLogs +
-                    syncSummary.syncedAlerts,
+                    syncSummary.syncedAlerts +
+                    syncSummary.syncedTestingSessions,
                 recommendations: evaluation.recommendations,
             });
         } catch (dbErr) {
             if (isConnectivityError(dbErr)) {
-                for (const row of normalizedRows) {
+                for (const row of sensorRows) {
                     await saveTelemetryOffline({
                         device_id: device.id,
                         device_code: device.device_code,
@@ -504,7 +534,8 @@ export async function POST(request: Request, context: RouteContext) {
                     {
                         success: true,
                         storedOffline: true,
-                        ingested: normalizedRows.length,
+                        ingested: sensorRows.length,
+                        modeUpdated: isModeOnlyHeartbeat,
                         message:
                             "Online database unreachable; saved to local offline database for automatic sync.",
                     },

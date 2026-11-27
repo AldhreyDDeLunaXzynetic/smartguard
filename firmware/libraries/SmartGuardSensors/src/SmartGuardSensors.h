@@ -95,6 +95,7 @@ private:
   double   _acsSumSq;
 
   // Non-blocking DS18B20 conversion state machine
+  bool     _dallasInitialized;
   bool     _tempConversionPending;
   uint32_t _tempRequestMs;
   uint32_t _tempLastReadMs;

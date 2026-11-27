@@ -41,6 +41,7 @@ SmartGuardSensors::SmartGuardSensors(
     _acsMidpoint(512.0f),
     _zmptSumSq(0.0),
     _acsSumSq(0.0),
+    _dallasInitialized(false),
     _tempConversionPending(false),
     _tempRequestMs(0),
     _tempLastReadMs(0),
@@ -104,12 +105,9 @@ void SmartGuardSensors::powerOn() {
   _powerOnMs               = millis();
   _readings.sensorsPowered = true;
   _acWindowActive          = false;
+  _dallasInitialized       = false;
   _tempConversionPending   = false;
   _lastEnergyCalcMs        = _powerOnMs;
-
-  _dallas.begin();
-  _dallas.setResolution(12);
-  _dallas.setWaitForConversion(false);
 }
 
 void SmartGuardSensors::powerOff() {
@@ -126,6 +124,7 @@ void SmartGuardSensors::powerOff() {
   _powered                 = false;
   _readings.sensorsPowered = false;
   _acWindowActive          = false;
+  _dallasInitialized       = false;
   _tempConversionPending   = false;
 }
 
@@ -156,6 +155,14 @@ void SmartGuardSensors::resetEnergyCounter() {
 void SmartGuardSensors::update() {
   if (!isReady()) {
     return;
+  }
+
+  // Defer DS18B20 1-Wire enumeration until after 120 ms non-blocking VCC warmup
+  if (!_dallasInitialized) {
+    _dallas.begin();
+    _dallas.setResolution(12);
+    _dallas.setWaitForConversion(false);
+    _dallasInitialized = true;
   }
 
   _stepAcSampling();
