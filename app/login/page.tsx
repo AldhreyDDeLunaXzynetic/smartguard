@@ -34,6 +34,9 @@ import { createClient } from "@/lib/supabase/client";
 const PENDING_EMAIL_KEY =
   "smartguard_pending_email";
 
+const REMEMBERED_EMAIL_KEY =
+  "smartguard_remembered_email";
+
 const RESEND_AT_KEY =
   "smartguard_verification_resend_at";
 
@@ -333,6 +336,14 @@ export default function LoginPage() {
     const timer =
       window.setTimeout(
         () => {
+          // If an active remembered session already exists, skip login automatically
+          void supabase.auth.getSession().then(({ data: { session } }) => {
+            if (session) {
+              router.replace("/dashboard");
+              router.refresh();
+            }
+          });
+
           const params =
             new URLSearchParams(
               window.location.search,
@@ -343,6 +354,11 @@ export default function LoginPage() {
               PENDING_EMAIL_KEY,
             ) || "";
 
+          const rememberedEmail =
+            window.localStorage.getItem(
+              REMEMBERED_EMAIL_KEY,
+            ) || "";
+
           if (pendingEmail) {
             setEmail(
               pendingEmail,
@@ -350,6 +366,10 @@ export default function LoginPage() {
 
             setVerificationEmail(
               pendingEmail,
+            );
+          } else if (rememberedEmail) {
+            setEmail(
+              rememberedEmail,
             );
           }
 
@@ -430,7 +450,7 @@ export default function LoginPage() {
         timer,
       );
     };
-  }, []);
+  }, [router, supabase]);
 
   /* ========================================================
      COOLDOWN TIMER
@@ -578,6 +598,11 @@ export default function LoginPage() {
 
         return;
       }
+
+      window.localStorage.setItem(
+        REMEMBERED_EMAIL_KEY,
+        normalizedEmail,
+      );
 
       window.sessionStorage.removeItem(
         PENDING_EMAIL_KEY,
@@ -988,7 +1013,9 @@ export default function LoginPage() {
 
                   <input
                     id="email"
+                    name="email"
                     type="email"
+                    autoComplete="username"
                     required
                     value={
                       email
@@ -1029,11 +1056,13 @@ export default function LoginPage() {
 
                   <input
                     id="password"
+                    name="password"
                     type={
                       showPassword
                         ? "text"
                         : "password"
                     }
+                    autoComplete="current-password"
                     required
                     value={
                       password

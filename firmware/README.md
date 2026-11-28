@@ -44,8 +44,8 @@ In the uploaded schematic:
 
 ## 2. Final Aligned Pin Map (`SmartGuard.kicad_sch` — Arduino Pro Mini U1)
 
-> **Power Architecture (`SmartGuard.kicad_sch`):** `Y1` (AC Supply) → `PS1` (`HLK-5M12` / 12V out) → `LM7805` (5V rail + `J6` header) & `A1` (`Mini360` 3.3V rail for `U2` ESP-01).
-> **Note:** Add `100nF` + `10uF` on `LM7805` 5V output and `220uF/10V` + `100nF` on `Mini360` 3.3V output so ESP-01 Wi-Fi TX bursts stay stable.
+> **Power Architecture (`SmartGuard.kicad_sch`):** `Y1` (AC Supply) → `PS1` (`HLK-5M05` / 5V direct out + `C1`/`C2` 100nF + `J6` header) → `5V` rail (Pro Mini, sensors, relay, buzzer) & `A1` (`Mini360` 5V → 3.3V buck for `U2` ESP-01).
+> **Note:** Tune `Mini360` to `3.30V` with a multimeter before inserting `U2` (ESP-01), and add `220uF/10V` + `100nF` on the 3.3V rail if Wi-Fi TX bursts cause brownouts.
 
 | Pro Mini Pin | Function | Connected Hardware | Notes |
 |---|---|---|---|

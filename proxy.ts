@@ -4,6 +4,8 @@ import {
     type NextRequest,
 } from "next/server";
 
+const PERSISTENT_COOKIE_MAX_AGE_S = 60 * 60 * 24 * 365; // 1 year
+
 export async function proxy(
     request: NextRequest,
 ) {
@@ -47,9 +49,11 @@ export async function proxy(
     );
 
     const isAuthPage = pathname === "/login" || pathname === "/signup";
+    const isHomePage = pathname === "/";
+    const forceLanding = request.nextUrl.searchParams.get("landing") === "1";
 
-    // Public pages that don't need auth checks at all (e.g. "/", "/forgot-password", "/update-password")
-    if (!isProtected && !isAuthPage) {
+    // Public pages that don't need auth checks at all (e.g. "/forgot-password", "/update-password")
+    if (!isProtected && !isAuthPage && !isHomePage) {
         return NextResponse.next();
     }
 
@@ -69,17 +73,22 @@ export async function proxy(
         return NextResponse.redirect(url);
     }
 
-    if (isAuthPage && !hasAuthCookie) {
+    if ((isAuthPage || isHomePage) && !hasAuthCookie) {
         return NextResponse.next();
     }
 
     /* =========================================================
-       AUTHENTICATED / COOKIE REFRESH PATH
-       Only execute network auth validation when auth cookies exist.
+       AUTHENTICATED / PERSISTENT COOKIE REFRESH PATH
+       Refreshes expiring access tokens with 1-year persistent cookies
+       so returning users stay signed in automatically across restarts.
        ========================================================= */
     let response = NextResponse.next({
         request,
     });
+
+    const isHttps =
+        request.nextUrl.protocol === "https:" ||
+        request.headers.get("x-forwarded-proto") === "https";
 
     const supabase = createServerClient(
         process.env.NEXT_PUBLIC_SUPABASE_URL!,
@@ -100,7 +109,14 @@ export async function proxy(
                     });
 
                     cookiesToSet.forEach(({ name, value, options }) => {
-                        response.cookies.set(name, value, options);
+                        const isClearing = !value || options?.maxAge === 0;
+                        response.cookies.set(name, value, {
+                            ...options,
+                            path: options?.path ?? "/",
+                            sameSite: options?.sameSite ?? "lax",
+                            secure: isHttps,
+                            ...(isClearing ? {} : { maxAge: PERSISTENT_COOKIE_MAX_AGE_S }),
+                        });
                     });
                 },
             },
@@ -124,10 +140,11 @@ export async function proxy(
         return redirectResponse;
     }
 
-    // Already logged in visitor accessing login or signup
-    if (user && isAuthPage) {
+    // Already logged in visitor accessing "/", "/login", or "/signup" -> auto-enter dashboard
+    if (user && (isAuthPage || (isHomePage && !forceLanding))) {
         const url = request.nextUrl.clone();
         url.pathname = "/dashboard";
+        url.search = "";
 
         const redirectResponse = NextResponse.redirect(url);
         response.cookies.getAll().forEach((cookie) => {

@@ -1,6 +1,8 @@
 import { createServerClient } from "@supabase/ssr";
 import { cookies } from "next/headers";
 
+const PERSISTENT_COOKIE_MAX_AGE_S = 60 * 60 * 24 * 365; // 1 year
+
 export async function createClient() {
   const cookieStore = await cookies();
 
@@ -17,7 +19,13 @@ export async function createClient() {
           try {
             cookiesToSet.forEach(
               ({ name, value, options }) => {
-                cookieStore.set(name, value, options);
+                const isClearing = !value || options?.maxAge === 0;
+                cookieStore.set(name, value, {
+                  ...options,
+                  path: options?.path ?? "/",
+                  sameSite: options?.sameSite ?? "lax",
+                  ...(isClearing ? {} : { maxAge: PERSISTENT_COOKIE_MAX_AGE_S }),
+                });
               }
             );
           } catch {

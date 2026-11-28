@@ -8,11 +8,13 @@ SmartGuardComm::SmartGuardComm(uint8_t rxPin, uint8_t txPin)
     _rxPos(0),
     _inFrame(false),
     _cmdReady(false),
-    _cfgReady(false)
+    _cfgReady(false),
+    _netReady(false)
 {
   memset(_rxBuf, 0, sizeof(_rxBuf));
   memset(&_pendingCmd, 0, sizeof(_pendingCmd));
   memset(&_pendingCfg, 0, sizeof(_pendingCfg));
+  memset(&_netStatus,  0, sizeof(_netStatus));
 }
 
 void SmartGuardComm::begin(uint32_t baud) {
@@ -104,6 +106,18 @@ void SmartGuardComm::_processLine(char* line) {
       _pendingCfg.logIntervalSec = (uint16_t)atoi(lgTok);
       _cfgReady = true;
     }
+  } else if (strcmp_P(token, PSTR("NET")) == 0) {
+    char* wifiTok  = strtok(NULL, ",");
+    char* cloudTok = strtok(NULL, ",");
+    char* codeTok  = strtok(NULL, ",");
+
+    if (wifiTok && cloudTok) {
+      _netStatus.wifiConnected = (atoi(wifiTok) != 0);
+      _netStatus.cloudOnline   = (atoi(cloudTok) != 0);
+      _netStatus.lastHttpCode  = codeTok ? (int16_t)atoi(codeTok) : 0;
+      _netStatus.lastUpdateMs  = millis();
+      _netReady = true;
+    }
   }
 }
 
@@ -127,6 +141,21 @@ bool SmartGuardComm::readConfigUpdate(IncomingConfig& outCfg) {
   outCfg    = _pendingCfg;
   _cfgReady = false;
   return true;
+}
+
+bool SmartGuardComm::hasNetworkUpdate() const {
+  return _netReady;
+}
+
+bool SmartGuardComm::readNetworkStatus(NetworkStatus& outNet) {
+  if (!_netReady) return false;
+  outNet    = _netStatus;
+  _netReady = false;
+  return true;
+}
+
+const NetworkStatus& SmartGuardComm::getNetworkStatus() const {
+  return _netStatus;
 }
 
 uint8_t SmartGuardComm::_computeXor(const char* payload) const {

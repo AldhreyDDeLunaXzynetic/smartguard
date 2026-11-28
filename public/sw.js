@@ -11,13 +11,17 @@
  * - Realtime / API: Always network-only (bypasses cache).
  */
 
-const CACHE_VERSION = "smartguard-cache-v2";
+const CACHE_VERSION = "smartguard-cache-v3";
 const STATIC_CACHE = `smartguard-static-${CACHE_VERSION}`;
 const PAGES_CACHE = `smartguard-pages-${CACHE_VERSION}`;
 const ASSETS_CACHE = `smartguard-assets-${CACHE_VERSION}`;
 
-// Protected route paths that contain private user/device data and MUST NEVER be cached
-const PROTECTED_ROUTE_PREFIXES = [
+// Auth & protected route paths that MUST ALWAYS be fetched live from network
+// so remembered sessions auto-redirect cleanly and never serve stale logged-out HTML.
+const LIVE_NETWORK_ONLY_ROUTES = [
+    "/",
+    "/login",
+    "/signup",
     "/dashboard",
     "/devices",
     "/alerts",
@@ -118,11 +122,13 @@ self.addEventListener("fetch", (event) => {
     ) {
         // Authenticated protected pages must ALWAYS be fetched live from network
         // to prevent cross-session leakage, stale telemetry, or stale auth redirects.
-        const isProtected = PROTECTED_ROUTE_PREFIXES.some((prefix) =>
-            url.pathname === prefix || url.pathname.startsWith(`${prefix}/`)
+        const isLiveOnly = LIVE_NETWORK_ONLY_ROUTES.some((prefix) =>
+            prefix === "/"
+                ? url.pathname === "/"
+                : url.pathname === prefix || url.pathname.startsWith(`${prefix}/`)
         );
 
-        if (isProtected) {
+        if (isLiveOnly) {
             return;
         }
 

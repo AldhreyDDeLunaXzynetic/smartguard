@@ -37,8 +37,8 @@ SmartGuardSensors::SmartGuardSensors(
     _acWindowStartUs(0),
     _acLastWindowMs(0),
     _acSampleCount(0),
-    _zmptMidpoint(512.0f),
-    _acsMidpoint(512.0f),
+    _zmptSum(0.0),
+    _acsSum(0.0),
     _zmptSumSq(0.0),
     _acsSumSq(0.0),
     _dallasInitialized(false),
@@ -173,6 +173,8 @@ void SmartGuardSensors::_startAcWindow() {
   _acWindowActive  = true;
   _acWindowStartUs = micros();
   _acSampleCount   = 0;
+  _zmptSum         = 0.0;
+  _acsSum          = 0.0;
   _zmptSumSq       = 0.0;
   _acsSumSq        = 0.0;
 }
@@ -189,26 +191,32 @@ void SmartGuardSensors::_stepAcSampling() {
   }
 
   for (uint8_t i = 0; i < ADC_SAMPLES_PER_TICK; i++) {
-    int rawV = analogRead(_zmptPin);
-    int rawI = analogRead(_acsPin);
+    double rawV = (double)analogRead(_zmptPin);
+    double rawI = (double)analogRead(_acsPin);
 
-    _zmptMidpoint = (_zmptMidpoint * 0.992f) + (rawV * 0.008f);
-    _acsMidpoint  = (_acsMidpoint  * 0.992f) + (rawI * 0.008f);
-
-    float centeredV = (float)rawV - _zmptMidpoint;
-    float centeredI = (float)rawI - _acsMidpoint;
-
-    _zmptSumSq += (double)(centeredV * centeredV);
-    _acsSumSq  += (double)(centeredI * centeredI);
+    _zmptSum   += rawV;
+    _acsSum    += rawI;
+    _zmptSumSq += (rawV * rawV);
+    _acsSumSq  += (rawI * rawI);
     _acSampleCount++;
   }
 
-  if ((micros() - _acWindowStartUs) >= AC_WINDOW_DURATION_US && _acSampleCount > 0) {
+  if ((micros() - _acWindowStartUs) >= AC_WINDOW_DURATION_US && _acSampleCount > 1) {
     _acWindowActive = false;
     _acLastWindowMs = nowMs;
 
-    float rmsAdcV = sqrt((float)(_zmptSumSq / _acSampleCount));
-    float rmsAdcI = sqrt((float)(_acsSumSq  / _acSampleCount));
+    // Exact DC-removed True AC RMS: sqrt(E[x^2] - E[x]^2)
+    // Eliminates startup false spikes regardless of actual sensor DC offset!
+    double n     = (double)_acSampleCount;
+    double meanV = _zmptSum / n;
+    double meanI = _acsSum  / n;
+    double varV  = (_zmptSumSq / n) - (meanV * meanV);
+    double varI  = (_acsSumSq  / n) - (meanI * meanI);
+    if (varV < 0.0) varV = 0.0;
+    if (varI < 0.0) varI = 0.0;
+
+    float rmsAdcV = sqrt((float)varV);
+    float rmsAdcI = sqrt((float)varI);
 
     float zmptRmsVolts = (rmsAdcV / 1023.0f) * _vRef;
     float acsRmsVolts  = (rmsAdcI / 1023.0f) * _vRef;
@@ -216,8 +224,9 @@ void SmartGuardSensors::_stepAcSampling() {
     float calcVoltage = zmptRmsVolts * _zmptScale;
     float calcCurrent = (acsRmsVolts * 1000.0f) / _acsSensitivityMvA;
 
-    if (calcVoltage < 3.0f)  calcVoltage = 0.0f;
-    if (calcCurrent < 0.04f) calcCurrent = 0.0f;
+    // Noise floor gate: ignore PSU ripple / ADC jitter when AC mains or load is disconnected
+    if (calcVoltage < 35.0f) calcVoltage = 0.0f;
+    if (calcCurrent < 0.08f) calcCurrent = 0.0f;
 
     _readings.voltageV = calcVoltage;
     _readings.currentA = calcCurrent;
@@ -252,7 +261,8 @@ void SmartGuardSensors::_stepTemperature() {
     _tempLastReadMs        = nowMs;
 
     float c = _dallas.getTempCByIndex(0);
-    if (c != DEVICE_DISCONNECTED_C && c > -40.0f && c < 125.0f) {
+    // Ignore disconnected (-127 C) and DS18B20 power-on reset default (85.0 C)
+    if (c != DEVICE_DISCONNECTED_C && c > -40.0f && c < 125.0f && fabs(c - 85.0f) > 0.05f) {
       _readings.tempC        = c;
       _readings.lastUpdateMs = nowMs;
     }

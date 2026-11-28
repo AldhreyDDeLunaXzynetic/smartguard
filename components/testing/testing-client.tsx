@@ -8,7 +8,6 @@ import {
 } from "react";
 
 import {
-    CheckCircle2,
     ClipboardCheck,
     Clock3,
     FileDown,
@@ -46,26 +45,12 @@ type TestingSummary = {
     targetHours: number;
     progressPct: number;
     dominantIntervalMin: number;
-    rubric: {
-        score: number;
+    compliance: {
+        statusLabel: string;
         tierLabel: string;
         notes: string;
     };
 };
-
-const RUBRIC_ROWS = [
-    { duration: ">= 36 hours", interval: "3 mins", score: 20, notes: "Full points" },
-    { duration: ">= 36 hours", interval: "4-5 mins", score: 18, notes: "Minor deduction for longer log gap" },
-    { duration: "27-35 hours", interval: "3 mins", score: 16, notes: "Slightly shorter testing time" },
-    { duration: "27-35 hours", interval: "4-5 mins", score: 14, notes: "Shorter testing + longer log gap" },
-    { duration: "18-26 hours", interval: "3 mins", score: 12, notes: "Moderate testing duration" },
-    { duration: "18-26 hours", interval: "4-5 mins", score: 10, notes: "Moderate testing + longer gap" },
-    { duration: "9-17 hours", interval: "3 mins", score: 8, notes: "Low testing duration" },
-    { duration: "9-17 hours", interval: "4-5 mins", score: 6, notes: "Low testing + long gap" },
-    { duration: "4-8 hours", interval: "3 mins", score: 4, notes: "Very short testing" },
-    { duration: "4-8 hours", interval: "4-5 mins", score: 2, notes: "Very short + long gap" },
-    { duration: "Under 4 hours / none", interval: "-", score: 0, notes: "Insufficient or not performed" },
-];
 
 export default function TestingClient({ devices }: { devices: TestingDevice[] }) {
     const supabase = useMemo(() => createClient(), []);
@@ -77,7 +62,11 @@ export default function TestingClient({ devices }: { devices: TestingDevice[] })
         targetHours: 36,
         progressPct: 0,
         dominantIntervalMin: 3,
-        rubric: { score: 0, tierLabel: "Under 4 hours", notes: "Insufficient or not performed" },
+        compliance: {
+            statusLabel: "Not Started",
+            tierLabel: "Awaiting first session",
+            notes: "Start a live session or record a completed hardware run.",
+        },
     });
     const [loading, setLoading] = useState(false);
     const [saving, setSaving] = useState(false);
@@ -254,19 +243,19 @@ export default function TestingClient({ devices }: { devices: TestingDevice[] })
 
         downloadSmartGuardPdf(
             {
-                title: "CpE 414 — 36-Hour System Testing, Data Logs & Sleep Logs Report",
-                subtitle: `Cumulative Testing: ${summary.totalHours.toFixed(2)} / 36.00 hours | Log Interval: ${summary.dominantIntervalMin} min | Rubric Projection: ${summary.rubric.score}/20 pts`,
+                title: "SmartGuard — Endurance Testing, Telemetry & Sleep Logs Report",
+                subtitle: `Cumulative Runtime: ${summary.totalHours.toFixed(2)} / 36.00 hours | Log Cadence: ${summary.dominantIntervalMin} min | Status: ${summary.compliance.statusLabel}`,
                 deviceLabel:
                     devices.length > 0
                         ? devices.map((d) => `${d.device_code} (${d.name})`).join(", ")
                         : "SmartGuard System",
-                timeRangeLabel: `${sessions.length} testing session(s)`,
+                timeRangeLabel: `${sessions.length} session(s)`,
                 generatedAt: new Date().toLocaleString(),
                 summaryStats: [
-                    { label: "Total Hours", value: `${summary.totalHours.toFixed(2)} / 36 h` },
-                    { label: "Goal Progress", value: `${summary.progressPct}%` },
-                    { label: "Log Interval", value: `${summary.dominantIntervalMin} min` },
-                    { label: "Testing Score", value: `${summary.rubric.score} / 20 pts` },
+                    { label: "Total Runtime", value: `${summary.totalHours.toFixed(2)} / 36 h` },
+                    { label: "Target Progress", value: `${summary.progressPct}%` },
+                    { label: "Log Cadence", value: `${summary.dominantIntervalMin} min` },
+                    { label: "Status", value: summary.compliance.statusLabel },
                 ],
                 telemetryRows: telRows.map((row) => {
                     const dev = deviceMap.get(String(row.device_id));
@@ -325,13 +314,13 @@ export default function TestingClient({ devices }: { devices: TestingDevice[] })
                     <div>
                         <span className="inline-flex items-center gap-1.5 rounded-full bg-[#ECFDF7] px-2.5 py-1 text-[10px] font-semibold uppercase tracking-[0.09em] text-[#007A58]">
                             <ClipboardCheck className="size-3.5" />
-                            CpE 414 Testing &amp; Data Logs
+                            System Diagnostics &amp; Logs
                         </span>
                         <h1 className="mt-2 text-[28px] font-semibold tracking-[-0.035em] text-[#17211D]">
-                            36-Hour System Testing Tracker
+                            Endurance &amp; Runtime Logs
                         </h1>
                         <p className="mt-1 max-w-2xl text-[12px] leading-5 text-[#66736E]">
-                            Track multi-session hardware testing hours (36 hours required at 3–5 minute logging intervals) and export combined testing, telemetry, and sleep logs to PDF.
+                            Track multi-session hardware endurance runs (36-hour benchmark at 3–5 minute logging intervals) and export unified telemetry, sleep, and session PDF reports.
                         </p>
                     </div>
 
@@ -342,7 +331,7 @@ export default function TestingClient({ devices }: { devices: TestingDevice[] })
                             className="inline-flex h-10 items-center gap-2 rounded-[9px] border border-[#A7E4CF] bg-[#ECFDF7] px-4 text-[11px] font-semibold text-[#007A58] transition hover:bg-[#DCFCE7]"
                         >
                             <FileDown className="size-4" />
-                            Export Testing PDF Report
+                            Export PDF Report
                         </button>
                         <button
                             type="button"
@@ -357,12 +346,12 @@ export default function TestingClient({ devices }: { devices: TestingDevice[] })
                 </div>
             </header>
 
-            {/* 36-HOUR PROGRESS SUMMARY */}
+            {/* 36-HOUR ENDURANCE PROGRESS SUMMARY */}
             <section className="rounded-[16px] border border-[#D9E1DE] bg-white p-5 sm:p-6">
                 <div className="flex flex-wrap items-end justify-between gap-4">
                     <div>
                         <p className="text-[10px] font-semibold uppercase tracking-[0.09em] text-[#82938C]">
-                            Cumulative Testing Duration
+                            Cumulative Endurance Runtime
                         </p>
                         <p className="mt-1 text-[32px] font-semibold tracking-[-0.04em] text-[#17211D]">
                             {summary.totalHours.toFixed(2)}{" "}
@@ -375,13 +364,13 @@ export default function TestingClient({ devices }: { devices: TestingDevice[] })
                     <div className="flex flex-wrap items-center gap-3">
                         <div className="rounded-[10px] border border-[#A7E4CF] bg-[#ECFDF7] px-4 py-2.5 text-right">
                             <p className="text-[9px] font-semibold uppercase tracking-[0.08em] text-[#007A58]">
-                                Projected Rubric Score
+                                Verification Status
                             </p>
                             <p className="text-[20px] font-semibold text-[#00664A]">
-                                {summary.rubric.score} / 20 pts
+                                {summary.compliance.statusLabel}
                             </p>
                             <p className="text-[10px] text-[#007A58]">
-                                {summary.rubric.tierLabel}
+                                {summary.compliance.tierLabel}
                             </p>
                         </div>
                     </div>
@@ -396,11 +385,11 @@ export default function TestingClient({ devices }: { devices: TestingDevice[] })
 
                 <div className="mt-2 flex flex-wrap justify-between text-[11px] text-[#66736E]">
                     <span>
-                        Remaining to 36h full points:{" "}
+                        Remaining to 36h benchmark:{" "}
                         <strong>{Math.max(0, 36 - summary.totalHours).toFixed(2)} hours</strong>
                     </span>
                     <span>
-                        Active log interval: <strong>{summary.dominantIntervalMin} minutes</strong> (3 min = full 20 pts)
+                        Active log cadence: <strong>Every {summary.dominantIntervalMin} minutes</strong>
                     </span>
                 </div>
             </section>
@@ -450,9 +439,9 @@ export default function TestingClient({ devices }: { devices: TestingDevice[] })
                                     onChange={(e) => setLiveInterval(Number(e.target.value))}
                                     className="h-10 w-full rounded-[8px] border border-[#D9E1DE] bg-[#F9FBFA] px-3 text-[12px] font-medium text-[#17211D]"
                                 >
-                                    <option value={3}>3 minutes (Full 20 pts)</option>
+                                    <option value={3}>3 minutes (Recommended)</option>
                                     <option value={4}>4 minutes</option>
-                                    <option value={5}>5 minutes (Max allowed)</option>
+                                    <option value={5}>5 minutes</option>
                                 </select>
                             </div>
                             <div>
@@ -515,7 +504,7 @@ export default function TestingClient({ devices }: { devices: TestingDevice[] })
                         Record Completed Testing Session
                     </h2>
                     <p className="mt-1 text-[11px] text-[#82938C]">
-                        Log date, start time, and end time of a bench/field test session for Chapter 9 documentation.
+                        Log date, start time, and end time of a completed hardware run for audit records and PDF exports.
                     </p>
 
                     <div className="mt-4 grid gap-3 sm:grid-cols-3">
@@ -675,46 +664,6 @@ export default function TestingClient({ devices }: { devices: TestingDevice[] })
                                     );
                                 })
                             )}
-                        </tbody>
-                    </table>
-                </div>
-            </section>
-
-            {/* OFFICIAL CpE 414 TESTING RUBRIC TABLE */}
-            <section className="overflow-hidden rounded-[16px] border border-[#D9E1DE] bg-white">
-                <div className="border-b border-[#E6ECE9] px-5 py-4 sm:px-6">
-                    <h2 className="text-[15px] font-semibold text-[#17211D]">
-                        Testing and Data Rubric Reference (Max 20 Points)
-                    </h2>
-                </div>
-                <div className="overflow-x-auto">
-                    <table className="min-w-[600px] w-full text-left text-[12px]">
-                        <thead className="bg-[#F7F9F8] text-[10px] font-semibold uppercase tracking-[0.07em] text-[#82938C]">
-                            <tr>
-                                <th className="px-5 py-2.5">Testing Duration</th>
-                                <th className="px-4 py-2.5">Log Interval</th>
-                                <th className="px-4 py-2.5">Score</th>
-                                <th className="px-4 py-2.5">Notes</th>
-                            </tr>
-                        </thead>
-                        <tbody className="divide-y divide-[#EDF1EF]">
-                            {RUBRIC_ROWS.map((row) => {
-                                const isCurrent = row.score === summary.rubric.score;
-                                return (
-                                    <tr
-                                        key={`${row.duration}-${row.interval}`}
-                                        className={isCurrent ? "bg-[#ECFDF7] font-semibold text-[#00664A]" : "text-[#43504B]"}
-                                    >
-                                        <td className="px-5 py-2.5 flex items-center gap-2">
-                                            {isCurrent ? <CheckCircle2 className="size-3.5 text-[#007A58]" /> : null}
-                                            {row.duration}
-                                        </td>
-                                        <td className="px-4 py-2.5">{row.interval}</td>
-                                        <td className="px-4 py-2.5">{row.score}</td>
-                                        <td className="px-4 py-2.5">{row.notes}</td>
-                                    </tr>
-                                );
-                            })}
                         </tbody>
                     </table>
                 </div>

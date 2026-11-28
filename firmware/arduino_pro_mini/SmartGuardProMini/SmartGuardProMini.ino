@@ -67,12 +67,26 @@ uint32_t lastLiveTelemetryMs = 0;
 uint32_t lastDbLogMs         = 0;
 uint32_t lastButtonHandledMs = 0;
 uint32_t lastBlinkMs         = 0;
+uint32_t protectionReadyMs   = 0;
+uint32_t lastEvalSampleMs    = 0;
+uint8_t  faultConfirmCount   = 0;
 bool     blinkPhase          = false;
 
-// Non-blocking buzzer 3x beep state machine (for MAINTENANCE test)
+// Non-blocking buzzer 3x beep & R-Y-G startup/wake flash state machine
 uint8_t  beepRemainingSteps  = 0;
 uint32_t beepLastStepMs      = 0;
+uint16_t beepStepDurationMs  = 150U;
 bool     beepOutputHigh      = false;
+bool     beepFlashRyg        = false;
+
+// Live ESP-01 Wi-Fi / Website connection state (from ESP-01 $NET frames)
+bool     espWifiConnected    = false;
+bool     espCloudOnline      = false;
+bool     wasCloudOnline      = false;
+bool     pendingConnectBeep  = false;
+uint32_t lastEspNetRxMs      = 0;
+uint32_t lastNetBlinkMs      = 0;
+bool     netBlinkPhase       = false;
 
 // Deferred Maintenance Sensor Check command waiting for fresh sensor read
 bool     pendingSensorCheck      = false;
@@ -224,57 +238,106 @@ void applyRgbLed(LedColor color, uint8_t brightnessPct) {
   ledBrightness = (brightnessPct > 100) ? 100 : brightnessPct;
   uint8_t pwm   = (uint8_t)(((uint16_t)ledBrightness * 255U) / 100U);
 
-  // D5 (Red) and D6 (Green) support hardware PWM; D7 (Blue) is digital on ATmega328P
+  // Physical R-Y-G LED mapping on PCB: D5 = Red (PWM), D6 = Yellow (PWM), D7 = Green (digital)
   switch (color) {
     case LED_RED:
       analogWrite(PIN_LED_RED, pwm);
-      analogWrite(PIN_LED_GREEN, 0);
-      digitalWrite(PIN_LED_BLUE, LOW);
+      analogWrite(PIN_LED_YELLOW, 0);
+      digitalWrite(PIN_LED_GREEN, LOW);
+      break;
+    case LED_YELLOW:
+      analogWrite(PIN_LED_RED, 0);
+      analogWrite(PIN_LED_YELLOW, pwm);
+      digitalWrite(PIN_LED_GREEN, LOW);
       break;
     case LED_GREEN:
       analogWrite(PIN_LED_RED, 0);
-      analogWrite(PIN_LED_GREEN, pwm);
-      digitalWrite(PIN_LED_BLUE, LOW);
+      analogWrite(PIN_LED_YELLOW, 0);
+      digitalWrite(PIN_LED_GREEN, (ledBrightness > 0) ? HIGH : LOW);
       break;
     case LED_BLUE:
+      // R-Y-G hardware has no Blue LED; light Yellow + Green so web Blue test stays visible
       analogWrite(PIN_LED_RED, 0);
-      analogWrite(PIN_LED_GREEN, 0);
-      digitalWrite(PIN_LED_BLUE, (ledBrightness > 0) ? HIGH : LOW);
-      break;
-    case LED_YELLOW:
-      analogWrite(PIN_LED_RED, pwm);
-      analogWrite(PIN_LED_GREEN, pwm);
-      digitalWrite(PIN_LED_BLUE, LOW);
+      analogWrite(PIN_LED_YELLOW, pwm);
+      digitalWrite(PIN_LED_GREEN, (ledBrightness > 0) ? HIGH : LOW);
       break;
     case LED_OFF:
     default:
       analogWrite(PIN_LED_RED, 0);
-      analogWrite(PIN_LED_GREEN, 0);
-      digitalWrite(PIN_LED_BLUE, LOW);
+      analogWrite(PIN_LED_YELLOW, 0);
+      digitalWrite(PIN_LED_GREEN, LOW);
       break;
   }
 }
 
 void startBuzzerBeepTest() {
   beepRemainingSteps = 6; // 3 beeps (ON/OFF x 3)
+  beepStepDurationMs = 150U;
   beepOutputHigh     = true;
+  beepFlashRyg       = false;
   beepLastStepMs     = millis();
   applyBuzzer(true);
 }
 
+void startConnectedBeepSequence() {
+  // 2 quick happy confirmation beeps when ESP-01 connects online to the website
+  beepRemainingSteps = 4; // 2 short beeps (ON/OFF x 2)
+  beepStepDurationMs = 75U;
+  beepOutputHigh     = true;
+  beepFlashRyg       = false;
+  beepLastStepMs     = millis();
+  applyBuzzer(true);
+}
+
+void startStartupRygBeepSequence() {
+  // Non-blocking 3-beep sequence synced with R-Y-G flash: Red -> Yellow -> Green
+  beepRemainingSteps = 6;
+  beepStepDurationMs = 150U;
+  beepOutputHigh     = true;
+  beepFlashRyg       = true;
+  beepLastStepMs     = millis();
+  applyRgbLed(LED_RED, 100);
+  applyBuzzer(true);
+}
+
 void updateNonBlockingBuzzerPattern() {
-  if (beepRemainingSteps == 0) return;
+  if (beepRemainingSteps == 0) {
+    if (pendingConnectBeep && currentMode == MODE_AUTO && safetyState == SAFETY_NORMAL) {
+      pendingConnectBeep = false;
+      startConnectedBeepSequence();
+    }
+    return;
+  }
 
   uint32_t now = millis();
-  if (now - beepLastStepMs >= 120UL) {
+  if (now - beepLastStepMs >= beepStepDurationMs) {
     beepLastStepMs = now;
     beepRemainingSteps--;
     if (beepRemainingSteps == 0) {
       beepOutputHigh = false;
       applyBuzzer(false);
+      if (beepFlashRyg) {
+        beepFlashRyg = false;
+        if (currentMode == MODE_MAINTENANCE) {
+          applyRgbLed(LED_YELLOW, 100);
+        } else if (safetyState == SAFETY_TRIPPED) {
+          applyRgbLed(LED_RED, 100);
+        } else {
+          applyRgbLed(LED_GREEN, 100);
+        }
+      }
     } else {
       beepOutputHigh = !beepOutputHigh;
       applyBuzzer(beepOutputHigh);
+      if (beepFlashRyg) {
+        if (!beepOutputHigh) {
+          applyRgbLed(LED_OFF, 0);
+        } else if (beepRemainingSteps == 4) {
+          applyRgbLed(LED_YELLOW, 100); // Beep 2: Yellow (D6)
+        } else if (beepRemainingSteps == 2) {
+          applyRgbLed(LED_GREEN, 100);  // Beep 3: Green (D7)
+        }
+      }
     }
   }
 }
@@ -306,7 +369,7 @@ void switchToMode(SystemMode nextMode, const char* source, bool notifyEsp) {
     sensors.powerOn();
     beepRemainingSteps = 0;
     applyBuzzer(false);
-    applyRgbLed(LED_BLUE, 100);
+    applyRgbLed(LED_YELLOW, 100); // Solid Yellow on D6 in MAINTENANCE
   } else if (nextMode == MODE_SLEEP) {
     strncpy(pendingSleepTrigger, source ? source : "HARDWARE", sizeof(pendingSleepTrigger) - 1);
     pendingSleepTrigger[sizeof(pendingSleepTrigger) - 1] = '\0';
@@ -336,7 +399,15 @@ void enterPowerDownSleep() {
   // 3. Disable ADC to save ~230 uA during Power-Down sleep
   ADCSRA &= ~(1 << ADEN);
 
-  // 4. Clear stale interrupt flags and attach LOW-level hardware wake interrupts
+  // 4. Wait for SW1 pushbutton to be released before enabling LOW-level wake interrupt
+  //    (prevents immediate accidental wake while the user's finger is still on SW1!)
+  uint32_t releaseWaitStart = millis();
+  while (digitalRead(PIN_SW_MODE) == LOW && (millis() - releaseWaitStart < 3000UL)) {
+    delay(10);
+  }
+  delay(30);
+
+  // Clear stale interrupt flags and attach LOW-level hardware wake interrupts
   isrButtonTriggered  = false;
   isrEspWakeTriggered = false;
   isSleepingNow       = true;
@@ -384,8 +455,11 @@ void enterPowerDownSleep() {
     applyRgbLed(LED_RED, 100);
   }
   lastLiveTelemetryMs = 0;
+  protectionReadyMs   = millis() + 3000UL;
+  faultConfirmCount   = 0;
 
   comm.sendSleepEvent(false, wakeSource);
+  startStartupRygBeepSequence(); // 3 non-blocking beeps + R-Y-G flash on wake
 }
 
 /* ============================================================================
@@ -394,41 +468,49 @@ void enterPowerDownSleep() {
 
 void evaluateAutoProtection() {
   const SensorReadings& r = sensors.getReadings();
-  if (!r.validSample) return;
+  uint32_t now = millis();
 
-  bool criticalFault = false;
-  bool warningActive = false;
+  if (r.validSample && (int32_t)(now - protectionReadyMs) >= 0 && r.lastUpdateMs != lastEvalSampleMs) {
+    lastEvalSampleMs = r.lastUpdateMs;
 
-  // Note: On SmartGuard.kicad_sch, J5_5 (ZMPT101B) is wired downstream of J4_4 (Relay),
-  // so voltage reads ~0V when relayOn == false. Only check undervoltage while relay is ON.
-  if (r.voltageV >= settings.overVoltageV) {
-    criticalFault = true;
-  } else if (relayOn && r.voltageV > 5.0f && r.voltageV <= settings.underVoltageV) {
-    criticalFault = true;
-  } else if (r.currentA >= settings.overCurrentA) {
-    criticalFault = true;
-  } else if (r.tempC >= settings.overTempC) {
-    criticalFault = true;
-  }
+    bool criticalFault = false;
+    bool warningActive = false;
 
-  if (!criticalFault) {
-    if (r.voltageV >= settings.warnOverVoltageV ||
-        (relayOn && r.voltageV > 5.0f && r.voltageV <= settings.warnUnderVoltageV) ||
-        r.currentA >= (settings.overCurrentA * 0.8f) ||
-        r.tempC >= settings.warnTempC) {
-      warningActive = true;
+    // Note: On SmartGuard.kicad_sch, J5_5 (ZMPT101B) is wired downstream of J4_4 (Relay),
+    // so voltage reads ~0V when relayOn == false or when AC mains is unplugged.
+    // Only check under-voltage when AC mains is actually present (>= 60V RMS).
+    if (r.voltageV >= settings.overVoltageV) {
+      criticalFault = true;
+    } else if (relayOn && r.voltageV >= 60.0f && r.voltageV <= settings.underVoltageV) {
+      criticalFault = true;
+    } else if (r.currentA >= settings.overCurrentA) {
+      criticalFault = true;
+    } else if (r.tempC >= settings.overTempC) {
+      criticalFault = true;
+    }
+
+    if (!criticalFault) {
+      faultConfirmCount = 0;
+      if (r.voltageV >= settings.warnOverVoltageV ||
+          (relayOn && r.voltageV >= 60.0f && r.voltageV <= settings.warnUnderVoltageV) ||
+          r.currentA >= (settings.overCurrentA * 0.8f) ||
+          r.tempC >= settings.warnTempC) {
+        warningActive = true;
+      }
+    } else {
+      if (faultConfirmCount < 3) faultConfirmCount++;
+    }
+
+    // Require 3 consecutive fault samples (~1.2 s) before latching TRIPPED
+    if (faultConfirmCount >= 3) {
+      safetyState = SAFETY_TRIPPED;
+      applyRelay(false); // Immediate hardware protection cutoff!
+    } else if (safetyState != SAFETY_TRIPPED) {
+      safetyState = warningActive ? SAFETY_WARNING : SAFETY_NORMAL;
     }
   }
 
-  if (criticalFault) {
-    safetyState = SAFETY_TRIPPED;
-    applyRelay(false); // Immediate hardware protection cutoff!
-  } else if (safetyState != SAFETY_TRIPPED) {
-    safetyState = warningActive ? SAFETY_WARNING : SAFETY_NORMAL;
-  }
-
   // Non-blocking status LED & buzzer indicators in AUTO mode
-  uint32_t now = millis();
   if (safetyState == SAFETY_TRIPPED) {
     if (now - lastBlinkMs >= 300UL) {
       lastBlinkMs = now;
@@ -444,8 +526,30 @@ void evaluateAutoProtection() {
       applyBuzzer(blinkPhase);
     }
   } else {
-    if (ledColor != LED_GREEN) applyRgbLed(LED_GREEN, 100);
-    if (buzzerOn && beepRemainingSteps == 0) applyBuzzer(false);
+    if (beepRemainingSteps == 0) {
+      if (buzzerOn) applyBuzzer(false);
+
+      // Show live ESP-01 Wi-Fi / Website connection status on the R-Y-G LEDs:
+      //   - SOLID GREEN (D7)        = Connected to Wi-Fi AND Website is ONLINE
+      //   - FAST BLINK GREEN (D7)   = Wi-Fi connected, reaching Website
+      //   - SLOW BLINK YELLOW (D6)  = Waiting for ESP-01 / Wi-Fi connection
+      bool espLinkAlive = (lastEspNetRxMs > 0 && (now - lastEspNetRxMs < 12000UL));
+      if (espLinkAlive && espCloudOnline) {
+        if (ledColor != LED_GREEN) applyRgbLed(LED_GREEN, 100);
+      } else if (espLinkAlive && espWifiConnected) {
+        if (now - lastNetBlinkMs >= 250UL) {
+          lastNetBlinkMs = now;
+          netBlinkPhase  = !netBlinkPhase;
+          applyRgbLed(netBlinkPhase ? LED_GREEN : LED_OFF, 100);
+        }
+      } else {
+        if (now - lastNetBlinkMs >= 600UL) {
+          lastNetBlinkMs = now;
+          netBlinkPhase  = !netBlinkPhase;
+          applyRgbLed(netBlinkPhase ? LED_YELLOW : LED_OFF, 100);
+        }
+      }
+    }
   }
 }
 
@@ -472,6 +576,7 @@ void handleIncomingCommand(const IncomingCommand& cmd) {
     return;
   } else if (strcmp_P(cmd.command, PSTR("WAKE_CMD")) == 0) {
     switchToMode(MODE_AUTO, "WEB", false);
+    startStartupRygBeepSequence(); // 3 non-blocking beeps + R-Y-G flash on wake
     msg = F("Woke to AUTO");
   } else if (strcmp_P(cmd.command, PSTR("TURN_ON")) == 0) {
     if (currentMode == MODE_MAINTENANCE || safetyState == SAFETY_NORMAL) {
@@ -486,8 +591,9 @@ void handleIncomingCommand(const IncomingCommand& cmd) {
     msg = F("Relay OFF");
   } else if (strcmp_P(cmd.command, PSTR("RESET_TRIP")) == 0) {
     safetyState = SAFETY_NORMAL;
+    faultConfirmCount = 0;
     applyBuzzer(false);
-    applyRgbLed(currentMode == MODE_MAINTENANCE ? LED_BLUE : LED_GREEN, 100);
+    applyRgbLed(currentMode == MODE_MAINTENANCE ? LED_YELLOW : LED_GREEN, 100);
     msg = F("Trip cleared");
   } else if (strcmp_P(cmd.command, PSTR("READ_SENSORS")) == 0) {
     sensors.triggerImmediateRead();
@@ -596,12 +702,14 @@ void setup() {
   // 2. Load calibration, thresholds & log interval from EEPROM
   loadSettingsFromEeprom();
 
-  // 3. Configure output actuator pins
+  // 3. Configure output actuator pins (pre-load OFF latch before OUTPUT to prevent boot chirp)
+  applyBuzzer(false);
+  applyRelay(true);
   pinMode(PIN_RELAY, OUTPUT);
   pinMode(PIN_BUZZER, OUTPUT);
   pinMode(PIN_LED_RED, OUTPUT);
+  pinMode(PIN_LED_YELLOW, OUTPUT);
   pinMode(PIN_LED_GREEN, OUTPUT);
-  pinMode(PIN_LED_BLUE, OUTPUT);
 
   applyRelay(true);
   applyBuzzer(false);
@@ -623,6 +731,11 @@ void setup() {
 
   lastLiveTelemetryMs = millis();
   lastDbLogMs         = millis();
+  protectionReadyMs   = millis() + 3000UL;
+  faultConfirmCount   = 0;
+
+  // 3 non-blocking startup beeps synced with R-Y-G RGB flash
+  startStartupRygBeepSequence();
 
 #if PRO_MINI_SERIAL_DEBUG == 1
   Serial.println(F("[SmartGuard] Ready in AUTO mode."));
@@ -658,6 +771,19 @@ void loop() {
 
   // 3. Non-blocking UART poll from ESP-01
   comm.poll();
+
+  if (comm.hasNetworkUpdate()) {
+    NetworkStatus net;
+    if (comm.readNetworkStatus(net)) {
+      espWifiConnected = net.wifiConnected;
+      espCloudOnline   = net.cloudOnline;
+      lastEspNetRxMs   = millis();
+      if (espCloudOnline && !wasCloudOnline) {
+        pendingConnectBeep = true;
+      }
+      wasCloudOnline = espCloudOnline;
+    }
+  }
 
   if (comm.hasConfigUpdate()) {
     IncomingConfig cfg;

@@ -232,8 +232,8 @@ function buildBodyXml(hasSchematic, hasPcb) {
                 ["Buzzer Module (J3)", "5 V 3-pin active buzzer module", "Audible warning chirp, fault alarm, and 3x beep verification test in Maintenance (D4)."],
                 ["RGB Status LED (D1)", "Common-cathode LED_KRBG + R1/R2/R3 (300 ohm)", "Shows mode/safety color (Green/Yellow/Red/Blue/OFF) with hardware PWM brightness on D5/D6."],
                 ["Pushbutton (SW1)", "Momentary SPST switch to GND on D2 (INT0)", "Hardware interrupt cycling AUTO -> MAINTENANCE -> SLEEP and local sleep wake-up."],
-                ["HLK-5M12 (PS1)", "100–240 VAC to 12 VDC / 5 W isolated PSU", "Converts mains AC supply (Y1) to isolated 12 V DC bus."],
-                ["LM7805 + Mini360 (A1)", "12 V -> 5 V linear reg (+ J6) & 12 V -> 3.3 V buck", "Supplies regulated 5 V rail (Arduino/sensors/relay) and clean 3.3 V rail (ESP-01)."],
+                ["HLK-5M05 (PS1)", "100–240 VAC to 5 VDC / 1 A (5 W) isolated PSU", "Converts mains AC supply (Y1) directly to regulated 5 V rail (Arduino, sensors, relay, buzzer, + J6)."],
+                ["Mini360 Buck (A1)", "5 V -> 3.3 V step-down converter", "Steps 5 V down to clean 3.3 V rail for ESP-01 Wi-Fi TX peak current (~250 mA)."],
             ],
             [2100, 3260, 4000],
         ),
@@ -257,7 +257,7 @@ function buildBodyXml(hasSchematic, hasPcb) {
     parts.push(
         chapterTitle("Chapter 3 – Schematic and PCB Layout", true),
         para(
-            "The hardware schematic (SmartGuard.kicad_sch) and PCB layout group every sensor and actuator onto dedicated labeled sockets (J1–J6) with minimized jumper wires. AC mains enters at Y1, powers PS1 (HLK-5M12), and routes live current through J4_4 (Relay), J5_5 (ZMPT101B), and J1_1 (ACS712) to the load terminal Y2.",
+            "The hardware schematic (SmartGuard.kicad_sch) and PCB layout group every sensor and actuator onto dedicated labeled sockets (J1–J6) with minimized jumper wires. AC mains enters at Y1, powers PS1 (HLK-5M05, 5 V direct output), and routes live current through J4_4 (Relay), J5_5 (ZMPT101B), and J1_1 (ACS712) to the load terminal Y2.",
         ),
     );
     if (hasSchematic) {
@@ -328,7 +328,7 @@ function buildBodyXml(hasSchematic, hasPcb) {
     // ========================================================
     parts.push(
         chapterTitle("Chapter 5 – Hardware Setup Instructions", true),
-        bullet("Step 1 – Power Rail Verification: ", "Before inserting U1 or U2, verify 12 V DC from PS1 (HLK-5M12), 5.0 V DC from LM7805 (with 100nF + 10uF output caps), and 3.3 V DC from Mini360 (with 220uF/10V + 100nF output caps). Always install a 1 A slow-blow fuse and 10D471K MOV on AC input Y1."),
+        bullet("Step 1 – Power Rail Verification: ", "Before inserting U1 or U2, verify regulated 5.0 V DC from PS1 (HLK-5M05 with C1/C2 100nF decoupling) and tune Mini360 (A1) to 3.30 V DC (recommended 220uF/10V + 100nF output caps for ESP-01 TX stability). Always install a 1 A slow-blow fuse and 10D471K MOV on AC input Y1."),
         bullet("Step 2 – Sensor & Interrupt Wiring: ", "Connect ZMPT101B (A0, power D12), ACS712 (A1, power D13), DS18B20 (D8 + 4.7K R4, power D9), Relay (D3), Buzzer (D4), RGB LED (D5 R / D6 G / D7 B via 300 ohm), SW1 (D2 to GND), and ESP-01 UART (D10 <- UTXD; D11 -> 1K/2K divider -> URXD) plus 1N5819 diode from D2 (anode) to ESP-01 GPIO2 (cathode)."),
         bullet("Step 3 – Flash Arduino Pro Mini: ", "Open firmware/arduino_pro_mini/SmartGuardProMini/SmartGuardProMini.ino in Arduino IDE. Verify OneWire, DallasTemperature, SmartGuardSensors, and SmartGuardComm libraries are installed. Select Arduino Pro or Pro Mini (ATmega328P, 5V, 16 MHz) and upload via 5 V FTDI adapter."),
         bullet("Step 4 – Flash ESP-01: ", "Seat ESP-01 into a 3.3 V USB-TTL programmer with GPIO0 tied to GND at boot. Open firmware/esp01_bridge/SmartGuardESP01/SmartGuardESP01.ino, select Generic ESP8266 Module (1MB FS:256KB), upload, disconnect GPIO0 from GND, and install ESP-01 into U2."),
@@ -372,10 +372,10 @@ function buildBodyXml(hasSchematic, hasPcb) {
         sectionHeading("7.1 Dual-Database Architecture (Online + Offline)"),
         bullet("Online Cloud Database (Supabase PostgreSQL): ", "Stores normalized tables (profiles, devices, user_devices, device_api_credentials, telemetry, sleep_logs, commands, alerts, testing_sessions, device_invitations, inbox_messages) protected by Row-Level Security (RLS) policies."),
         bullet("Local Offline Server Database (data/smartguard-offline-db.json): ", "Implemented in lib/offline-db.ts with serialized atomic writes, storing up to 50,000 telemetry rows (>100 days at 3-minute logging), 5,000 sleep logs, 5,000 alerts, and cached SHA-256 device auth hashes so ESP-01 requests still authenticate when internet is down."),
-        bullet("Hardware Offline Buffer (ESP-01 LittleFS /offline_tel.jsonl): ", "Stores queued JSON telemetry lines directly in ESP-01 flash whenever Wi-Fi or the local server is unavailable, batch-uploading up to 10 records per cycle once reconnected."),
+        bullet("Hardware Offline Buffer — No SD Card Required (ESP-01 Onboard 256 KB LittleFS): ", "SmartGuard requires no external microSD card on the PCB. Using the ESP-01's built-in 256 KB LittleFS flash partition (1MB FS:256KB), /offline_tel.jsonl buffers up to 750 scheduled 3-5 minute readings (37.5+ hours) and /offline_slp.jsonl buffers up to 100 sleep/wake events whenever Wi-Fi drops, tagging each record with its queue uptime so exact historical timestamps (ageSeconds) are reconstructed upon automatic batch reconnection sync."),
         sectionHeading("7.2 Automatic Failover & Synchronization Flow"),
         para(
-            "When POST /api/device/[deviceCode]/telemetry or /sleep-event detects a network or Supabase outage, records are written immediately to the local offline database with synced = false and a unique client_record_id (HTTP 202 Accepted). When internet connectivity returns, syncOfflineDatabaseToSupabase() (triggered automatically on subsequent API calls, browser online events, or the Sync Now button) uploads every unsynced record in batches and uses PostgreSQL unique partial indexes on client_record_id to guarantee zero duplicate entries.",
+            "When Wi-Fi drops, ESP-01 logs scheduled 3-5 minute readings and sleep transitions directly to onboard LittleFS flash and batch-uploads them with exact ageSeconds once Wi-Fi recovers. When internet/Supabase is unreachable while local Wi-Fi is active, POST /api/device/[deviceCode]/telemetry and /sleep-event write immediately to the local offline database with synced = false and a unique client_record_id (HTTP 202 Accepted). Once internet returns, syncOfflineDatabaseToSupabase() uploads every unsynced telemetry row, sleep log, alert, and testing session using PostgreSQL UNIQUE indexes on client_record_id to guarantee zero duplicate entries.",
         ),
     );
 
@@ -439,9 +439,9 @@ function buildBodyXml(hasSchematic, hasPcb) {
             "Table 7. Verified Firmware Compilation Report (arduino-cli)",
             ["Target Board / Firmware", "Board FQBN", "Flash Memory", "Dynamic RAM", "Result"],
             [
-                ["Arduino Pro Mini (Main)", "arduino:avr:pro:cpu=16MHzatmega328", "20,812 / 30,720 B (67%)", "661 / 2,048 B (32%)", "PASS (0 errors)"],
-                ["Arduino Uno R3 (Test)", "arduino:avr:uno", "23,674 / 32,256 B (73%)", "852 / 2,048 B (41%)", "PASS (0 errors)"],
-                ["ESP-01 Wi-Fi Bridge", "esp8266:esp8266:generic:eesz=1M256", "418,644 / 1,048,576 B (39%)", "32,424 / 80,192 B (40%)", "PASS (0 errors)"],
+                ["Arduino Pro Mini (Main)", "arduino:avr:pro:cpu=16MHzatmega328", "20,798 / 30,720 B (67%)", "662 / 2,048 B (32%)", "PASS (0 errors)"],
+                ["Arduino Uno R3 (Test)", "arduino:avr:uno", "23,660 / 32,256 B (73%)", "853 / 2,048 B (41%)", "PASS (0 errors)"],
+                ["ESP-01 Wi-Fi Bridge", "esp8266:esp8266:generic:eesz=1M256", "420,868 / 1,048,576 B (40%)", "32,568 / 80,192 B (40%)", "PASS (0 errors)"],
             ],
             [2000, 2560, 1800, 1750, 1250],
         ),
@@ -468,7 +468,7 @@ function buildBodyXml(hasSchematic, hasPcb) {
             "Table 8. Weekly Progress Updates and Team Member Contributions",
             ["Week", "Completed Milestones", "Proof / Artifacts", "Member Contributions"],
             [
-                ["Week 1", "Project architecture, KiCad schematic (SmartGuard.kicad_sch) & PCB layout, power supply design (HLK-5M12/LM7805/Mini360), Supabase auth & base schema.", "KiCad schematic/PCB screenshots, initial git commits, SQL schema files.", "Aldhrey De Luna, Hannah Abesamis, Ivan Yalung, Louise Espiritu, Reymark Laxa — [Fill specific role split]"],
+                ["Week 1", "Project architecture, KiCad schematic (SmartGuard.kicad_sch) & PCB layout, power supply design (HLK-5M05 5V + Mini360 3.3V), Supabase auth & base schema.", "KiCad schematic/PCB screenshots, initial git commits, SQL schema files.", "Aldhrey De Luna, Hannah Abesamis, Ivan Yalung, Louise Espiritu, Reymark Laxa — [Fill specific role split]"],
                 ["Week 2", "Standalone OOP libraries (SmartGuardSensors, SmartGuardComm), Pro Mini & Uno low-power firmware (BOD off, disabled pins, sensor power pins), ESP-01 AP/EEPROM + LittleFS bridge, AUTO/MAINTENANCE/SLEEP web UI, dual-DB auto-sync, PDF export, 36h tracker.", "Passing arduino-cli builds (Pro Mini, Uno, ESP-01), passing Next.js build, UI screenshots, git commits.", "Aldhrey De Luna, Hannah Abesamis, Ivan Yalung, Louise Espiritu, Reymark Laxa — [Fill specific role split]"],
                 ["Week 3", "PCB assembly & wiring verification, 36-hour multi-session load testing (3-min log interval), sleep/wake hardware interrupt proof, offline-to-online sync demo, final manual submission.", "Hardware bench photos, exported 36h PDF logs, sleep duration logs, final git release.", "Aldhrey De Luna, Hannah Abesamis, Ivan Yalung, Louise Espiritu, Reymark Laxa — [Fill specific role split]"],
             ],

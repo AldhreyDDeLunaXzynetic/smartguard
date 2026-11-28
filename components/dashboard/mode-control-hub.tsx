@@ -520,16 +520,16 @@ export default function ModeControlHub({
                                             : "bg-[#10B981]"
                                     }`}
                                 />
-                                Arduino: {deviceState.is_sleeping ? "ASLEEP (PWR_DOWN)" : "AWAKE"}
+                                Controller: {deviceState.is_sleeping ? "ASLEEP" : "AWAKE"}
                             </span>
 
                             <span className="rounded-full bg-[#F2F5F4] px-2.5 py-1 text-[10px] font-semibold text-[#53615C]">
-                                Active Hardware Mode: {deviceState.operating_mode}
+                                Active Mode: {deviceState.operating_mode}
                             </span>
                         </div>
 
                         <p className="mt-1.5 text-[11px] text-[#66736E]">
-                            Switch between autonomous protection (AUTO), manual I/O diagnostics (MAINTENANCE), and low-power BOD-disabled sleep (SLEEP).
+                            Manage autonomous protection (AUTO), manual hardware diagnostics (MAINTENANCE), and low-power deep sleep (SLEEP).
                         </p>
                     </div>
 
@@ -576,7 +576,7 @@ export default function ModeControlHub({
                             {
                                 id: "SLEEP" as OperatingMode,
                                 title: "SLEEP Mode",
-                                desc: "Arduino PWR_DOWN sleep (BOD off) + ESP-01 interrupt wake & logs",
+                                desc: "Low-power deep sleep with instant remote wake & session logs",
                                 icon: Moon,
                             },
                         ] as const
@@ -611,7 +611,7 @@ export default function ModeControlHub({
 
                                     {isHardwareActive ? (
                                         <span className="rounded-full bg-[#007A58] px-2 py-0.5 text-[9px] font-semibold uppercase tracking-[0.06em] text-white">
-                                            Active on MCU
+                                            Active
                                         </span>
                                     ) : null}
                                 </div>
@@ -627,11 +627,11 @@ export default function ModeControlHub({
                     })}
                 </div>
 
-                {/* OUTPUT DEVICES LIVE STATUS STRIP (MATCHES HARDWARE SCHEMATIC) */}
+                {/* OUTPUT DEVICES LIVE STATUS STRIP */}
                 <div className="grid gap-3 border-t border-[#E6ECE9] bg-[#F9FBFA] px-5 py-3.5 sm:grid-cols-2 lg:grid-cols-4 sm:px-6">
                     <OutputStatusPill
                         icon={<Power className="size-4" />}
-                        label="Relay Output (J4 · D3)"
+                        label="Power Relay"
                         value={deviceState.relay_on ? "ENERGIZED (ON)" : "OPEN (OFF)"}
                         active={deviceState.relay_on}
                     />
@@ -643,22 +643,22 @@ export default function ModeControlHub({
                                 <VolumeX className="size-4" />
                             )
                         }
-                        label="Buzzer Alarm (J3 · D4)"
+                        label="Audible Alarm"
                         value={deviceState.buzzer_on ? "ACTIVE / SOUNDING" : "SILENT (OFF)"}
                         active={deviceState.buzzer_on}
                         tone={deviceState.buzzer_on ? "amber" : "neutral"}
                     />
                     <OutputStatusPill
                         icon={<Lightbulb className="size-4" />}
-                        label="RGB Status LED (D1 · D5-D7)"
+                        label="Status Indicator LED"
                         value={`${deviceState.led_state} (${deviceState.led_brightness}%)`}
                         active={deviceState.led_state !== "OFF"}
                         ledColor={deviceState.led_state}
                     />
                     <OutputStatusPill
                         icon={<Zap className="size-4" />}
-                        label="Sensor Power Pins (D9/D12/D13)"
-                        value={deviceState.sensors_powered ? "POWERED (ON)" : "CUT OFF (LOW-PWR)"}
+                        label="Sensor Power Rail"
+                        value={deviceState.sensors_powered ? "POWERED (ON)" : "STANDBY (OFF)"}
                         active={deviceState.sensors_powered}
                     />
                 </div>
@@ -727,7 +727,7 @@ export default function ModeControlHub({
                                     : "border-[#D9E1DE] bg-white text-[#43504B] hover:bg-[#F2F5F4]"
                             }`}
                         >
-                            {simulatedOffline ? "Reconnect Online DB" : "Test Offline Failover"}
+                            {simulatedOffline ? "Reconnect Cloud Sync" : "Offline Mode"}
                         </button>
 
                         {simulatedOffline ? (
@@ -739,7 +739,7 @@ export default function ModeControlHub({
                                 }
                                 className="inline-flex h-8 items-center gap-1.5 rounded-[7px] border border-[#D9E1DE] bg-white px-2.5 text-[10px] font-semibold text-[#33413C] hover:bg-[#F2F5F4]"
                             >
-                                + Save Offline Log Sample
+                                + Log Local Reading
                             </button>
                         ) : null}
 
@@ -911,7 +911,7 @@ export default function ModeControlHub({
                                     Maintenance & Hardware Diagnostic Mode
                                 </p>
                                 <p className="mt-1 text-[11px] leading-5">
-                                    Automatic safety polling and scheduled 3–5 minute logging pause while MAINTENANCE mode is active on the Arduino Pro Mini. Use the controls below to verify each sensor and test every actuator.
+                                    Automatic safety polling and scheduled logging pause while MAINTENANCE mode is active on the controller. Use the controls below to inspect sensors and verify each actuator.
                                 </p>
                             </div>
                         </div>
@@ -994,8 +994,8 @@ export default function ModeControlHub({
                                     return (
                                         <>
                                             <SensorCheckRow
-                                                name="ZMPT101B AC Voltage Sensor"
-                                                pin="Analog A0 · Power D12"
+                                                name="AC Voltage Sensor (ZMPT101B)"
+                                                pin="Line Voltage Channel"
                                                 value={
                                                     checkV !== null
                                                         ? `${checkV.toFixed(2)} V`
@@ -1004,8 +1004,8 @@ export default function ModeControlHub({
                                                 ok={checkV !== null && checkV >= 0}
                                             />
                                             <SensorCheckRow
-                                                name="ACS712 AC Current Sensor"
-                                                pin="Analog A1 · Power D13"
+                                                name="AC Current Sensor (ACS712)"
+                                                pin="Load Current Channel"
                                                 value={
                                                     checkA !== null
                                                         ? `${checkA.toFixed(3)} A`
@@ -1014,8 +1014,8 @@ export default function ModeControlHub({
                                                 ok={checkA !== null && checkA >= 0}
                                             />
                                             <SensorCheckRow
-                                                name="DS18B20 Temperature Sensor"
-                                                pin="1-Wire D8 · Power D9"
+                                                name="Thermal Sensor (DS18B20)"
+                                                pin="Enclosure Temperature"
                                                 value={
                                                     checkT !== null
                                                         ? `${checkT.toFixed(2)} °C`
@@ -1066,7 +1066,7 @@ export default function ModeControlHub({
                                     <div className="flex items-center justify-between gap-2">
                                         <div>
                                             <p className="text-[12px] font-semibold text-[#17211D]">
-                                                1. Relay Module (J4 · Pin D3)
+                                                1. Power Relay Switch
                                             </p>
                                             <p className="text-[10px] text-[#82938C]">
                                                 Current state: {deviceState.relay_on ? "ON" : "OFF"}
@@ -1113,7 +1113,7 @@ export default function ModeControlHub({
                                     <div className="flex items-center justify-between gap-2">
                                         <div>
                                             <p className="text-[12px] font-semibold text-[#17211D]">
-                                                2. Alarm Buzzer (J3 · Pin D4)
+                                                2. Audible Alarm Buzzer
                                             </p>
                                             <p className="text-[10px] text-[#82938C]">
                                                 Current state:{" "}
@@ -1161,7 +1161,7 @@ export default function ModeControlHub({
                                     <div className="flex items-center justify-between gap-2">
                                         <div>
                                             <p className="text-[12px] font-semibold text-[#17211D]">
-                                                3. RGB Status LED (D1 · D5 R / D6 G / D7 B)
+                                                3. RGB Status Indicator LED
                                             </p>
                                             <p className="text-[10px] text-[#82938C]">
                                                 Current: {deviceState.led_state} · Brightness{" "}
@@ -1311,20 +1311,20 @@ export default function ModeControlHub({
                                     </span>
 
                                     <span className="rounded-full bg-[#F2F5F4] px-2.5 py-1 text-[10px] font-semibold text-[#53615C]">
-                                        ESP-01 Listener: AWAKE
+                                        Wi-Fi Bridge: Listening
                                     </span>
                                 </div>
 
                                 <h3 className="mt-3 text-[18px] font-semibold text-[#17211D]">
                                     {deviceState.is_sleeping
-                                        ? "Arduino Pro Mini is in SLEEP_MODE_PWR_DOWN (BOD Disabled)"
-                                        : "Arduino Pro Mini is Currently Awake"}
+                                        ? "Controller is in Deep Sleep Mode"
+                                        : "Controller is Currently Awake"}
                                 </h3>
 
                                 <p className="mt-1.5 text-[12px] leading-5 text-[#66736E]">
                                     {deviceState.is_sleeping
-                                        ? "No live sensor data is arriving while the Arduino is asleep. Sensor digital power pins are OFF. Click Wake Microcontroller to signal the awake ESP-01 to pulse the hardware interrupt pin and return to AUTO mode."
-                                        : "Put the Arduino Pro Mini into Power-Down sleep with Brown-Out Detector (BOD) disabled and sensor power pins cut off. The ESP-01 stays awake to receive your Wake command."}
+                                        ? "Live sensor telemetry is paused while the controller is in low-power sleep. Click Wake Controller to trigger an instant hardware interrupt wake and resume AUTO mode."
+                                        : "Place the device controller into deep power-down sleep to minimize standby consumption. The Wi-Fi module remains awake to receive your remote Wake command."}
                                 </p>
 
                                 <div className="mt-4 grid gap-3 sm:grid-cols-3">
@@ -1355,7 +1355,7 @@ export default function ModeControlHub({
                                             Wake Mechanism
                                         </p>
                                         <p className="mt-1 text-[12px] font-semibold text-[#17211D]">
-                                            ESP-01 GPIO2 / SW1 → D2 (INT0)
+                                            Remote Interrupt / Device Button
                                         </p>
                                     </div>
                                 </div>
@@ -1407,7 +1407,7 @@ export default function ModeControlHub({
                                     Sleep Session Log (Database)
                                 </h3>
                                 <p className="mt-0.5 text-[11px] text-[#82938C]">
-                                    Records every Arduino Pro Mini Power-Down sleep start time, interrupt wake time, and total sleep duration
+                                    Records every controller sleep start time, wake time, interrupt source, and total sleep duration
                                 </p>
                             </div>
                             <span className="rounded-full bg-[#F2F5F4] px-2.5 py-1 text-[10px] font-semibold text-[#53615C]">

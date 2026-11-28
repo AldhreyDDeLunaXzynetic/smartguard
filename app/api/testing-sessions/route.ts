@@ -29,45 +29,42 @@ type TestingSessionRow = {
 };
 
 /*
- * Exact CpE 414 Page 5 Testing & Data Rubric Calculator (Max 20 points)
+ * Endurance & Logging Verification Status Evaluator (36-hour target)
  */
-function calculateRubricScore(totalHours: number, maxIntervalMin: number): {
-    score: number;
+function evaluateComplianceStatus(totalHours: number, maxIntervalMin: number): {
+    statusLabel: "Verified" | "In Progress" | "Not Started";
     tierLabel: string;
     notes: string;
 } {
-    const isThreeMin = maxIntervalMin <= 3;
+    const isOptimalInterval = maxIntervalMin <= 3;
 
     if (totalHours >= 36) {
-        return isThreeMin
-            ? { score: 20, tierLabel: ">= 36 hours (3 mins)", notes: "Full points" }
-            : { score: 18, tierLabel: ">= 36 hours (4-5 mins)", notes: "Minor deduction for longer log gap" };
+        return isOptimalInterval
+            ? {
+                  statusLabel: "Verified",
+                  tierLabel: "36h+ Target Met (3-min cadence)",
+                  notes: "Continuous endurance target and optimal logging cadence verified.",
+              }
+            : {
+                  statusLabel: "Verified",
+                  tierLabel: "36h+ Target Met (4–5 min cadence)",
+                  notes: "36-hour endurance target completed with extended logging cadence.",
+              };
     }
-    if (totalHours >= 27) {
-        return isThreeMin
-            ? { score: 16, tierLabel: "27-35 hours (3 mins)", notes: "Slightly shorter testing time" }
-            : { score: 14, tierLabel: "27-35 hours (4-5 mins)", notes: "Shorter testing + longer log gap" };
-    }
-    if (totalHours >= 18) {
-        return isThreeMin
-            ? { score: 12, tierLabel: "18-26 hours (3 mins)", notes: "Moderate testing duration" }
-            : { score: 10, tierLabel: "18-26 hours (4-5 mins)", notes: "Moderate testing + longer gap" };
-    }
-    if (totalHours >= 9) {
-        return isThreeMin
-            ? { score: 8, tierLabel: "9-17 hours (3 mins)", notes: "Low testing duration" }
-            : { score: 6, tierLabel: "9-17 hours (4-5 mins)", notes: "Low testing + long gap" };
-    }
-    if (totalHours >= 4) {
-        return isThreeMin
-            ? { score: 4, tierLabel: "4-8 hours (3 mins)", notes: "Very short testing" }
-            : { score: 2, tierLabel: "4-8 hours (4-5 mins)", notes: "Very short + long gap" };
+    if (totalHours > 0) {
+        return {
+            statusLabel: "In Progress",
+            tierLabel: `${totalHours.toFixed(1)} / 36.0 hours logged`,
+            notes: isOptimalInterval
+                ? "Running at optimal 3-minute logging cadence."
+                : `Running at ${maxIntervalMin}-minute logging cadence.`,
+        };
     }
 
     return {
-        score: 0,
-        tierLabel: "Under 4 hours",
-        notes: "Insufficient or not performed",
+        statusLabel: "Not Started",
+        tierLabel: "Awaiting first session",
+        notes: "Start a live monitoring session or log a completed hardware run.",
     };
 }
 
@@ -100,7 +97,7 @@ export async function GET() {
                     targetHours: 36,
                     progressPct: 0,
                     dominantIntervalMin: 3,
-                    rubric: calculateRubricScore(0, 3),
+                    compliance: evaluateComplianceStatus(0, 3),
                 },
             });
         }
@@ -166,7 +163,7 @@ export async function GET() {
 
         const totalHours = Number((totalMinutes / 60).toFixed(2));
         const progressPct = Math.min(100, Number(((totalHours / 36) * 100).toFixed(1)));
-        const rubric = calculateRubricScore(totalHours, maxIntervalMin);
+        const compliance = evaluateComplianceStatus(totalHours, maxIntervalMin);
 
         return NextResponse.json({
             success: true,
@@ -177,7 +174,7 @@ export async function GET() {
                 targetHours: 36,
                 progressPct,
                 dominantIntervalMin: maxIntervalMin,
-                rubric,
+                compliance,
             },
         });
     } catch (error) {

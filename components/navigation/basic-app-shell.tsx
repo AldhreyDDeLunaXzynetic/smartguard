@@ -86,7 +86,7 @@ const navigationItems = [
         icon: BarChart3,
     },
     {
-        label: "36h Testing",
+        label: "Test Logs",
         href: "/testing",
         icon: ClipboardCheck,
     },
@@ -735,6 +735,13 @@ export default function BasicAppShell({
             void loadUnreadCounts();
         }
 
+        // Proactively refresh Supabase session when returning to the tab after sleep/idle
+        function handleVisibilityChange() {
+            if (document.visibilityState === "visible") {
+                void supabase.auth.getSession();
+            }
+        }
+
         window.addEventListener(
             "smartguard-profile-change",
             handleProfileChange,
@@ -743,6 +750,11 @@ export default function BasicAppShell({
         window.addEventListener(
             "smartguard-inbox-change",
             handleCountsChange,
+        );
+
+        document.addEventListener(
+            "visibilitychange",
+            handleVisibilityChange,
         );
 
         return () => {
@@ -760,11 +772,17 @@ export default function BasicAppShell({
                 "smartguard-inbox-change",
                 handleCountsChange,
             );
+
+            document.removeEventListener(
+                "visibilitychange",
+                handleVisibilityChange,
+            );
         };
     }, [
         isProtectedPage,
         loadAccount,
         loadUnreadCounts,
+        supabase,
     ]);
 
     /* =========================================================

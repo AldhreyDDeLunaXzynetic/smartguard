@@ -24,6 +24,8 @@ type SleepEventBody = {
     wakeSource?: unknown;
     durationS?: unknown;
     ts?: unknown;
+    ageSeconds?: unknown;
+    syncSource?: unknown;
     clientRecordId?: unknown;
 };
 
@@ -83,10 +85,27 @@ export async function POST(request: Request, context: RouteContext) {
             );
         }
 
+        const ageSeconds =
+            typeof body.ageSeconds === "number" &&
+            Number.isFinite(body.ageSeconds) &&
+            body.ageSeconds >= 0 &&
+            body.ageSeconds < 60 * 60 * 24 * 365
+                ? Math.round(body.ageSeconds)
+                : null;
+
         const nowIso =
             typeof body.ts === "string" && !Number.isNaN(new Date(body.ts).getTime())
                 ? new Date(body.ts).toISOString()
-                : new Date().toISOString();
+                : ageSeconds !== null
+                    ? new Date(Date.now() - ageSeconds * 1000).toISOString()
+                    : new Date().toISOString();
+
+        const syncSource =
+            typeof body.syncSource === "string" && body.syncSource.trim()
+                ? body.syncSource.trim().toUpperCase().slice(0, 32)
+                : ageSeconds !== null
+                    ? "ESP_LITTLEFS_SYNC"
+                    : "ONLINE";
 
         const triggerSource = normalizeTrigger(body.triggerSource);
         const wakeSource = normalizeWakeSource(body.wakeSource);
@@ -199,7 +218,7 @@ export async function POST(request: Request, context: RouteContext) {
                         started_at: nowIso,
                         trigger_source: triggerSource,
                         status: "SLEEPING",
-                        sync_source: "ONLINE",
+                        sync_source: syncSource,
                         client_record_id: clientRecordId,
                     })
                     .select("*")
@@ -309,7 +328,7 @@ export async function POST(request: Request, context: RouteContext) {
                             trigger_source: triggerSource,
                             wake_source: wakeSource,
                             status: "COMPLETED",
-                            sync_source: "ONLINE",
+                            sync_source: syncSource,
                             client_record_id: clientRecordId,
                         })
                         .select("*")

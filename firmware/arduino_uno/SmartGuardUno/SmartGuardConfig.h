@@ -41,11 +41,12 @@
 
 /*
  * RELAY & BUZZER POLARITY:
- * Most 5V optocoupler relay modules are Active-LOW (LOW = Relay ON).
- * Set RELAY_ACTIVE_LOW to 0 if your relay triggers on HIGH.
+ * Most 5V optocoupler relay modules and 3-pin (VCC/IO/GND) active buzzer
+ * modules (PNP S8550 driver) are Active-LOW (LOW = ON, HIGH = OFF).
+ * Set to 0 only if your module triggers on HIGH.
  */
 #define RELAY_ACTIVE_LOW  1
-#define BUZZER_ACTIVE_LOW 0
+#define BUZZER_ACTIVE_LOW 1
 
 /*
  * USB SERIAL MONITOR INTERACTIVE DEBUGGER (Arduino Uno USB Port, D0/D1)

@@ -89,8 +89,8 @@ private:
   uint32_t _acWindowStartUs;
   uint32_t _acLastWindowMs;
   uint16_t _acSampleCount;
-  float    _zmptMidpoint;
-  float    _acsMidpoint;
+  double   _zmptSum;
+  double   _acsSum;
   double   _zmptSumSq;
   double   _acsSumSq;
 

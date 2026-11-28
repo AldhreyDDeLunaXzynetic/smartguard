@@ -67,9 +67,8 @@ The system integrates three operating modes (**AUTO**, **MAINTENANCE**, and **SL
 | **Active Buzzer Module (J3)** | 5 V, 3-pin signal/VCC/GND | Audible warning chirp on threshold warning, rapid alarm on trip, and 3x beep test in Maintenance (`D4`). |
 | **RGB Status LED (D1 `LED_KRBG`)** | Common-cathode RGB LED + `R1/R2/R3` (300 Ω) | Visual mode/safety indicator: Green (AUTO Normal), Yellow (Warning), Flashing Red (Tripped), Blue (Maintenance), OFF (Sleep); PWM brightness on `D5/D6`. |
 | **Mode Pushbutton (SW1)** | Momentary SPST tactile switch to GND | Hardware interrupt `INT0` (`D2`): cycles `AUTO → MAINTENANCE → SLEEP` and wakes Pro Mini from Power-Down sleep locally. |
-| **HLK-5M12 AC-DC Module (PS1)** | 100–240 VAC input, 12 VDC / 5 W isolated output | Steps down mains AC (`Y1`) to isolated 12 VDC bus. |
-| **LM7805 Linear Regulator** | TO-220, 12 V input → 5 V / 1 A output (+ `J6` header) | Provides regulated 5 V rail for Arduino Pro Mini, relay, buzzer, LED, and sensor circuits. |
-| **Mini360 Buck Converter (A1)** | 12 V input → 3.3 V step-down output | Provides high-efficiency 3.3 V rail for ESP-01 Wi-Fi TX peak current (~250 mA). |
+| **HLK-5M05 AC-DC Module (PS1)** | 100–240 VAC input, 5 VDC / 1 A (5 W) isolated output | Steps down mains AC (`Y1`) directly to regulated 5 VDC rail (with `C1`/`C2` 100 nF decoupling & `J6` header) for Arduino Pro Mini, relay, buzzer, LED, and sensor circuits. |
+| **Mini360 Buck Converter (A1)** | 5 V input → 3.3 V step-down output | Provides high-efficiency 3.3 V rail for ESP-01 Wi-Fi TX peak current (~250 mA). |
 | **Level Divider & Pull-ups (R5–R10)** | `R9=1 kΩ`, `R10=2 kΩ` (5V→3.33V RX divider); `R5–R8=10 kΩ` pull-ups; 1N5819 diode | Protects 3.3 V ESP-01 `URXD` and `GPIO2` wake line from 5 V Pro Mini signals; ensures reliable ESP boot. |
 
 *(Note: Insert 2D component photographs for each physical module from your hardware kit alongside Table 1 before final printing.)*
@@ -92,7 +91,7 @@ The system integrates three operating modes (**AUTO**, **MAINTENANCE**, and **SL
 ### 3.1 Schematic Diagram (`SmartGuard.kicad_sch`)
 
 ![Figure 1. SmartGuard Complete KiCad Schematic Diagram](assets/smartguard-schematic.jpg)  
-**Figure 1.** Complete SmartGuard Schematic Diagram showing Arduino Pro Mini (`U1`), ESP-01 (`U2`), AC-DC power supply (`PS1`, `LM7805`, `A1`), AC relay/sensor terminal blocks (`J4_4`, `J5_5`, `J1_1`), sensors (`J5`, `J1`, `J2`), actuators (`J4`, `J3`, `D1`), and hardware interrupt switch (`SW1`).
+**Figure 1.** Complete SmartGuard Schematic Diagram showing Arduino Pro Mini (`U1`), ESP-01 (`U2`), AC-DC power supply (`PS1` `HLK-5M05` 5 V direct & `A1` `Mini360` 3.3 V), AC relay/sensor terminal blocks (`J4_4`, `J5_5`, `J1_1`), sensors (`J5`, `J1`, `J2`), actuators (`J4`, `J3`, `D1`), and hardware interrupt switch (`SW1`).
 
 ### 3.2 PCB Layout
 
@@ -157,9 +156,9 @@ Only the **Arduino Pro Mini sleeps**; the **ESP-01 remains awake** to poll `/api
 
 ## Chapter 5 – Hardware Setup Instructions
 
-1. **Inspect & Populate PCB:** Install female headers for `U1` (Pro Mini) and `U2` (ESP-01) so both can be removed for programming. Confirm `LM7805` 5 V output (`100nF` + `10uF`) and `Mini360` 3.3 V output (`220uF/10V` + `100nF`) before inserting microcontrollers.
+1. **Inspect & Populate PCB:** Install female headers for `U1` (Pro Mini) and `U2` (ESP-01) so both can be removed for programming. Confirm `PS1` (`HLK-5M05`) regulated 5.0 V output (`C1`/`C2` 100 nF) and tune `A1` (`Mini360`) to 3.30 V output before inserting microcontrollers.
 2. **Sensor Power & Wake Wiring:** Ensure `J2` Pin 1 + top of `R4` connect to `D9`, `J5` Pin 1 to `D12`, `J1` Pin 1 to `D13`, and solder the 1N5819/1N4148 diode from Arduino `D2` (anode) to ESP-01 `GPIO2` (cathode).
-3. **AC Mains Safety Wiring:** Disconnect mains power completely. Wire AC input (`Y1`) through a 1 A slow-blow fuse and 10D471K MOV into `PS1` (`HLK-5M12`). Route AC Live through `J4_4` (Relay COM/NO) → `J5_5` (ZMPT101B) → `J1_1` (ACS712) → load outlet (`Y2`).
+3. **AC Mains Safety Wiring:** Disconnect mains power completely. Wire AC input (`Y1`) through a 1 A slow-blow fuse and 10D471K MOV into `PS1` (`HLK-5M05`). Route AC Live through `J4_4` (Relay COM/NO) → `J5_5` (ZMPT101B) → `J1_1` (ACS712) → load outlet (`Y2`).
 4. **Flash Arduino Pro Mini:** Open `firmware/arduino_pro_mini/SmartGuardProMini/SmartGuardProMini.ino` in Arduino IDE (`OneWire`, `DallasTemperature`, `SmartGuardSensors`, and `SmartGuardComm` installed). Select `Arduino Pro or Pro Mini` → `ATmega328P (5V, 16 MHz)` and upload via 5 V FTDI adapter.
 5. **Flash ESP-01:** Using a 3.3 V USB-TTL programmer with `GPIO0` tied to `GND` at boot, open `firmware/esp01_bridge/SmartGuardESP01/SmartGuardESP01.ino`, select `Generic ESP8266 Module` (`1MB FS:256KB`), and upload. Remove `GPIO0` from `GND` and seat ESP-01 into `U2`.
 6. **Provision & Configure Wi-Fi via AP Portal:** Run `node scripts/provision-device-token.mjs SG-001` to obtain the Bearer token. Connect a phone/laptop to Wi-Fi **`SmartGuard-Setup`** (`smartguard`), open **`http://192.168.4.1`**, enter Wi-Fi STA credentials, server URL, device code, Bearer token, thresholds, and 180 s log interval, and click **Save to EEPROM & Reconnect**.
@@ -213,11 +212,13 @@ SmartGuard uses a **three-tier Offline + Online Database Architecture** ensuring
 2. **Local Offline Server Database (`data/smartguard-offline-db.json` via `lib/offline-db.ts`):**
    - Atomic write-ahead file store (up to **50,000 telemetry rows** = >100 days at 3-minute logging, 5,000 sleep logs, 5,000 alerts, plus cached SHA-256 device auth tokens).
    - Whenever Supabase is unreachable, `/api/device/[deviceCode]/telemetry` and `/sleep-event` seamlessly save incoming data locally (`synced: false`, HTTP `202 Accepted`) and serve merged online+offline rows to the UI.
-3. **Hardware Offline Flash Buffer (ESP-01 LittleFS `/offline_tel.jsonl`):**
-   - If Wi-Fi or the local server itself drops, the ESP-01 queues readings in onboard 256 KB LittleFS flash and batch-uploads them once Wi-Fi returns.
+3. **Hardware Offline Flash Buffer — No SD Card Required (ESP-01 Onboard 256 KB LittleFS):**
+   - SmartGuard does **not** require an external microSD module on the PCB. Instead, the ESP-01's built-in 1 MB SPI Flash is partitioned with a **256 KB LittleFS filesystem** (`1MB (FS:256KB OTA:~370KB)`).
+   - If Wi-Fi or the local server goes down, the ESP-01 automatically logs scheduled 3–5 minute readings into `/offline_tel.jsonl` (up to **750 rows = 37.5 hours** at 3-minute intervals, rate-limited so 5-second live updates never flood flash) and offline sleep/wake transitions into `/offline_slp.jsonl` (up to **100 events**).
+   - Each flash entry records its queue uptime so that upon Wi-Fi reconnection, the ESP-01 injects exact `ageSeconds` and batch-uploads everything to `/api/device/[deviceCode]/telemetry` and `/sleep-event`, reconstructing accurate historical timestamps with zero data loss.
 4. **Automatic Synchronization (`syncOfflineDatabaseToSupabase()` & `/api/sync`):**
-   - Triggered automatically whenever connectivity returns (on every successful API call, browser `online` event, dashboard poll, or manual **Sync Now** click).
-   - Uploads all `synced: false` telemetry, sleep logs, and alerts in chunks and deduplicates via unique `client_record_id` indexes so zero duplicate records occur.
+   - Triggered automatically whenever connectivity returns (ESP-01 15-second flush loop, every successful API call, browser `online` event, dashboard poll, or manual **Sync Now** click).
+   - Uploads all `synced: false` telemetry, sleep logs, alerts, and testing sessions in chunks and deduplicates via non-partial `UNIQUE` `client_record_id` indexes so zero duplicate records occur.
 
 ---
 
@@ -271,9 +272,9 @@ All microcontroller code is cleanly separated into standalone Arduino OOP librar
 
 | Target Firmware | Board FQBN | Flash Usage | SRAM / RAM Usage | Build Status |
 |---|---|---|---|---|
-| **Arduino Pro Mini (Production)** | `arduino:avr:pro:cpu=16MHzatmega328` | 20,812 / 30,720 B (**67%**) | 661 / 2,048 B (**32%**, 1,387 B free) | **PASS (0 errors)** |
-| **Arduino Uno R3 (Prototype)** | `arduino:avr:uno` | 23,674 / 32,256 B (**73%**) | 852 / 2,048 B (**41%**, 1,196 B free) | **PASS (0 errors)** |
-| **ESP-01 Wi-Fi Bridge** | `esp8266:esp8266:generic:eesz=1M256` | 418,644 / 1,048,576 B (**39%**) | 32,424 / 80,192 B (**40%**) | **PASS (0 errors)** |
+| **Arduino Pro Mini (Production)** | `arduino:avr:pro:cpu=16MHzatmega328` | 20,798 / 30,720 B (**67%**) | 662 / 2,048 B (**32%**, 1,386 B free) | **PASS (0 errors)** |
+| **Arduino Uno R3 (Prototype)** | `arduino:avr:uno` | 23,660 / 32,256 B (**73%**) | 853 / 2,048 B (**41%**, 1,195 B free) | **PASS (0 errors)** |
+| **ESP-01 Wi-Fi Bridge** | `esp8266:esp8266:generic:eesz=1M256` | 420,868 / 1,048,576 B (**40%**) | 32,568 / 80,192 B (**40%**) | **PASS (0 errors)** |
 
 ### 10.2 Project Repository Structure
 - **Repository Link:** *[Insert your GitHub repository URL here]*
@@ -292,6 +293,6 @@ All microcontroller code is cleanly separated into standalone Arduino OOP librar
 
 | Week | Key Milestones Completed | Evidence / Proof | Member Contributions |
 |---|---|---|---|
-| **Week 1** | System architecture, KiCad schematic (`SmartGuard.kicad_sch`) and PCB layout design, power rail (`HLK-5M12` → `LM7805` + `Mini360`), Supabase schema & authentication foundation. | KiCad schematic & PCB exports, initial git commits, database SQL scripts. | *Aldhrey De Luna, Hannah Abesamis, Ivan Yalung, Louise Espiritu, Reymark Laxa — [Insert exact task split & commit links]* |
+| **Week 1** | System architecture, KiCad schematic (`SmartGuard.kicad_sch`) and PCB layout design, power rail (`HLK-5M05` 5 V + `Mini360` 3.3 V), Supabase schema & authentication foundation. | KiCad schematic & PCB exports, initial git commits, database SQL scripts. | *Aldhrey De Luna, Hannah Abesamis, Ivan Yalung, Louise Espiritu, Reymark Laxa — [Insert exact task split & commit links]* |
 | **Week 2** | OOP Arduino libraries (`SmartGuardSensors`, `SmartGuardComm`), Pro Mini & Uno non-blocking firmware with low-power `SLEEP_MODE_PWR_DOWN` + `sleep_bod_disable()`, ESP-01 AP/EEPROM portal & LittleFS offline queue, web 3-mode dashboard (`AUTO`, `MAINTENANCE`, `SLEEP`), offline-to-online sync, and PDF export. | `arduino-cli` passing builds (Pro Mini/Uno/ESP-01), Next.js `npm run build` pass, live dashboard screenshots, git commits. | *Aldhrey De Luna, Hannah Abesamis, Ivan Yalung, Louise Espiritu, Reymark Laxa — [Insert exact task split & commit links]* |
 | **Week 3** | Physical PCB soldering & bench bring-up, 36-hour multi-session load testing at 3-minute log intervals, sleep/wake interrupt verification, offline-to-online failover verification, final documentation packaging. | 36-hour testing PDF export, hardware photos, sleep log screenshots, final repository release tag. | *Aldhrey De Luna, Hannah Abesamis, Ivan Yalung, Louise Espiritu, Reymark Laxa — [Insert exact task split & commit links]* |

@@ -33,11 +33,12 @@
 
 /*
  * RELAY & BUZZER POLARITY:
- * Most 5V optocoupler relay modules are Active-LOW (LOW = Relay ON).
- * Set RELAY_ACTIVE_LOW to 0 if your module triggers on HIGH.
+ * Most 5V optocoupler relay modules and 3-pin (VCC/IO/GND) active buzzer
+ * modules (PNP S8550 driver) are Active-LOW (LOW = ON, HIGH = OFF).
+ * Set to 0 only if your module triggers on HIGH.
  */
 #define RELAY_ACTIVE_LOW        1
-#define BUZZER_ACTIVE_LOW       0
+#define BUZZER_ACTIVE_LOW       1
 
 /*
  * PRODUCTION LOW-POWER SERIAL TOGGLE:
@@ -71,11 +72,11 @@
   #define PIN_RELAY        3    // J4: Relay on original schematic pin D3
 #endif
 
-// Output Actuators (Schematic J3 & D1 LED_KRBG)
-#define PIN_BUZZER         4    // J3: Buzzer signal
-#define PIN_LED_RED        5    // D1 Pin 2 (R) via R3 (300 ohm) - PWM capable
-#define PIN_LED_GREEN      6    // D1 Pin 4 (G) via R2 (300 ohm) - PWM capable
-#define PIN_LED_BLUE       7    // D1 Pin 3 (B) via R1 (300 ohm)
+// Output Actuators (Schematic J3 Active Buzzer & D1 R-Y-G LEDs)
+#define PIN_BUZZER         4    // J3: Active Buzzer signal (Active-LOW)
+#define PIN_LED_RED        5    // D5 -> Red LED    via R3 (300 ohm) - PWM capable
+#define PIN_LED_YELLOW     6    // D6 -> Yellow LED via R2 (300 ohm) - PWM capable
+#define PIN_LED_GREEN      7    // D7 -> Green LED  via R1 (300 ohm)
 
 // Digital Sensor Power Control Pins (Low-Power Rubric Requirement)
 #define PIN_PWR_DS18B20    9    // Powers J2 DS18B20 VCC + top of 4.7K R4
@@ -123,7 +124,7 @@ enum LedColor : uint8_t {
 #define DEFAULT_LOG_INTERVAL_SEC     180U     // 3 minutes (valid range: 180-300 s)
 #define MIN_LOG_INTERVAL_SEC         180U     // 3 minutes minimum (rubric)
 #define MAX_LOG_INTERVAL_SEC         300U     // 5 minutes maximum (rubric)
-#define BUTTON_DEBOUNCE_MS           250UL
+#define BUTTON_DEBOUNCE_MS           350UL
 #define SENSOR_WARMUP_MS             120UL    // Non-blocking power-on stabilization
 #define AC_MAINS_HZ                  60       // Philippines AC mains = 60 Hz (220-230V)
 

@@ -67,12 +67,16 @@ uint32_t lastLiveTelemetryMs = 0;
 uint32_t lastDbLogMs         = 0;
 uint32_t lastButtonHandledMs = 0;
 uint32_t lastBlinkMs         = 0;
+uint32_t protectionReadyMs   = 0;
+uint32_t lastEvalSampleMs    = 0;
+uint8_t  faultConfirmCount   = 0;
 bool     blinkPhase          = false;
 
-// Non-blocking buzzer 3x beep state machine
+// Non-blocking buzzer 3x beep & R-Y-G startup/wake flash state machine
 uint8_t  beepRemainingSteps  = 0;
 uint32_t beepLastStepMs      = 0;
 bool     beepOutputHigh      = false;
+bool     beepFlashRyg        = false;
 
 // Deferred Maintenance Sensor Check command
 bool     pendingSensorCheck      = false;
@@ -250,7 +254,18 @@ void applyRgbLed(LedColor color, uint8_t brightnessPct) {
 void startBuzzerBeepTest() {
   beepRemainingSteps = 6;
   beepOutputHigh     = true;
+  beepFlashRyg       = false;
   beepLastStepMs     = millis();
+  applyBuzzer(true);
+}
+
+void startStartupRygBeepSequence() {
+  // Non-blocking 3-beep sequence synced with RGB flash: Red -> Yellow -> Green
+  beepRemainingSteps = 6;
+  beepOutputHigh     = true;
+  beepFlashRyg       = true;
+  beepLastStepMs     = millis();
+  applyRgbLed(LED_RED, 100);
   applyBuzzer(true);
 }
 
@@ -258,15 +273,34 @@ void updateNonBlockingBuzzerPattern() {
   if (beepRemainingSteps == 0) return;
 
   uint32_t now = millis();
-  if (now - beepLastStepMs >= 120UL) {
+  if (now - beepLastStepMs >= 150UL) {
     beepLastStepMs = now;
     beepRemainingSteps--;
     if (beepRemainingSteps == 0) {
       beepOutputHigh = false;
       applyBuzzer(false);
+      if (beepFlashRyg) {
+        beepFlashRyg = false;
+        if (currentMode == MODE_MAINTENANCE) {
+          applyRgbLed(LED_BLUE, 100);
+        } else if (safetyState == SAFETY_TRIPPED) {
+          applyRgbLed(LED_RED, 100);
+        } else {
+          applyRgbLed(LED_GREEN, 100);
+        }
+      }
     } else {
       beepOutputHigh = !beepOutputHigh;
       applyBuzzer(beepOutputHigh);
+      if (beepFlashRyg) {
+        if (!beepOutputHigh) {
+          applyRgbLed(LED_OFF, 0);
+        } else if (beepRemainingSteps == 4) {
+          applyRgbLed(LED_YELLOW, 100); // Beep 2: Yellow
+        } else if (beepRemainingSteps == 2) {
+          applyRgbLed(LED_GREEN, 100);  // Beep 3: Green
+        }
+      }
     }
   }
 }
@@ -380,8 +414,11 @@ void enterPowerDownSleep() {
     applyRgbLed(LED_RED, 100);
   }
   lastLiveTelemetryMs = 0;
+  protectionReadyMs   = millis() + 3000UL;
+  faultConfirmCount   = 0;
 
   comm.sendSleepEvent(false, wakeSource);
+  startStartupRygBeepSequence(); // 3 non-blocking beeps + R-Y-G flash on wake
 
 #if UNO_SERIAL_DEBUG == 1
   Serial.print(F("[WAKE] Resumed AUTO mode via "));
@@ -395,40 +432,46 @@ void enterPowerDownSleep() {
 
 void evaluateAutoProtection() {
   const SensorReadings& r = sensors.getReadings();
-  if (!r.validSample) return;
+  uint32_t now = millis();
 
-  bool criticalFault = false;
-  bool warningActive = false;
+  if (r.validSample && (int32_t)(now - protectionReadyMs) >= 0 && r.lastUpdateMs != lastEvalSampleMs) {
+    lastEvalSampleMs = r.lastUpdateMs;
 
-  // J5_5 (ZMPT101B) is wired downstream of J4_4 (Relay) in SmartGuard.kicad_sch,
-  // so only evaluate undervoltage while relayOn == true.
-  if (r.voltageV >= settings.overVoltageV) {
-    criticalFault = true;
-  } else if (relayOn && r.voltageV > 5.0f && r.voltageV <= settings.underVoltageV) {
-    criticalFault = true;
-  } else if (r.currentA >= settings.overCurrentA) {
-    criticalFault = true;
-  } else if (r.tempC >= settings.overTempC) {
-    criticalFault = true;
-  }
+    bool criticalFault = false;
+    bool warningActive = false;
 
-  if (!criticalFault) {
-    if (r.voltageV >= settings.warnOverVoltageV ||
-        (relayOn && r.voltageV > 5.0f && r.voltageV <= settings.warnUnderVoltageV) ||
-        r.currentA >= (settings.overCurrentA * 0.8f) ||
-        r.tempC >= settings.warnTempC) {
-      warningActive = true;
+    // J5_5 (ZMPT101B) is wired downstream of J4_4 (Relay) in SmartGuard.kicad_sch,
+    // so only evaluate undervoltage while relayOn == true.
+    if (r.voltageV >= settings.overVoltageV) {
+      criticalFault = true;
+    } else if (relayOn && r.voltageV >= 60.0f && r.voltageV <= settings.underVoltageV) {
+      criticalFault = true;
+    } else if (r.currentA >= settings.overCurrentA) {
+      criticalFault = true;
+    } else if (r.tempC >= settings.overTempC) {
+      criticalFault = true;
+    }
+
+    if (!criticalFault) {
+      faultConfirmCount = 0;
+      if (r.voltageV >= settings.warnOverVoltageV ||
+          (relayOn && r.voltageV >= 60.0f && r.voltageV <= settings.warnUnderVoltageV) ||
+          r.currentA >= (settings.overCurrentA * 0.8f) ||
+          r.tempC >= settings.warnTempC) {
+        warningActive = true;
+      }
+    } else {
+      if (faultConfirmCount < 3) faultConfirmCount++;
+    }
+
+    if (faultConfirmCount >= 3) {
+      safetyState = SAFETY_TRIPPED;
+      applyRelay(false);
+    } else if (safetyState != SAFETY_TRIPPED) {
+      safetyState = warningActive ? SAFETY_WARNING : SAFETY_NORMAL;
     }
   }
 
-  if (criticalFault) {
-    safetyState = SAFETY_TRIPPED;
-    applyRelay(false);
-  } else if (safetyState != SAFETY_TRIPPED) {
-    safetyState = warningActive ? SAFETY_WARNING : SAFETY_NORMAL;
-  }
-
-  uint32_t now = millis();
   if (safetyState == SAFETY_TRIPPED) {
     if (now - lastBlinkMs >= 300UL) {
       lastBlinkMs = now;
@@ -444,8 +487,10 @@ void evaluateAutoProtection() {
       applyBuzzer(blinkPhase);
     }
   } else {
-    if (ledColor != LED_GREEN) applyRgbLed(LED_GREEN, 100);
-    if (buzzerOn && beepRemainingSteps == 0) applyBuzzer(false);
+    if (beepRemainingSteps == 0) {
+      if (ledColor != LED_GREEN) applyRgbLed(LED_GREEN, 100);
+      if (buzzerOn) applyBuzzer(false);
+    }
   }
 }
 
@@ -472,6 +517,7 @@ void handleIncomingCommand(const IncomingCommand& cmd) {
     return;
   } else if (strcmp_P(cmd.command, PSTR("WAKE_CMD")) == 0) {
     switchToMode(MODE_AUTO, "WEB", false);
+    startStartupRygBeepSequence(); // 3 non-blocking beeps + R-Y-G flash on wake
     msg = F("Woke to AUTO");
   } else if (strcmp_P(cmd.command, PSTR("TURN_ON")) == 0) {
     if (currentMode == MODE_MAINTENANCE || safetyState == SAFETY_NORMAL) {
@@ -486,6 +532,7 @@ void handleIncomingCommand(const IncomingCommand& cmd) {
     msg = F("Relay OFF");
   } else if (strcmp_P(cmd.command, PSTR("RESET_TRIP")) == 0) {
     safetyState = SAFETY_NORMAL;
+    faultConfirmCount = 0;
     applyBuzzer(false);
     applyRgbLed(currentMode == MODE_MAINTENANCE ? LED_BLUE : LED_GREEN, 100);
     msg = F("Trip cleared");
@@ -680,6 +727,11 @@ void setup() {
 
   lastLiveTelemetryMs = millis();
   lastDbLogMs         = millis();
+  protectionReadyMs   = millis() + 3000UL;
+  faultConfirmCount   = 0;
+
+  // 3 non-blocking startup beeps synced with R-Y-G RGB flash
+  startStartupRygBeepSequence();
 
 #if UNO_SERIAL_DEBUG == 1
   Serial.println(F("[SmartGuard Uno] Ready in AUTO mode."));

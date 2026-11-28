@@ -88,11 +88,11 @@ export function evaluateRecommendations(
             id: "system-sleep",
             metric: "SYSTEM",
             severity: "INFO",
-            title: "Arduino Pro Mini in Power-Down Sleep",
+            title: "Controller in Low-Power Sleep Mode",
             suggestion:
-                "Sensor power pins are turned off and BOD is disabled to minimize power draw. ESP-01 remains awake and ready to wake the microcontroller via hardware interrupt.",
-            readingLabel: "SLEEP_MODE_PWR_DOWN",
-            thresholdLabel: "Wake via Web or SW1",
+                "Deep power-down sleep is active to minimize standby energy draw. The Wi-Fi module remains ready to wake the controller remotely or via the device button.",
+            readingLabel: "Deep Sleep",
+            thresholdLabel: "Remote / Button Wake",
         });
     } else if (input.operatingMode === "MAINTENANCE") {
         recommendations.push({

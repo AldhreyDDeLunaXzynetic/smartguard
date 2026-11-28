@@ -41,17 +41,20 @@
 #define PIN_WAKE_ARDUINO        2        // ESP-01 GPIO2 (must stay HIGH at boot!)
 #define ARDUINO_UART_BAUD       9600
 #define EEPROM_TOTAL_BYTES      512
-#define EEPROM_MAGIC            0x53474532UL // "SGE2"
+#define EEPROM_MAGIC            0x53474534UL // "SGE4" (switches default URL to fast HTTP for ESP-01)
 
 #define AP_SSID                 "SmartGuard-Setup"
 #define AP_PASS                 "smartguard"
 
 #define POLL_CMD_INTERVAL_MS    2500UL
+#define NET_STATUS_INTERVAL_MS  3000UL
 #define WIFI_RETRY_INTERVAL_MS  15000UL
 #define OFFLINE_SYNC_INTERVAL_MS 15000UL
 #define WAKE_PULSE_DURATION_MS  35UL     // <= 50 ms non-blocking interrupt pulse
-#define MAX_OFFLINE_QUEUE_LINES 300
+#define MAX_OFFLINE_QUEUE_LINES 750      // 750 x 3 min = 37.5 hours in 256 KB LittleFS (no SD card needed!)
+#define MAX_OFFLINE_SLEEP_LINES 100      // Stores 100 offline sleep/wake events during Wi-Fi outages
 #define OFFLINE_QUEUE_PATH      "/offline_tel.jsonl"
+#define OFFLINE_SLEEP_PATH      "/offline_slp.jsonl"
 
 /* ============================================================================
  * EEPROM CONFIGURATION STRUCT
@@ -83,9 +86,15 @@ char    uartBuf[160];
 uint8_t uartPos = 0;
 bool    uartInFrame = false;
 
-uint32_t lastCmdPollMs     = 0;
-uint32_t lastWifiAttemptMs = 0;
-uint32_t lastOfflineSyncMs = 0;
+uint32_t lastCmdPollMs       = 0;
+uint32_t lastWifiAttemptMs   = 0;
+uint32_t lastOfflineSyncMs   = 0;
+uint32_t lastNetStatusPushMs = 0;
+uint32_t lastCloudOkMs       = 0;
+int      lastHttpCode        = 0;
+bool     lastSentWifiOk      = false;
+bool     lastSentCloudOk     = false;
+uint32_t arduinoFramesRx     = 0;
 
 bool     wakePulseActive   = false;
 uint32_t wakePulseStartMs  = 0;
@@ -96,7 +105,9 @@ String   lastHandledCmdId   = "";
 uint32_t lastHandledCmdMs   = 0;
 uint32_t bootNonce          = 0;
 uint32_t telemetrySeq       = 0;
+uint32_t lastOfflineTelMs   = 0;
 uint32_t offlineQueuedCount = 0;
+uint32_t offlineSleepCount  = 0;
 
 /* ============================================================================
  * CHECKSUM & EEPROM HELPERS
@@ -115,11 +126,11 @@ uint16_t calcConfigChecksum(const EspConfig& c) {
 void setDefaultConfig() {
   memset(&cfg, 0, sizeof(cfg));
   cfg.magic = EEPROM_MAGIC;
-  strncpy(cfg.wifiSsid,    "YOUR_WIFI_SSID",          sizeof(cfg.wifiSsid) - 1);
-  strncpy(cfg.wifiPass,    "YOUR_WIFI_PASSWORD",      sizeof(cfg.wifiPass) - 1);
-  strncpy(cfg.serverUrl,   "http://192.168.1.22:3000", sizeof(cfg.serverUrl) - 1);
-  strncpy(cfg.deviceCode,  "SG-001",                  sizeof(cfg.deviceCode) - 1);
-  strncpy(cfg.deviceToken, "",                        sizeof(cfg.deviceToken) - 1);
+  strncpy(cfg.wifiSsid,    "GlobeAtHome_797c0_2.4",              sizeof(cfg.wifiSsid) - 1);
+  strncpy(cfg.wifiPass,    "a7ejKHfg",                           sizeof(cfg.wifiPass) - 1);
+  strncpy(cfg.serverUrl,   "http://smartguard.xzynetic.engineer", sizeof(cfg.serverUrl) - 1);
+  strncpy(cfg.deviceCode,  "SG-458357",                          sizeof(cfg.deviceCode) - 1);
+  strncpy(cfg.deviceToken, "sgd_e436bd429a15a75935b378a73cfd9e730a3dbb496deaefac30e830637209c51e", sizeof(cfg.deviceToken) - 1);
   cfg.overVoltageV   = 250.0f;
   cfg.underVoltageV  = 190.0f;
   cfg.overCurrentA   = 10.0f;
@@ -176,6 +187,26 @@ void pushThresholdsToArduino() {
   sendFrameToArduino(payload);
 }
 
+void sendNetworkStatusToArduino(bool force) {
+  uint32_t now = millis();
+  bool wifiOk  = (WiFi.status() == WL_CONNECTED);
+  bool cloudOk = wifiOk && (lastCloudOkMs > 0) && ((now - lastCloudOkMs) < 20000UL);
+
+  if (force ||
+      wifiOk != lastSentWifiOk ||
+      cloudOk != lastSentCloudOk ||
+      (now - lastNetStatusPushMs >= NET_STATUS_INTERVAL_MS)) {
+    lastSentWifiOk      = wifiOk;
+    lastSentCloudOk     = cloudOk;
+    lastNetStatusPushMs = now;
+    String payload = String("NET,") +
+                     (wifiOk ? "1" : "0") + "," +
+                     (cloudOk ? "1" : "0") + "," +
+                     String(lastHttpCode);
+    sendFrameToArduino(payload);
+  }
+}
+
 /* ============================================================================
  * NON-BLOCKING HARDWARE INTERRUPT WAKE PULSE ON GPIO2
  * ============================================================================ */
@@ -201,6 +232,7 @@ void updateWakePulse() {
 
 int httpPostJson(const String& path, const String& jsonBody, String& responseOut) {
   if (WiFi.status() != WL_CONNECTED || strlen(cfg.serverUrl) < 8) {
+    lastHttpCode = -10;
     return -1;
   }
 
@@ -209,12 +241,12 @@ int httpPostJson(const String& path, const String& jsonBody, String& responseOut
   fullUrl += path;
 
   HTTPClient http;
-  http.setTimeout(4500);
-
   int code = -1;
   if (fullUrl.startsWith("https://")) {
+    http.setTimeout(8000);
     BearSSL::WiFiClientSecure client;
-    client.setInsecure(); // Allows HTTPS on constrained ESP-01 RAM
+    client.setInsecure();
+    client.setBufferSizes(4096, 1024); // Fits within ESP-01 RAM alongside AP+LittleFS
     if (http.begin(client, fullUrl)) {
       http.addHeader("Content-Type", "application/json");
       http.addHeader("Authorization", String("Bearer ") + cfg.deviceToken);
@@ -223,6 +255,7 @@ int httpPostJson(const String& path, const String& jsonBody, String& responseOut
       http.end();
     }
   } else {
+    http.setTimeout(5000);
     WiFiClient client;
     if (http.begin(client, fullUrl)) {
       http.addHeader("Content-Type", "application/json");
@@ -231,12 +264,17 @@ int httpPostJson(const String& path, const String& jsonBody, String& responseOut
       if (code > 0) responseOut = http.getString();
       http.end();
     }
+  }
+  lastHttpCode = code;
+  if (code >= 200 && code < 300) {
+    lastCloudOkMs = millis();
   }
   return code;
 }
 
 int httpGetJson(const String& path, String& responseOut) {
   if (WiFi.status() != WL_CONNECTED || strlen(cfg.serverUrl) < 8) {
+    lastHttpCode = -10;
     return -1;
   }
 
@@ -245,12 +283,12 @@ int httpGetJson(const String& path, String& responseOut) {
   fullUrl += path;
 
   HTTPClient http;
-  http.setTimeout(3500);
-
   int code = -1;
   if (fullUrl.startsWith("https://")) {
+    http.setTimeout(8000);
     BearSSL::WiFiClientSecure client;
     client.setInsecure();
+    client.setBufferSizes(4096, 1024);
     if (http.begin(client, fullUrl)) {
       http.addHeader("Authorization", String("Bearer ") + cfg.deviceToken);
       code = http.GET();
@@ -258,6 +296,7 @@ int httpGetJson(const String& path, String& responseOut) {
       http.end();
     }
   } else {
+    http.setTimeout(5000);
     WiFiClient client;
     if (http.begin(client, fullUrl)) {
       http.addHeader("Authorization", String("Bearer ") + cfg.deviceToken);
@@ -266,22 +305,67 @@ int httpGetJson(const String& path, String& responseOut) {
       http.end();
     }
   }
+  lastHttpCode = code;
+  if (code >= 200 && code < 300) {
+    lastCloudOkMs = millis();
+  }
   return code;
 }
 
 /* ============================================================================
- * LITTLEFS OFFLINE QUEUE + AUTOMATIC SYNC
+ * LITTLEFS OFFLINE QUEUE + AUTOMATIC SYNC (NO SD CARD REQUIRED — 37.5+ HOURS!)
+ *
+ * Uses the ESP-01's built-in 256 KB LittleFS flash filesystem to store:
+ *   1. /offline_tel.jsonl — up to 750 scheduled 3-5 min telemetry rows (~37.5h+)
+ *   2. /offline_slp.jsonl — up to 100 sleep/wake event rows
+ *
+ * Each line is prefixed with "<queuedMillis>|<jsonObject>" so when Wi-Fi
+ * returns, exact ageSeconds = (millis() - queuedMillis) / 1000 is injected
+ * and the SmartGuard server reconstructs the true historical timestamp!
  * ============================================================================ */
 
-void recountOfflineQueue() {
-  offlineQueuedCount = 0;
-  if (!LittleFS.exists(OFFLINE_QUEUE_PATH)) return;
-  File f = LittleFS.open(OFFLINE_QUEUE_PATH, "r");
-  if (!f) return;
+uint32_t countLinesInFile(const char* path) {
+  uint32_t count = 0;
+  if (!LittleFS.exists(path)) return 0;
+  File f = LittleFS.open(path, "r");
+  if (!f) return 0;
   while (f.available()) {
-    if (f.read() == '\n') offlineQueuedCount++;
+    if (f.read() == '\n') count++;
   }
   f.close();
+  return count;
+}
+
+void recountOfflineQueue() {
+  offlineQueuedCount = countLinesInFile(OFFLINE_QUEUE_PATH);
+  offlineSleepCount  = countLinesInFile(OFFLINE_SLEEP_PATH);
+}
+
+String injectAgeAndSyncSource(const String& storedLine, const char* syncSourceLabel) {
+  int sep = storedLine.indexOf('|');
+  uint32_t qMs = 0;
+  String json = storedLine;
+  if (sep > 0) {
+    qMs = (uint32_t)strtoul(storedLine.substring(0, sep).c_str(), NULL, 10);
+    json = storedLine.substring(sep + 1);
+  }
+  json.trim();
+  if (!json.endsWith("}")) return json;
+
+  uint32_t nowMs = millis();
+  json.remove(json.length() - 1); // Strip trailing '}'
+  // Guard against millis() reset if ESP-01 rebooted while holding offline flash records
+  if (qMs > 0 && nowMs >= qMs) {
+    uint32_t ageSec = (nowMs - qMs) / 1000UL;
+    if (ageSec < 604800UL) { // Sanity cap: 7 days
+      json += ",\"ageSeconds\":" + String(ageSec);
+    }
+  }
+  if (syncSourceLabel && strlen(syncSourceLabel) > 0 && json.indexOf("\"syncSource\"") < 0) {
+    json += ",\"syncSource\":\"" + String(syncSourceLabel) + "\"";
+  }
+  json += "}";
+  return json;
 }
 
 void enqueueOfflineTelemetry(const String& jsonLine) {
@@ -290,13 +374,94 @@ void enqueueOfflineTelemetry(const String& jsonLine) {
   }
   File f = LittleFS.open(OFFLINE_QUEUE_PATH, "a");
   if (!f) return;
+  f.print(millis());
+  f.print('|');
   f.println(jsonLine);
   f.close();
   offlineQueuedCount++;
+  lastOfflineTelMs = millis();
+}
+
+void enqueueOfflineSleepEvent(const String& jsonLine) {
+  if (offlineSleepCount >= MAX_OFFLINE_SLEEP_LINES) {
+    return;
+  }
+  File f = LittleFS.open(OFFLINE_SLEEP_PATH, "a");
+  if (!f) return;
+  f.print(millis());
+  f.print('|');
+  f.println(jsonLine);
+  f.close();
+  offlineSleepCount++;
+}
+
+void flushOfflineSleepQueueIfOnline() {
+  if (WiFi.status() != WL_CONNECTED || offlineSleepCount == 0) return;
+  if (!LittleFS.exists(OFFLINE_SLEEP_PATH)) {
+    offlineSleepCount = 0;
+    return;
+  }
+
+  File f = LittleFS.open(OFFLINE_SLEEP_PATH, "r");
+  if (!f) return;
+
+  String remaining = "";
+  bool sentAny = false;
+  uint8_t sentCount = 0;
+  String path = String("/api/device/") + cfg.deviceCode + "/sleep-event";
+
+  while (f.available()) {
+    String line = f.readStringUntil('\n');
+    line.trim();
+    if (line.length() < 5) continue;
+
+    if (sentCount < 5) {
+      String payload = injectAgeAndSyncSource(line, "ESP_LITTLEFS_SYNC");
+      String resp;
+      int status = httpPostJson(path, payload, resp);
+      if (status >= 200 && status < 300) {
+        sentAny = true;
+        sentCount++;
+      } else {
+        remaining += line + "\n";
+        // Keep rest of file on failure
+        while (f.available()) {
+          String rest = f.readStringUntil('\n');
+          rest.trim();
+          if (rest.length() >= 5) remaining += rest + "\n";
+        }
+        break;
+      }
+    } else {
+      remaining += line + "\n";
+    }
+  }
+  f.close();
+
+  if (sentAny) {
+    if (remaining.length() == 0) {
+      LittleFS.remove(OFFLINE_SLEEP_PATH);
+      offlineSleepCount = 0;
+    } else {
+      File out = LittleFS.open(OFFLINE_SLEEP_PATH, "w");
+      if (out) {
+        out.print(remaining);
+        out.close();
+      }
+      recountOfflineQueue();
+    }
+  }
 }
 
 void flushOfflineQueueIfOnline() {
-  if (WiFi.status() != WL_CONNECTED || offlineQueuedCount == 0) return;
+  if (WiFi.status() != WL_CONNECTED) return;
+
+  // Flush any queued sleep/wake events first
+  if (offlineSleepCount > 0) {
+    flushOfflineSleepQueueIfOnline();
+  }
+
+  if (offlineQueuedCount == 0) return;
   if (!LittleFS.exists(OFFLINE_QUEUE_PATH)) {
     offlineQueuedCount = 0;
     return;
@@ -305,7 +470,7 @@ void flushOfflineQueueIfOnline() {
   File f = LittleFS.open(OFFLINE_QUEUE_PATH, "r");
   if (!f) return;
 
-  // Send up to 10 queued records per batch to stay well within ESP-01 RAM
+  // Send up to 8 queued records per batch to stay well within ESP-01 RAM
   String batchJson = "{\"batch\":[";
   uint8_t count = 0;
   String remaining = "";
@@ -315,9 +480,9 @@ void flushOfflineQueueIfOnline() {
     line.trim();
     if (line.length() < 5) continue;
 
-    if (count < 10) {
+    if (count < 8) {
       if (count > 0) batchJson += ",";
-      batchJson += line;
+      batchJson += injectAgeAndSyncSource(line, "ESP_LITTLEFS_SYNC");
       count++;
     } else {
       remaining += line + "\n";
@@ -391,6 +556,7 @@ void handleArduinoLine(char* line) {
 
   char* type = strtok(line, ",");
   if (!type) return;
+  arduinoFramesRx++;
 
   if (strcmp(type, "TEL") == 0) {
     // $TEL,v,i,p,t,e,relay,buzz,led,bri,mode,safety,logged,uptime
@@ -440,8 +606,13 @@ void handleArduinoLine(char* line) {
     String path = String("/api/device/") + cfg.deviceCode + "/telemetry";
     int code = httpPostJson(path, body, resp);
     if (code < 200 || code >= 300) {
-      // Save locally in ESP-01 LittleFS flash for auto-sync when connection returns!
-      enqueueOfflineTelemetry(body);
+      // Save scheduled 3-5 min logs (or at most 1 entry per logIntervalSec) into ESP-01 LittleFS
+      // so 5-second live dashboard pushes never exhaust flash during long Wi-Fi outages!
+      bool isSched = (atoi(logStr) != 0);
+      uint32_t minGapMs = (uint32_t)cfg.logIntervalSec * 1000UL;
+      if (isSched || lastOfflineTelMs == 0 || (millis() - lastOfflineTelMs >= minGapMs)) {
+        enqueueOfflineTelemetry(body);
+      }
     }
   } else if (strcmp(type, "ACK") == 0) {
     // $ACK,cmdId,status,mode,relay,buzz,led,bri,sleep,safety,msg
@@ -527,9 +698,16 @@ void handleArduinoLine(char* line) {
       arduinoSleeping = true;
       // Only send sleep-event for physical button trigger (web SLEEP_CMD ack already logs it)
       if (arg1 && strcmp(arg1, "WEB") != 0) {
-        String body = String("{\"event\":\"SLEEP_START\",\"triggerSource\":\"") + arg1 + "\"}";
+        telemetrySeq++;
+        String slpId = String("espslp_") + cfg.deviceCode + "_" +
+                       String(bootNonce, HEX) + "_" + String(telemetrySeq);
+        String body = String("{\"event\":\"SLEEP_START\",\"triggerSource\":\"") + arg1 +
+                      "\",\"clientRecordId\":\"" + slpId + "\"}";
         String resp;
-        httpPostJson(String("/api/device/") + cfg.deviceCode + "/sleep-event", body, resp);
+        int code = httpPostJson(String("/api/device/") + cfg.deviceCode + "/sleep-event", body, resp);
+        if (code < 200 || code >= 300) {
+          enqueueOfflineSleepEvent(body);
+        }
       }
     } else if (strcmp(evType, "WAKE") == 0) {
       arduinoSleeping = false;
@@ -548,11 +726,18 @@ void handleArduinoLine(char* line) {
         String resp;
         httpPostJson(String("/api/device/") + cfg.deviceCode + "/command-ack", body, resp);
       } else {
-        // Local SW1 button wake — log directly to /sleep-event
+        // Local SW1 button wake — log directly to /sleep-event (or queue in LittleFS if Wi-Fi is down)
         String wakeSrc = arg1 ? String(arg1) : String("BUTTON_INTERRUPT");
-        String body = "{\"event\":\"WAKE\",\"wakeSource\":\"" + wakeSrc + "\"}";
+        telemetrySeq++;
+        String slpId = String("espslp_") + cfg.deviceCode + "_" +
+                       String(bootNonce, HEX) + "_" + String(telemetrySeq);
+        String body = "{\"event\":\"WAKE\",\"wakeSource\":\"" + wakeSrc +
+                      "\",\"clientRecordId\":\"" + slpId + "\"}";
         String resp;
-        httpPostJson(String("/api/device/") + cfg.deviceCode + "/sleep-event", body, resp);
+        int code = httpPostJson(String("/api/device/") + cfg.deviceCode + "/sleep-event", body, resp);
+        if (code < 200 || code >= 300) {
+          enqueueOfflineSleepEvent(body);
+        }
       }
     } else if (strcmp(evType, "MODE") == 0 && arg1) {
       // Hardware button changed mode between AUTO / MAINTENANCE -> push heartbeat
@@ -665,10 +850,16 @@ void handlePortalRoot() {
     "<h1>SmartGuard Wi-Fi &amp; EEPROM Portal</h1>"
   );
 
-  html += "<div class='badge'>STA: " +
-          String(WiFi.status() == WL_CONNECTED ? WiFi.localIP().toString() : "Disconnected") +
-          " | Arduino: " + String(arduinoSleeping ? "ASLEEP" : "AWAKE") +
-          " | Offline Queue: " + String(offlineQueuedCount) + "</div>";
+  bool wifiOk  = (WiFi.status() == WL_CONNECTED);
+  bool cloudOk = wifiOk && (lastCloudOkMs > 0) && ((millis() - lastCloudOkMs) < 20000UL);
+  html += "<div class='badge'>Wi-Fi STA: " +
+          String(wifiOk ? WiFi.localIP().toString() : "Disconnected") +
+          " | Website: " + String(cloudOk ? "ONLINE" : "OFFLINE") +
+          " (HTTP " + String(lastHttpCode) + ")" +
+          "<br>Arduino UART: " + String(arduinoFramesRx) + " frames" +
+          " (" + String(arduinoSleeping ? "ASLEEP" : "AWAKE") + ")" +
+          " | Flash Queue: " + String(offlineQueuedCount) + " tel / " +
+          String(offlineSleepCount) + " slp</div>";
 
   html += "<p>Configure STA Wi-Fi credentials, SmartGuard server URL, API token, and protection thresholds stored permanently in EEPROM.</p>";
   html += "<form method='POST' action='/save'>";
@@ -757,6 +948,8 @@ void setup() {
   loadConfigFromEeprom();
 
   // Dual AP + STA mode: AP portal stays reachable at 192.168.4.1 for EEPROM config
+  WiFi.persistent(false);
+  WiFi.setAutoReconnect(true);
   WiFi.mode(WIFI_AP_STA);
   WiFi.softAP(AP_SSID, AP_PASS);
 
@@ -769,8 +962,9 @@ void setup() {
   webServer.on("/save", HTTP_POST, handlePortalSave);
   webServer.begin();
 
-  // Sync EEPROM thresholds & log interval down to Arduino Pro Mini on startup
+  // Sync EEPROM thresholds & initial network status down to Arduino Pro Mini
   pushThresholdsToArduino();
+  sendNetworkStatusToArduino(true);
 }
 
 void loop() {
@@ -784,6 +978,9 @@ void loop() {
 
   // 3. Read incoming telemetry / ack / sleep events from Arduino Pro Mini
   pollArduinoUart();
+
+  // 4. Push live Wi-Fi / Website status ($NET) to Pro Mini so its LEDs reflect connectivity
+  sendNetworkStatusToArduino(false);
 
   // 4. Reconnect STA non-blockingly if Wi-Fi drops
   if (WiFi.status() != WL_CONNECTED &&
@@ -800,8 +997,9 @@ void loop() {
     pollWebsiteCommands();
   }
 
-  // 6. Auto-sync any LittleFS offline queued telemetry once connection returns
-  if (offlineQueuedCount > 0 && (now - lastOfflineSyncMs >= OFFLINE_SYNC_INTERVAL_MS)) {
+  // 6. Auto-sync any LittleFS offline queued telemetry & sleep logs once connection returns
+  if ((offlineQueuedCount > 0 || offlineSleepCount > 0) &&
+      (now - lastOfflineSyncMs >= OFFLINE_SYNC_INTERVAL_MS)) {
     lastOfflineSyncMs = now;
     flushOfflineQueueIfOnline();
   }

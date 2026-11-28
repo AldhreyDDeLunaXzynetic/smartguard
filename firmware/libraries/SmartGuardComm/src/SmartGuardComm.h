@@ -51,6 +51,13 @@ struct IncomingConfig {
   uint16_t logIntervalSec;
 };
 
+struct NetworkStatus {
+  bool     wifiConnected;
+  bool     cloudOnline;
+  int16_t  lastHttpCode;
+  uint32_t lastUpdateMs;
+};
+
 class SmartGuardComm {
 public:
   SmartGuardComm(uint8_t rxPin, uint8_t txPin);
@@ -63,6 +70,10 @@ public:
 
   bool hasConfigUpdate() const;
   bool readConfigUpdate(IncomingConfig& outCfg);
+
+  bool hasNetworkUpdate() const;
+  bool readNetworkStatus(NetworkStatus& outNet);
+  const NetworkStatus& getNetworkStatus() const;
 
   void sendTelemetry(
     const SensorReadings& readings,
@@ -124,6 +135,9 @@ private:
 
   bool           _cfgReady;
   IncomingConfig _pendingCfg;
+
+  bool           _netReady;
+  NetworkStatus  _netStatus;
 
   void    _processLine(char* line);
   uint8_t _computeXor(const char* payload) const;

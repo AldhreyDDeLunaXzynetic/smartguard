@@ -461,7 +461,7 @@ export function generateSmartGuardPdfBytes(input: PdfReportInput): Uint8Array {
         doc.y -= 14;
         doc.ensureSpace(56);
         doc.drawText(
-            `36-HOUR SYSTEM TESTING SESSIONS (${input.testingSessions.length} sessions)`,
+            `SYSTEM ENDURANCE & TEST SESSIONS (${input.testingSessions.length} sessions)`,
             MARGIN_X,
             doc.y,
             {
