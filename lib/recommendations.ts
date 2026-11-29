@@ -37,9 +37,9 @@ export type ThresholdConfig = {
  * Synchronized with firmware/arduino_pro_mini/SmartGuardConfig.h
  */
 export const DEFAULT_THRESHOLDS: ThresholdConfig = {
-    underVoltageCritical: 190,
-    underVoltageWarning: 205,
-    overVoltageWarning: 242,
+    underVoltageCritical: 210,
+    underVoltageWarning: 215,
+    overVoltageWarning: 246,
     overVoltageCritical: 250,
     ratedCurrentA: 10.0,
     currentWarningRatio: 0.8,
@@ -142,30 +142,30 @@ export function evaluateRecommendations(
                 alert_type: "HIGH_VOLTAGE_WARNING",
                 message: `Line voltage elevated at ${v.toFixed(1)} V (warning threshold ${DEFAULT_THRESHOLDS.overVoltageWarning} V).`,
             });
-        } else if (input.relayOn && v > 5 && v <= DEFAULT_THRESHOLDS.underVoltageCritical) {
+        } else if (input.relayOn && v >= 60 && v <= DEFAULT_THRESHOLDS.underVoltageCritical) {
             recommendations.push({
                 id: "voltage-under-critical",
                 metric: "VOLTAGE",
                 severity: "CRITICAL",
                 title: "Severe Brownout / Undervoltage",
                 suggestion:
-                    "Line voltage dropped below 190 V. Motor-driven appliances (air conditioners, refrigerators) risk overheating; keep the relay OFF until utility voltage stabilizes.",
+                    "Line voltage dropped to or below 210 V. Motor-driven appliances (air conditioners, refrigerators) risk overheating; keep the relay OFF until utility voltage stabilizes.",
                 readingLabel: `${v.toFixed(1)} V`,
                 thresholdLabel: `< ${DEFAULT_THRESHOLDS.underVoltageCritical} V`,
             });
             alertCandidates.push({
                 severity: "CRITICAL",
                 alert_type: "UNDERVOLTAGE",
-                message: `Severe undervoltage detected (${v.toFixed(1)} V < ${DEFAULT_THRESHOLDS.underVoltageCritical} V).`,
+                message: `Severe undervoltage detected (${v.toFixed(1)} V <= ${DEFAULT_THRESHOLDS.underVoltageCritical} V).`,
             });
-        } else if (input.relayOn && v > 5 && v <= DEFAULT_THRESHOLDS.underVoltageWarning) {
+        } else if (input.relayOn && v >= 60 && v <= DEFAULT_THRESHOLDS.underVoltageWarning) {
             recommendations.push({
                 id: "voltage-under-warn",
                 metric: "VOLTAGE",
                 severity: "WARNING",
                 title: "Low Line Voltage Warning",
                 suggestion:
-                    "Voltage dipped below 205 V. Avoid running high-inrush appliances until mains voltage returns to the 210–240 V nominal range.",
+                    "Voltage dipped below 215 V (approaching the 210 V cutoff). Avoid running high-inrush appliances until mains voltage stabilizes inside the 215–246 V safe range.",
                 readingLabel: `${v.toFixed(1)} V`,
                 thresholdLabel: `< ${DEFAULT_THRESHOLDS.underVoltageWarning} V`,
             });
@@ -299,7 +299,7 @@ export function evaluateRecommendations(
             severity: "OK",
             title: "All Electrical & Thermal Readings Within Safe Limits",
             suggestion:
-                "Voltage (205–242 V), load current, and DS18B20 temperature are operating normally. Automatic safety protection and 3–5 minute logging are active.",
+                "Voltage (215–246 V), load current, and DS18B20 temperature are operating normally. Automatic safety protection and 3–5 minute logging are active.",
             readingLabel:
                 input.voltageV !== null && input.tempC !== null
                     ? `${input.voltageV.toFixed(1)} V · ${input.tempC.toFixed(1)} °C`

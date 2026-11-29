@@ -44,7 +44,9 @@ import {
     createClient,
 } from "@/lib/supabase/client";
 
-import ModeControlHub from "@/components/dashboard/mode-control-hub";
+import ModeControlHub, {
+    type SensorCheckSnapshot,
+} from "@/components/dashboard/mode-control-hub";
 
 /*
  * ============================================================
@@ -73,6 +75,14 @@ export type SmartGuardDevice = {
 
     relay_on:
     boolean;
+
+    operating_mode?:
+    | string
+    | null;
+
+    led_state?:
+    | string
+    | null;
 
     safety_state:
     string;
@@ -200,7 +210,7 @@ const ONLINE_THRESHOLD_MS =
     30_000;
 
 const FALLBACK_SYNC_MS =
-    5_000;
+    2_500;
 
 /*
  * ============================================================
@@ -311,6 +321,32 @@ export default function LiveDashboard({
         setSyncing,
     ] =
         useState(false);
+
+    const [
+        sensorCheckSnapshot,
+        setSensorCheckSnapshot,
+    ] =
+        useState<{
+            deviceId: string;
+            snapshot: SensorCheckSnapshot;
+        } | null>(null);
+
+    const handleSensorCheckSnapshot =
+        useCallback(
+            (
+                snap: SensorCheckSnapshot | null,
+            ) => {
+                if (!snap || !selectedDeviceId) {
+                    setSensorCheckSnapshot(null);
+                    return;
+                }
+                setSensorCheckSnapshot({
+                    deviceId: selectedDeviceId,
+                    snapshot: snap,
+                });
+            },
+            [selectedDeviceId],
+        );
 
     /*
      * =========================================================
@@ -486,6 +522,8 @@ export default function LiveDashboard({
                             remote_on_allowed,
                             rated_current,
                             relay_on,
+                            operating_mode,
+                            led_state,
                             safety_state,
                             trip_reason,
                             last_seen,
@@ -795,6 +833,18 @@ export default function LiveDashboard({
                                                         ? row.relay_on
                                                         : device.relay_on,
 
+                                                operating_mode:
+                                                    typeof row.operating_mode ===
+                                                        "string"
+                                                        ? row.operating_mode
+                                                        : device.operating_mode,
+
+                                                led_state:
+                                                    typeof row.led_state ===
+                                                        "string"
+                                                        ? row.led_state
+                                                        : device.led_state,
+
                                                 safety_state:
                                                     typeof row.safety_state ===
                                                         "string"
@@ -970,42 +1020,77 @@ export default function LiveDashboard({
             ]
             : null;
 
+    const activeSnapshot =
+        sensorCheckSnapshot &&
+        selectedDevice &&
+        sensorCheckSnapshot.deviceId === selectedDevice.id
+            ? sensorCheckSnapshot.snapshot
+            : null;
+
+    const latestTelemetryMs = latestTelemetry?.ts
+        ? Date.parse(latestTelemetry.ts)
+        : 0;
+    const activeSnapshotMs = activeSnapshot?.ts
+        ? Date.parse(activeSnapshot.ts)
+        : 0;
+    const useSnapshotForKpis =
+        activeSnapshot !== null &&
+        Number.isFinite(activeSnapshotMs) &&
+        activeSnapshotMs >
+            (Number.isFinite(latestTelemetryMs) ? latestTelemetryMs : 0);
+
     const voltage =
-        getNumber(
-            latestTelemetry,
-            [
-                "voltage_v",
-                "voltage",
-            ],
-        );
+        useSnapshotForKpis &&
+        typeof activeSnapshot.voltage_v === "number" &&
+        Number.isFinite(activeSnapshot.voltage_v)
+            ? activeSnapshot.voltage_v
+            : getNumber(
+                latestTelemetry,
+                [
+                    "voltage_v",
+                    "voltage",
+                ],
+            );
 
     const current =
-        getNumber(
-            latestTelemetry,
-            [
-                "current_a",
-                "current",
-            ],
-        );
+        useSnapshotForKpis &&
+        typeof activeSnapshot.current_a === "number" &&
+        Number.isFinite(activeSnapshot.current_a)
+            ? activeSnapshot.current_a
+            : getNumber(
+                latestTelemetry,
+                [
+                    "current_a",
+                    "current",
+                ],
+            );
 
     const power =
-        getNumber(
-            latestTelemetry,
-            [
-                "power_w",
-                "power",
-            ],
-        );
+        useSnapshotForKpis &&
+        typeof activeSnapshot.power_w === "number" &&
+        Number.isFinite(activeSnapshot.power_w)
+            ? activeSnapshot.power_w
+            : getNumber(
+                latestTelemetry,
+                [
+                    "power_w",
+                    "power",
+                ],
+            );
 
     const temperature =
-        getNumber(
-            latestTelemetry,
-            [
-                "temp_c",
-                "temperature_c",
-                "temperature",
-            ],
-        );
+        useSnapshotForKpis &&
+        typeof activeSnapshot.temp_c === "number" &&
+        Number.isFinite(activeSnapshot.temp_c)
+            ? activeSnapshot.temp_c
+            : getNumber(
+                latestTelemetry,
+                [
+                    "temp_c",
+                    "temperature_c",
+                    "temperature",
+                ],
+            );
 
     const energyWh =
         getEnergyWh(
@@ -1372,6 +1457,63 @@ export default function LiveDashboard({
                     <div className="flex flex-wrap gap-2">
 
                         <MiniStatus
+                            label="Mode"
+                            value={
+                                String(
+                                    selectedDevice.operating_mode ??
+                                        "AUTO",
+                                ).toUpperCase()
+                            }
+                            active={
+                                String(
+                                    selectedDevice.operating_mode ??
+                                        "AUTO",
+                                ).toUpperCase() !== "SLEEP"
+                            }
+                        />
+
+                        <MiniStatus
+                            label="Status LED"
+                            value={
+                                String(
+                                    selectedDevice.led_state ??
+                                        (String(
+                                            selectedDevice.operating_mode ??
+                                                "AUTO",
+                                        ).toUpperCase() === "MAINTENANCE"
+                                            ? "YELLOW"
+                                            : String(
+                                                    selectedDevice.operating_mode ??
+                                                        "AUTO",
+                                                ).toUpperCase() === "SLEEP"
+                                                ? "OFF"
+                                                : "GREEN"),
+                                ).toUpperCase()
+                            }
+                            active={
+                                String(
+                                    selectedDevice.led_state ?? "GREEN",
+                                ).toUpperCase() !== "OFF"
+                            }
+                            ledColor={
+                                String(
+                                    selectedDevice.led_state ??
+                                        (String(
+                                            selectedDevice.operating_mode ??
+                                                "AUTO",
+                                        ).toUpperCase() === "MAINTENANCE"
+                                            ? "YELLOW"
+                                            : String(
+                                                    selectedDevice.operating_mode ??
+                                                        "AUTO",
+                                                ).toUpperCase() === "SLEEP"
+                                                ? "OFF"
+                                                : "GREEN"),
+                                ).toUpperCase()
+                            }
+                        />
+
+                        <MiniStatus
                             label="Relay"
                             value={
                                 selectedDevice.relay_on
@@ -1609,6 +1751,7 @@ export default function LiveDashboard({
                 liveSafetyState={displaySafetyState}
                 nowMs={nowMs}
                 onHardwareStateChanged={() => void syncDashboard()}
+                onSensorCheckSnapshot={handleSensorCheckSnapshot}
             />
 
             {/* ==================================================
@@ -2300,6 +2443,7 @@ function MiniStatus({
     label,
     value,
     active,
+    ledColor,
 }: {
     label:
     string;
@@ -2309,9 +2453,38 @@ function MiniStatus({
 
     active:
     boolean;
+
+    ledColor?:
+    string;
 }) {
+    const ledDotClass = ledColor
+        ? ledColor === "RED"
+            ? "bg-[#EF4444] shadow-[0_0_8px_rgba(239,68,68,0.85)]"
+            : ledColor === "YELLOW"
+                ? "bg-[#F59E0B] shadow-[0_0_8px_rgba(245,158,11,0.9)]"
+                : ledColor === "BLUE"
+                    ? "bg-[#3B82F6] shadow-[0_0_8px_rgba(59,130,246,0.85)]"
+                    : ledColor === "GREEN"
+                        ? "bg-[#10B981] shadow-[0_0_8px_rgba(16,185,129,0.85)]"
+                        : "bg-[#9CA3AF]"
+        : active
+            ? "bg-[#10B981]"
+            : "bg-[#AAB3AF]";
+
+    const ledBoxClass = ledColor
+        ? ledColor === "RED"
+            ? "border-[#FCA5A5] bg-[#FFFBFB]"
+            : ledColor === "YELLOW"
+                ? "border-[#FCD34D] bg-[#FFFDF2]"
+                : ledColor === "BLUE"
+                    ? "border-[#93C5FD] bg-[#F8FBFF]"
+                    : ledColor === "GREEN"
+                        ? "border-[#A7E4CF] bg-[#F4FBF8]"
+                        : "border-[#E0E7E4] bg-[#F9FBFA]"
+        : "border-[#E0E7E4] bg-[#F9FBFA]";
+
     return (
-        <div className="rounded-[9px] border border-[#E0E7E4] bg-[#F9FBFA] px-3 py-2">
+        <div className={`rounded-[9px] border px-3 py-2 transition-colors ${ledBoxClass}`}>
 
             <p className="text-[9px] font-semibold uppercase tracking-[0.08em] text-[#8B9692]">
                 {
@@ -2322,10 +2495,7 @@ function MiniStatus({
             <div className="mt-1 flex items-center gap-1.5">
 
                 <span
-                    className={`size-1.5 rounded-full ${active
-                        ? "bg-[#10B981]"
-                        : "bg-[#AAB3AF]"
-                        }`}
+                    className={`size-2 rounded-full transition-all ${ledDotClass}`}
                 />
 
                 <span className="text-[11px] font-semibold text-[#33413C]">

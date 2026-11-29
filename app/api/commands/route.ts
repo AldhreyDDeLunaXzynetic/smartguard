@@ -328,7 +328,28 @@ export async function POST(request: Request) {
             }
         }
 
-        /* 10. DUPLICATE PENDING COMMAND CHECK */
+        /* 10. AUTO-EXPIRE OLDER CONTRADICTORY PENDING MODE/SLEEP COMMANDS */
+        const MODE_GROUP: SmartGuardCommand[] = [
+            "SET_MODE_AUTO",
+            "SET_MODE_MAINTENANCE",
+            "SLEEP_CMD",
+            "WAKE_CMD",
+        ];
+        if (MODE_GROUP.includes(command)) {
+            await admin
+                .from("commands")
+                .update({
+                    status: "EXPIRED",
+                    hardware_message: `Superseded by ${command}`,
+                    updated_at: new Date().toISOString(),
+                })
+                .eq("device_id", deviceId)
+                .eq("status", "PENDING")
+                .in("command", MODE_GROUP)
+                .neq("command", command);
+        }
+
+        /* 10B. DUPLICATE PENDING COMMAND CHECK */
         const { data: pending, error: pendingError } = await admin
             .from("commands")
             .select("id, command, status")
@@ -405,6 +426,132 @@ export async function POST(request: Request) {
                     error instanceof Error
                         ? error.message
                         : "Something went wrong while creating the SmartGuard command.",
+            },
+            { status: 500 },
+        );
+    }
+}
+
+export async function DELETE(request: Request) {
+    try {
+        const supabase = await createClient();
+        const {
+            data: { user },
+            error: userError,
+        } = await supabase.auth.getUser();
+
+        if (userError || !user) {
+            return NextResponse.json(
+                { error: "You must be signed in." },
+                { status: 401 },
+            );
+        }
+
+        const fetchSite = request.headers.get("sec-fetch-site");
+        if (
+            fetchSite &&
+            fetchSite !== "same-origin" &&
+            fetchSite !== "same-site"
+        ) {
+            return NextResponse.json(
+                { error: "Cross-site command request blocked." },
+                { status: 403 },
+            );
+        }
+
+        const url = new URL(request.url);
+        let deviceId = url.searchParams.get("deviceId")?.trim() ?? "";
+        let commandId = url.searchParams.get("commandId")?.trim() ?? "";
+
+        if (!deviceId) {
+            try {
+                const body = (await request.json()) as {
+                    deviceId?: unknown;
+                    commandId?: unknown;
+                };
+                if (typeof body.deviceId === "string") {
+                    deviceId = body.deviceId.trim();
+                }
+                if (typeof body.commandId === "string") {
+                    commandId = body.commandId.trim();
+                }
+            } catch {
+                // Allow query-param-only DELETE calls
+            }
+        }
+
+        if (!deviceId) {
+            return NextResponse.json(
+                { error: "deviceId is required." },
+                { status: 400 },
+            );
+        }
+
+        const admin = createAdminClient();
+
+        const { data: assignment, error: assignmentError } = await admin
+            .from("user_devices")
+            .select("access_role")
+            .eq("user_id", user.id)
+            .eq("device_id", deviceId)
+            .maybeSingle();
+
+        if (assignmentError) {
+            console.error("Delete command access check failed:", assignmentError);
+            return NextResponse.json(
+                { error: "Unable to verify device permissions." },
+                { status: 500 },
+            );
+        }
+
+        if (!assignment || assignment.access_role !== "owner") {
+            return NextResponse.json(
+                { error: "Only a device Owner can delete pending commands." },
+                { status: 403 },
+            );
+        }
+
+        let query = admin
+            .from("commands")
+            .delete()
+            .eq("device_id", deviceId)
+            .eq("status", "PENDING");
+
+        if (commandId) {
+            query = query.eq("id", commandId);
+        }
+
+        const { data: deletedRows, error: deleteError } = await query.select("id");
+
+        if (deleteError) {
+            console.error("Delete pending command failed:", deleteError);
+            return NextResponse.json(
+                { error: "Failed to delete pending command(s)." },
+                { status: 500 },
+            );
+        }
+
+        const deletedCount = Array.isArray(deletedRows) ? deletedRows.length : 0;
+
+        return NextResponse.json({
+            success: true,
+            deletedCount,
+            message: commandId
+                ? deletedCount > 0
+                    ? "Pending command deleted."
+                    : "Pending command was already processed or removed."
+                : deletedCount > 0
+                    ? `Deleted ${deletedCount} pending command(s).`
+                    : "No pending commands to clear.",
+        });
+    } catch (error) {
+        console.error("Unexpected delete pending command error:", error);
+        return NextResponse.json(
+            {
+                error:
+                    error instanceof Error
+                        ? error.message
+                        : "Something went wrong while deleting pending commands.",
             },
             { status: 500 },
         );

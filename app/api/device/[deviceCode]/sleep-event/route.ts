@@ -22,6 +22,8 @@ type SleepEventBody = {
     event?: unknown;
     triggerSource?: unknown;
     wakeSource?: unknown;
+    relayOn?: unknown;
+    relay_on?: unknown;
     durationS?: unknown;
     ts?: unknown;
     ageSeconds?: unknown;
@@ -115,6 +117,15 @@ export async function POST(request: Request, context: RouteContext) {
                 : `slp_${randomUUID()}`;
 
         const { admin, device, offline } = auth;
+        const rawRelayOn = body.relayOn ?? body.relay_on;
+        const resolvedRelayOn =
+            typeof rawRelayOn === "boolean"
+                ? rawRelayOn
+                : rawRelayOn === 1 || rawRelayOn === "1" || rawRelayOn === "true"
+                    ? true
+                    : rawRelayOn === 0 || rawRelayOn === "0" || rawRelayOn === "false"
+                        ? false
+                        : device.relay_on;
 
         // Update local device snapshot immediately
         if (eventType === "SLEEP_START") {
@@ -126,6 +137,7 @@ export async function POST(request: Request, context: RouteContext) {
                 mode_changed_at: nowIso,
                 is_sleeping: true,
                 sleep_state_changed_at: nowIso,
+                relay_on: resolvedRelayOn,
                 sensors_powered: false,
                 buzzer_on: false,
                 led_state: "OFF",
@@ -140,6 +152,7 @@ export async function POST(request: Request, context: RouteContext) {
                 mode_changed_at: nowIso,
                 is_sleeping: false,
                 sleep_state_changed_at: nowIso,
+                relay_on: resolvedRelayOn,
                 sensors_powered: true,
                 led_state: "GREEN",
                 last_seen: nowIso,
@@ -211,6 +224,33 @@ export async function POST(request: Request, context: RouteContext) {
 
         try {
             if (eventType === "SLEEP_START") {
+                // Close any previously orphaned SLEEPING rows so only ONE active sleep can ever exist
+                const { data: staleOpen } = await admin
+                    .from("sleep_logs")
+                    .select("id, started_at")
+                    .eq("device_id", device.id)
+                    .eq("status", "SLEEPING");
+
+                if (Array.isArray(staleOpen) && staleOpen.length > 0) {
+                    const nowMs = new Date(nowIso).getTime();
+                    for (const row of staleOpen) {
+                        const dur = Math.max(
+                            1,
+                            Math.round((nowMs - new Date(row.started_at).getTime()) / 1000),
+                        );
+                        await admin
+                            .from("sleep_logs")
+                            .update({
+                                woke_at: nowIso,
+                                duration_s: dur,
+                                wake_source: "HARDWARE",
+                                status: "COMPLETED",
+                            })
+                            .eq("id", row.id);
+                    }
+                }
+                await closeOpenSleepLogOffline(device.id, nowIso, "HARDWARE", true);
+
                 const { data: inserted, error: insErr } = await admin
                     .from("sleep_logs")
                     .insert({
@@ -237,6 +277,7 @@ export async function POST(request: Request, context: RouteContext) {
                         mode_changed_at: nowIso,
                         is_sleeping: true,
                         sleep_state_changed_at: nowIso,
+                        relay_on: resolvedRelayOn,
                         sensors_powered: false,
                         buzzer_on: false,
                         led_state: "OFF",
@@ -267,15 +308,13 @@ export async function POST(request: Request, context: RouteContext) {
                     sleepLog: inserted,
                 });
             } else {
-                // Find open SLEEPING session in Supabase
-                const { data: openSession, error: findErr } = await admin
+                // Close ALL open SLEEPING sessions in Supabase (prevents orphaned rows)
+                const { data: openSessions, error: findErr } = await admin
                     .from("sleep_logs")
                     .select("id, started_at, client_record_id")
                     .eq("device_id", device.id)
                     .eq("status", "SLEEPING")
-                    .order("started_at", { ascending: false })
-                    .limit(1)
-                    .maybeSingle();
+                    .order("started_at", { ascending: false });
 
                 if (findErr) {
                     if (isConnectivityError(findErr)) throw findErr;
@@ -283,30 +322,34 @@ export async function POST(request: Request, context: RouteContext) {
                 }
 
                 let savedLog = null;
-                if (openSession) {
-                    const startMs = new Date(openSession.started_at).getTime();
+                if (Array.isArray(openSessions) && openSessions.length > 0) {
                     const wakeMs = new Date(nowIso).getTime();
-                    const durationS =
-                        typeof body.durationS === "number" &&
-                        Number.isFinite(body.durationS) &&
-                        body.durationS > 0
-                            ? Math.round(body.durationS)
-                            : Math.max(1, Math.round((wakeMs - startMs) / 1000));
+                    for (let idx = 0; idx < openSessions.length; idx++) {
+                        const sess = openSessions[idx];
+                        const startMs = new Date(sess.started_at).getTime();
+                        const durationS =
+                            idx === 0 &&
+                            typeof body.durationS === "number" &&
+                            Number.isFinite(body.durationS) &&
+                            body.durationS > 0
+                                ? Math.round(body.durationS)
+                                : Math.max(1, Math.round((wakeMs - startMs) / 1000));
 
-                    const { data: updated, error: updErr } = await admin
-                        .from("sleep_logs")
-                        .update({
-                            woke_at: nowIso,
-                            duration_s: durationS,
-                            wake_source: wakeSource,
-                            status: "COMPLETED",
-                        })
-                        .eq("id", openSession.id)
-                        .select("*")
-                        .single();
+                        const { data: updated, error: updErr } = await admin
+                            .from("sleep_logs")
+                            .update({
+                                woke_at: nowIso,
+                                duration_s: durationS,
+                                wake_source: idx === 0 ? wakeSource : "HARDWARE",
+                                status: "COMPLETED",
+                            })
+                            .eq("id", sess.id)
+                            .select("*")
+                            .single();
 
-                    if (updErr && isConnectivityError(updErr)) throw updErr;
-                    savedLog = updated;
+                        if (updErr && isConnectivityError(updErr)) throw updErr;
+                        if (idx === 0) savedLog = updated;
+                    }
                 } else {
                     const durationS =
                         typeof body.durationS === "number" &&
@@ -345,6 +388,7 @@ export async function POST(request: Request, context: RouteContext) {
                         mode_changed_at: nowIso,
                         is_sleeping: false,
                         sleep_state_changed_at: nowIso,
+                        relay_on: resolvedRelayOn,
                         sensors_powered: true,
                         led_state: "GREEN",
                         last_seen: nowIso,

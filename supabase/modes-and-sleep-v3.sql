@@ -158,6 +158,9 @@ alter table public.commands
   add column if not exists ack_payload jsonb,
   add column if not exists updated_at timestamptz not null default now();
 
+alter table public.commands
+  drop constraint if exists commands_command_allowed_v3;
+
 do $$
 declare
   constraint_name text;
@@ -167,7 +170,10 @@ begin
     from pg_constraint
     where conrelid = 'public.commands'::regclass
       and contype = 'c'
-      and pg_get_constraintdef(oid) ilike '%command in%'
+      and (
+        pg_get_constraintdef(oid) ilike '%command in%'
+        or pg_get_constraintdef(oid) ilike '%command = any%'
+      )
   loop
     execute format('alter table public.commands drop constraint if exists %I', constraint_name);
   end loop;

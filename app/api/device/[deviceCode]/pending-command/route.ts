@@ -186,7 +186,8 @@ export async function GET(
                 : 1;
 
         if (hasV3Cols) {
-            await admin
+            // Record delivery asynchronously so ESP-01 receives the command immediately!
+            void admin
                 .from("commands")
                 .update({
                     delivered_at: pending.delivered_at ?? now,
@@ -194,7 +195,8 @@ export async function GET(
                     updated_at: now,
                 })
                 .eq("id", pending.id)
-                .eq("status", "PENDING");
+                .eq("status", "PENDING")
+                .then(() => undefined, () => undefined);
         }
 
         /*
@@ -203,22 +205,21 @@ export async function GET(
          * =====================================================
          */
 
-        return NextResponse.json({
-            command: {
-                id:
-                    pending.id,
-
-                type:
-                    pending.command,
-
-                value:
-                    pending.value ??
-                    null,
-
-                createdAt:
-                    pending.created_at,
+        return new NextResponse(
+            JSON.stringify({
+                command: {
+                    id: pending.id,
+                    type: pending.command,
+                    value: pending.value ?? null,
+                },
+            }) + "\n",
+            {
+                status: 200,
+                headers: {
+                    "Content-Type": "application/json",
+                },
             },
-        });
+        );
     } catch (
     error
     ) {

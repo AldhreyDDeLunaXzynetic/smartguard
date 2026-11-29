@@ -168,8 +168,8 @@ export async function POST(request: Request, context: RouteContext) {
 
         const now = new Date().toISOString();
 
-        // Update local snapshot immediately
-        await cacheDeviceAuthSnapshot({
+        // Update local snapshot asynchronously (don't block ESP-01 HTTP ACK reply)
+        void cacheDeviceAuthSnapshot({
             id: device.id,
             device_code: device.device_code,
             name: device.name,
@@ -199,7 +199,7 @@ export async function POST(request: Request, context: RouteContext) {
             safety_state: safetyState,
             trip_reason: tripReason,
             last_seen: now,
-        });
+        }).catch(() => undefined);
 
         if (offline || !admin) {
             return NextResponse.json(
@@ -426,10 +426,37 @@ export async function POST(request: Request, context: RouteContext) {
             deviceUpdateError = legacyRes.error;
         }
 
-        // Automatically create/close sleep_logs when SLEEP_CMD or WAKE_CMD is acknowledged!
+        // Automatically create/close sleep_logs when SLEEP_CMD or wake/mode commands are acknowledged!
         if (status === "ACKNOWLEDGED" && cmdName === "SLEEP_CMD") {
             const clientRecordId = `slp_${randomUUID()}`;
             try {
+                // Close any previously open SLEEPING rows so only ONE active sleep session exists
+                const { data: staleOpen } = await admin
+                    .from("sleep_logs")
+                    .select("id, started_at")
+                    .eq("device_id", device.id)
+                    .eq("status", "SLEEPING");
+
+                if (Array.isArray(staleOpen) && staleOpen.length > 0) {
+                    const nowMs = new Date(now).getTime();
+                    for (const row of staleOpen) {
+                        const dur = Math.max(
+                            1,
+                            Math.round((nowMs - new Date(row.started_at).getTime()) / 1000),
+                        );
+                        await admin
+                            .from("sleep_logs")
+                            .update({
+                                woke_at: now,
+                                duration_s: dur,
+                                wake_source: "HARDWARE",
+                                status: "COMPLETED",
+                            })
+                            .eq("id", row.id);
+                    }
+                }
+                await closeOpenSleepLogOffline(device.id, now, "HARDWARE", true);
+
                 const { error: slpErr } = await admin.from("sleep_logs").insert({
                     device_id: device.id,
                     started_at: now,
@@ -469,35 +496,39 @@ export async function POST(request: Request, context: RouteContext) {
                     });
                 }
             }
-        } else if (status === "ACKNOWLEDGED" && cmdName === "WAKE_CMD") {
+        } else if (
+            status === "ACKNOWLEDGED" &&
+            (cmdName === "WAKE_CMD" ||
+                cmdName === "SET_MODE_AUTO" ||
+                cmdName === "SET_MODE_MAINTENANCE")
+        ) {
             try {
-                const { data: openLog } = await admin
+                const { data: openLogs } = await admin
                     .from("sleep_logs")
                     .select("id, started_at")
                     .eq("device_id", device.id)
                     .eq("status", "SLEEPING")
-                    .order("started_at", { ascending: false })
-                    .limit(1)
-                    .maybeSingle();
+                    .order("started_at", { ascending: false });
 
-                if (openLog) {
-                    const durationS = Math.max(
-                        1,
-                        Math.round(
-                            (new Date(now).getTime() -
-                                new Date(openLog.started_at).getTime()) /
-                                1000,
-                        ),
-                    );
-                    await admin
-                        .from("sleep_logs")
-                        .update({
-                            woke_at: now,
-                            duration_s: durationS,
-                            wake_source: "WEB_INTERRUPT",
-                            status: "COMPLETED",
-                        })
-                        .eq("id", openLog.id);
+                if (Array.isArray(openLogs) && openLogs.length > 0) {
+                    const nowMs = new Date(now).getTime();
+                    for (const openLog of openLogs) {
+                        const durationS = Math.max(
+                            1,
+                            Math.round(
+                                (nowMs - new Date(openLog.started_at).getTime()) / 1000,
+                            ),
+                        );
+                        await admin
+                            .from("sleep_logs")
+                            .update({
+                                woke_at: now,
+                                duration_s: durationS,
+                                wake_source: "WEB_INTERRUPT",
+                                status: "COMPLETED",
+                            })
+                            .eq("id", openLog.id);
+                    }
                 }
 
                 await closeOpenSleepLogOffline(device.id, now, "WEB_INTERRUPT", true);
@@ -506,7 +537,8 @@ export async function POST(request: Request, context: RouteContext) {
             }
         }
 
-        await syncOfflineDatabaseToSupabase();
+        // Trigger background offline sync without delaying HTTP 200 OK to ESP-01
+        void syncOfflineDatabaseToSupabase().catch(() => undefined);
 
         return NextResponse.json({
             success: true,

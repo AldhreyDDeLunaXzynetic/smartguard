@@ -2,11 +2,10 @@
 #include <math.h>
 
 static const uint32_t SG_SENSOR_WARMUP_MS      = 120UL;   // Non-blocking power-on settle
-static const uint32_t AC_WINDOW_DURATION_US    = 33333UL; // 2 full 60Hz cycles
-static const uint32_t AC_SAMPLE_INTERVAL_MS    = 400UL;   // Recompute RMS every 400 ms
+static const uint32_t AC_CYCLE_DURATION_US     = 16667UL; // 1 exact 60Hz cycle per channel (~33.3 ms total)
+static const uint32_t AC_SAMPLE_INTERVAL_MS    = 500UL;   // Recompute True RMS every 500 ms
 static const uint32_t DS18B20_CONVERSION_MS    = 780UL;   // 12-bit conversion max 750 ms
 static const uint32_t DS18B20_READ_INTERVAL_MS = 2000UL;  // Poll temperature every 2 s
-static const uint8_t  ADC_SAMPLES_PER_TICK     = 4;       // ~450 us per loop() call
 
 SmartGuardSensors::SmartGuardSensors(
   uint8_t zmptPin,
@@ -179,69 +178,132 @@ void SmartGuardSensors::_startAcWindow() {
   _acsSumSq        = 0.0;
 }
 
+bool SmartGuardSensors::_isPinFloating(uint8_t pin) {
+  // Briefly enable internal ~35k pull-up for 500 us (0.12 mA max into an active
+  // sensor's 2.5V op-amp — completely safe!).
+  //   - Connected ZMPT101B / ACS712 (<100 ohm output): stays near ~512 (< 880)
+  //   - Disconnected / open-circuit pin: pulls straight up to >= 930 (~4.6-5.0V)
+  // Uses absolute threshold only (no delta check that could false-trigger on
+  // sharp laptop-charger SMPS current spikes!).
+  pinMode(pin, INPUT_PULLUP);
+  delayMicroseconds(500);
+  (void)analogRead(pin);
+  int pullVal = analogRead(pin);
+  pinMode(pin, INPUT);
+
+  return (pullVal >= 930);
+}
+
+float SmartGuardSensors::_sampleChannelRmsVolts(uint8_t pin, uint8_t oversample) {
+  if (_isPinFloating(pin)) {
+    return 0.0f;
+  }
+
+  // Two dummy reads let the ATmega328P single-ADC S/H capacitor settle cleanly
+  // on this channel with zero crosstalk from the previous analog channel.
+  (void)analogRead(pin);
+  (void)analogRead(pin);
+
+  uint8_t  avgN    = (oversample < 1) ? 1 : oversample;
+  uint16_t minCnt  = (avgN > 1) ? 16 : 40;
+  uint32_t startUs = micros();
+  uint16_t count   = 0;
+  double   sum     = 0.0;
+  double   sumSq   = 0.0;
+
+  while ((micros() - startUs) < AC_CYCLE_DURATION_US) {
+    uint16_t acc = 0;
+    for (uint8_t k = 0; k < avgN; k++) {
+      acc += (uint16_t)analogRead(pin);
+    }
+    double raw = (double)acc / (double)avgN;
+    sum   += raw;
+    sumSq += (raw * raw);
+    count++;
+  }
+
+  uint32_t actualUs = micros() - startUs;
+  if (count < minCnt || actualUs > 30000UL) {
+    return -1.0f; // Disturbed window
+  }
+
+  // Exact DC-removed True AC RMS: sqrt(E[x^2] - E[x]^2)
+  double n    = (double)count;
+  double mean = sum / n;
+  // Unpowered or shorted-to-GND sensor sits far outside the 2.5V (~512) midpoint
+  if (mean < 120.0 || mean > 900.0) {
+    return 0.0f;
+  }
+
+  double var = (sumSq / n) - (mean * mean);
+  if (var < 0.0) var = 0.0;
+
+  float rmsAdc = sqrt((float)var);
+  return (rmsAdc / 1023.0f) * _vRef;
+}
+
 void SmartGuardSensors::_stepAcSampling() {
   uint32_t nowMs = millis();
 
-  if (!_acWindowActive) {
-    if (_acLastWindowMs == 0 || (nowMs - _acLastWindowMs >= AC_SAMPLE_INTERVAL_MS)) {
-      _startAcWindow();
-    } else {
-      return;
+  if (_acLastWindowMs != 0 && (nowMs - _acLastWindowMs < AC_SAMPLE_INTERVAL_MS)) {
+    return;
+  }
+
+  // Sample A0 (ZMPT101B, 1x = ~145 pts) and A1 (ACS712, 4x oversampled = ~37 avg pts)
+  // in SEPARATE uninterrupted 1-cycle bursts (~16.67 ms each = ~33.3 ms total, < 50 ms).
+  // 4x oversampling cuts ACS712 white Hall/ADC noise in half so small loads (e.g.
+  // 20-65W laptop chargers) register cleanly without ADC mux crosstalk!
+  float zmptRmsVolts = _sampleChannelRmsVolts(_zmptPin, 1);
+  float acsRmsVolts  = _sampleChannelRmsVolts(_acsPin,  4);
+
+  _acWindowActive = false;
+  _acLastWindowMs = millis();
+
+  if (zmptRmsVolts < 0.0f || acsRmsVolts < 0.0f) {
+    return; // Disturbed window; keep last valid sample
+  }
+
+  float calcVoltage = zmptRmsVolts * _zmptScale;
+  float rawCurrent  = (acsRmsVolts * 1000.0f) / _acsSensitivityMvA;
+
+  // Quadrature baseline noise removal after 4x oversampling (~0.075A Hall/ADC noise):
+  // detects small loads down to ~0.05A (~12W) such as laptop chargers and fans!
+  const float ACS_BASELINE_NOISE_A = 0.075f;
+  float calcCurrent = 0.0f;
+  if (rawCurrent > 0.090f) {
+    float sq = (rawCurrent * rawCurrent) - (ACS_BASELINE_NOISE_A * ACS_BASELINE_NOISE_A);
+    calcCurrent = (sq > 0.0f) ? sqrt(sq) : 0.0f;
+  }
+
+  // Noise floor gate: ignore tiny ripple when AC mains or load is disconnected
+  if (calcVoltage < 35.0f) calcVoltage = 0.0f;
+  if (calcCurrent < 0.04f) calcCurrent = 0.0f;
+
+  // Steady-state voltage smoothing (0.75/0.25) cuts 1-cycle ADC jitter so 240-241V
+  // mains stays rock-steady while still snapping instantly on relay ON/OFF steps (>20V).
+  if (_readings.validSample && calcVoltage > 0.0f && _readings.voltageV > 0.0f &&
+      fabs(calcVoltage - _readings.voltageV) < 20.0f) {
+    calcVoltage = (_readings.voltageV * 0.75f) + (calcVoltage * 0.25f);
+  }
+  if (_readings.validSample && calcCurrent > 0.0f && _readings.currentA > 0.0f &&
+      fabs(calcCurrent - _readings.currentA) < 1.0f) {
+    calcCurrent = (_readings.currentA * 0.6f) + (calcCurrent * 0.4f);
+  }
+
+  _readings.voltageV = calcVoltage;
+  _readings.currentA = calcCurrent;
+  _readings.powerW   = calcVoltage * calcCurrent;
+
+  nowMs = _acLastWindowMs;
+  if (_lastEnergyCalcMs > 0) {
+    uint32_t dtMs = nowMs - _lastEnergyCalcMs;
+    if (dtMs > 0 && dtMs < 60000UL) {
+      _readings.energyWh += (_readings.powerW * ((float)dtMs / 3600000.0f));
     }
   }
-
-  for (uint8_t i = 0; i < ADC_SAMPLES_PER_TICK; i++) {
-    double rawV = (double)analogRead(_zmptPin);
-    double rawI = (double)analogRead(_acsPin);
-
-    _zmptSum   += rawV;
-    _acsSum    += rawI;
-    _zmptSumSq += (rawV * rawV);
-    _acsSumSq  += (rawI * rawI);
-    _acSampleCount++;
-  }
-
-  if ((micros() - _acWindowStartUs) >= AC_WINDOW_DURATION_US && _acSampleCount > 1) {
-    _acWindowActive = false;
-    _acLastWindowMs = nowMs;
-
-    // Exact DC-removed True AC RMS: sqrt(E[x^2] - E[x]^2)
-    // Eliminates startup false spikes regardless of actual sensor DC offset!
-    double n     = (double)_acSampleCount;
-    double meanV = _zmptSum / n;
-    double meanI = _acsSum  / n;
-    double varV  = (_zmptSumSq / n) - (meanV * meanV);
-    double varI  = (_acsSumSq  / n) - (meanI * meanI);
-    if (varV < 0.0) varV = 0.0;
-    if (varI < 0.0) varI = 0.0;
-
-    float rmsAdcV = sqrt((float)varV);
-    float rmsAdcI = sqrt((float)varI);
-
-    float zmptRmsVolts = (rmsAdcV / 1023.0f) * _vRef;
-    float acsRmsVolts  = (rmsAdcI / 1023.0f) * _vRef;
-
-    float calcVoltage = zmptRmsVolts * _zmptScale;
-    float calcCurrent = (acsRmsVolts * 1000.0f) / _acsSensitivityMvA;
-
-    // Noise floor gate: ignore PSU ripple / ADC jitter when AC mains or load is disconnected
-    if (calcVoltage < 35.0f) calcVoltage = 0.0f;
-    if (calcCurrent < 0.08f) calcCurrent = 0.0f;
-
-    _readings.voltageV = calcVoltage;
-    _readings.currentA = calcCurrent;
-    _readings.powerW   = calcVoltage * calcCurrent;
-
-    if (_lastEnergyCalcMs > 0) {
-      uint32_t dtMs = nowMs - _lastEnergyCalcMs;
-      if (dtMs > 0 && dtMs < 60000UL) {
-        _readings.energyWh += (_readings.powerW * ((float)dtMs / 3600000.0f));
-      }
-    }
-    _lastEnergyCalcMs      = nowMs;
-    _readings.validSample  = true;
-    _readings.lastUpdateMs = nowMs;
-  }
+  _lastEnergyCalcMs      = nowMs;
+  _readings.validSample  = true;
+  _readings.lastUpdateMs = nowMs;
 }
 
 void SmartGuardSensors::_stepTemperature() {

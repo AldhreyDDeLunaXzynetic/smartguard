@@ -27,6 +27,7 @@ import {
     RotateCcw,
     ShieldAlert,
     ShieldCheck,
+    Trash2,
     Wifi,
     WifiOff,
     XCircle,
@@ -770,6 +771,67 @@ export default function CommandsClient({
         }
     }
 
+    const [
+        deletingCommandId,
+        setDeletingCommandId,
+    ] = useState<string | null>(null);
+
+    async function deletePendingCommand(
+        commandId?: string,
+    ) {
+        if (!selectedDevice) {
+            return;
+        }
+
+        const key = commandId ?? "ALL";
+        setDeletingCommandId(key);
+        setNotice(null);
+
+        try {
+            const response = await fetch("/api/commands", {
+                method: "DELETE",
+                headers: {
+                    "Content-Type": "application/json",
+                },
+                body: JSON.stringify({
+                    deviceId: selectedDevice.id,
+                    ...(commandId ? { commandId } : {}),
+                }),
+            });
+
+            const result = await response.json();
+
+            if (!response.ok) {
+                throw new Error(
+                    result.error ??
+                    "SmartGuard could not delete pending command(s).",
+                );
+            }
+
+            setCommands((current) =>
+                current.filter((item) => {
+                    if (item.device_id !== selectedDevice.id) return true;
+                    if (normalizeStatus(item.status) !== "PENDING") return true;
+                    return commandId ? item.id !== commandId : false;
+                }),
+            );
+
+            setNotice(
+                result.message ?? "Pending command deleted.",
+            );
+
+            await loadCommands();
+        } catch (error) {
+            setNotice(
+                error instanceof Error
+                    ? error.message
+                    : "SmartGuard could not delete pending command(s).",
+            );
+        } finally {
+            setDeletingCommandId(null);
+        }
+    }
+
     /*
      * =========================================================
      * HISTORY FOR SELECTED DEVICE
@@ -1338,23 +1400,43 @@ export default function CommandsClient({
 
                     </div>
 
-                    <span
-                        className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[9px] font-semibold ${realtimeConnected
-                            ? "bg-[#ECFDF7] text-[#007A58]"
-                            : "bg-[#F2F5F4] text-[#66736E]"
-                            }`}
-                    >
-                        <span
-                            className={`size-1.5 rounded-full ${realtimeConnected
-                                ? "bg-[#10B981]"
-                                : "bg-[#9CA3AF]"
-                                }`}
-                        />
+                    <div className="flex flex-wrap items-center gap-2">
 
-                        {realtimeConnected
-                            ? "Live"
-                            : "Fallback sync"}
-                    </span>
+                        {selectedCommands.some(
+                            (c) => normalizeStatus(c.status) === "PENDING",
+                        ) ? (
+                            <button
+                                type="button"
+                                disabled={deletingCommandId !== null}
+                                onClick={() => void deletePendingCommand()}
+                                className="inline-flex h-8 items-center gap-1.5 rounded-[8px] border border-[#F1CCCC] bg-[#FFF6F6] px-3 text-[10px] font-semibold text-[#A12A2A] transition hover:bg-[#FEE2E2] disabled:opacity-50"
+                            >
+                                <Trash2 className="size-3.5" />
+                                {deletingCommandId === "ALL"
+                                    ? "Deleting..."
+                                    : "Delete All Pending"}
+                            </button>
+                        ) : null}
+
+                        <span
+                            className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[9px] font-semibold ${realtimeConnected
+                                ? "bg-[#ECFDF7] text-[#007A58]"
+                                : "bg-[#F2F5F4] text-[#66736E]"
+                                }`}
+                        >
+                            <span
+                                className={`size-1.5 rounded-full ${realtimeConnected
+                                    ? "bg-[#10B981]"
+                                    : "bg-[#9CA3AF]"
+                                    }`}
+                            />
+
+                            {realtimeConnected
+                                ? "Live"
+                                : "Fallback sync"}
+                        </span>
+
+                    </div>
 
                 </div>
 
@@ -1388,6 +1470,13 @@ export default function CommandsClient({
                                     }
                                     command={
                                         command
+                                    }
+                                    deleting={
+                                        deletingCommandId === command.id ||
+                                        deletingCommandId === "ALL"
+                                    }
+                                    onDeletePending={() =>
+                                        void deletePendingCommand(command.id)
                                     }
                                 />
                             ),
@@ -1628,9 +1717,17 @@ function CommandCard({
 
 function CommandHistoryRow({
     command,
+    deleting,
+    onDeletePending,
 }: {
     command:
     CommandRow;
+
+    deleting?:
+    boolean;
+
+    onDeletePending?:
+    () => void;
 }) {
     const status =
         normalizeStatus(
@@ -1687,14 +1784,28 @@ function CommandHistoryRow({
 
             </div>
 
-            {command.executed_at ? (
-                <p className="shrink-0 text-[9px] text-[#82938C]">
-                    Completed{" "}
-                    {formatDate(
-                        command.executed_at,
-                    )}
-                </p>
-            ) : null}
+            <div className="flex shrink-0 items-center gap-2">
+                {status === "PENDING" && onDeletePending ? (
+                    <button
+                        type="button"
+                        disabled={Boolean(deleting)}
+                        onClick={onDeletePending}
+                        className="inline-flex h-7 items-center gap-1 rounded-[7px] border border-[#F1CCCC] bg-[#FFF6F6] px-2.5 text-[10px] font-semibold text-[#A12A2A] transition hover:bg-[#FEE2E2] disabled:opacity-50"
+                    >
+                        <Trash2 className="size-3" />
+                        {deleting ? "Deleting..." : "Delete"}
+                    </button>
+                ) : null}
+
+                {command.executed_at ? (
+                    <p className="shrink-0 text-[9px] text-[#82938C]">
+                        Completed{" "}
+                        {formatDate(
+                            command.executed_at,
+                        )}
+                    </p>
+                ) : null}
+            </div>
 
         </div>
     );

@@ -200,6 +200,7 @@ void loadSettingsFromEeprom() {
 
 void applyRelay(bool on) {
   relayOn = on;
+  pinMode(PIN_RELAY, OUTPUT);
 #if RELAY_ACTIVE_LOW == 1
   digitalWrite(PIN_RELAY, on ? LOW : HIGH);
 #else
@@ -723,7 +724,11 @@ void setup() {
 
   sensors.begin(settings.zmptScale, settings.acsSensitivityMvA);
   sensors.powerOn();
-  comm.begin(ESP_UART_BAUD);
+#if UNO_SERIAL_DEBUG == 1
+  comm.begin(ESP_UART_BAUD, &Serial);
+#else
+  comm.begin(ESP_UART_BAUD, NULL);
+#endif
 
   lastLiveTelemetryMs = millis();
   lastDbLogMs         = millis();
@@ -789,7 +794,7 @@ void loop() {
   updateNonBlockingBuzzerPattern();
 
   if (pendingSensorCheck && currentMode != MODE_SLEEP &&
-      (now - sensorCheckRequestedMs >= 950UL)) {
+      !comm.isBusy() && (now - sensorCheckRequestedMs >= 950UL)) {
     pendingSensorCheck = false;
     comm.sendSensorCheckAck(
       pendingSensorCheckId,
@@ -806,7 +811,9 @@ void loop() {
   // 4. Operating Mode State Machine (switch-case + enum)
   switch (currentMode) {
     case MODE_AUTO: {
-      sensors.update();
+      if (!comm.isBusy()) {
+        sensors.update();
+      }
       evaluateAutoProtection();
 
       uint32_t logIntervalMs = (uint32_t)settings.logIntervalSec * 1000UL;
@@ -814,7 +821,10 @@ void loop() {
       bool dueForLivePush    = (lastLiveTelemetryMs == 0) ||
                                (now - lastLiveTelemetryMs >= LIVE_TELEMETRY_INTERVAL_MS);
 
-      if ((dueForDbLog || dueForLivePush) && sensors.getReadings().validSample) {
+      if ((dueForDbLog || dueForLivePush) &&
+          sensors.getReadings().validSample &&
+          !comm.isBusy() &&
+          comm.isWifiConnected()) {
         if (dueForDbLog) {
           lastDbLogMs = now;
         }
@@ -841,7 +851,9 @@ void loop() {
 
     case MODE_MAINTENANCE: {
       // Automatic protection & scheduled DB logging paused in MAINTENANCE
-      sensors.update();
+      if (!comm.isBusy()) {
+        sensors.update();
+      }
       break;
     }
 

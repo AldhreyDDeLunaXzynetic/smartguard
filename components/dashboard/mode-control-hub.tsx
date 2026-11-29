@@ -4,6 +4,7 @@ import {
     useCallback,
     useEffect,
     useMemo,
+    useRef,
     useState,
 } from "react";
 
@@ -29,6 +30,7 @@ import {
     ShieldCheck,
     Sliders,
     Sun,
+    Trash2,
     Volume2,
     VolumeX,
     Wrench,
@@ -40,6 +42,7 @@ import {
     evaluateRecommendations,
     type OperatingMode,
 } from "@/lib/recommendations";
+import { createClient } from "@/lib/supabase/client";
 
 export type OperationsDeviceState = {
     operating_mode: OperatingMode;
@@ -132,6 +135,14 @@ type CommandItem = {
     } | null;
 };
 
+export type SensorCheckSnapshot = {
+    ts: string;
+    voltage_v?: number;
+    current_a?: number;
+    power_w?: number;
+    temp_c?: number;
+};
+
 type ModeControlHubProps = {
     deviceId: string;
     deviceCode: string;
@@ -145,6 +156,7 @@ type ModeControlHubProps = {
     liveSafetyState: string;
     nowMs: number;
     onHardwareStateChanged?: () => void;
+    onSensorCheckSnapshot?: (snapshot: SensorCheckSnapshot | null) => void;
 };
 
 export default function ModeControlHub({
@@ -160,7 +172,13 @@ export default function ModeControlHub({
     liveSafetyState,
     nowMs,
     onHardwareStateChanged,
+    onSensorCheckSnapshot,
 }: ModeControlHubProps) {
+    const supabase = useMemo(() => createClient(), []);
+    const lastHwModeRef = useRef<OperatingMode | null>(null);
+    const lastHwLedRef = useRef<string | null>(null);
+    const pendingNoticeCmdRef = useRef<{ id?: string; command: string } | null>(null);
+
     const [activeTab, setActiveTab] = useState<OperatingMode>("AUTO");
     const [userSelectedTab, setUserSelectedTab] = useState(false);
 
@@ -190,6 +208,7 @@ export default function ModeControlHub({
 
     const [loadingOps, setLoadingOps] = useState(false);
     const [sendingCommand, setSendingCommand] = useState<string | null>(null);
+    const [deletingCommandId, setDeletingCommandId] = useState<string | null>(null);
     const [syncingDb, setSyncingDb] = useState(false);
     const [notice, setNotice] = useState<{
         tone: "info" | "success" | "error";
@@ -219,17 +238,33 @@ export default function ModeControlHub({
             }
             if (data.deviceState) {
                 const mode = normalizeMode(data.deviceState.operating_mode);
+                const nextLed = String(data.deviceState.led_state ?? "GREEN").toUpperCase();
+                const hwModeChanged =
+                    lastHwModeRef.current !== null && lastHwModeRef.current !== mode;
+                const hwLedChanged =
+                    lastHwLedRef.current !== null && lastHwLedRef.current !== nextLed;
+                lastHwModeRef.current = mode;
+                lastHwLedRef.current = nextLed;
+
                 setDeviceState({
                     ...data.deviceState,
                     operating_mode: mode,
+                    led_state: nextLed,
                 });
                 setLedBrightnessDraft(
                     typeof data.deviceState.led_brightness === "number"
                         ? data.deviceState.led_brightness
                         : 100,
                 );
-                if (!userSelectedTab) {
+                // Always follow real hardware mode transitions (e.g. SW1 physical press)
+                if (!userSelectedTab || hwModeChanged) {
                     setActiveTab(mode);
+                    if (hwModeChanged) {
+                        setUserSelectedTab(false);
+                    }
+                }
+                if (hwModeChanged || hwLedChanged) {
+                    onHardwareStateChanged?.();
                 }
             }
             if (Array.isArray(data.telemetryLogs)) {
@@ -238,9 +273,42 @@ export default function ModeControlHub({
             if (Array.isArray(data.sleepLogs)) {
                 setSleepLogs(data.sleepLogs);
             }
-            setLatestSensorCheck(data.latestSensorCheck ?? null);
+            const checkCmd = (data.latestSensorCheck ?? null) as CommandItem | null;
+            setLatestSensorCheck(checkCmd);
+            if (onSensorCheckSnapshot) {
+                const snap = checkCmd?.ack_payload?.sensorSnapshot;
+                const snapTs = checkCmd?.executed_at ?? checkCmd?.created_at;
+                if (snap && snapTs) {
+                    onSensorCheckSnapshot({
+                        ts: snapTs,
+                        voltage_v: snap.voltage_v,
+                        current_a: snap.current_a,
+                        power_w: snap.power_w,
+                        temp_c: snap.temp_c,
+                    });
+                } else {
+                    onSensorCheckSnapshot(null);
+                }
+            }
             if (Array.isArray(data.recentCommands)) {
-                setRecentCommands(data.recentCommands);
+                const cmds = data.recentCommands as CommandItem[];
+                setRecentCommands(cmds);
+                const tracked = pendingNoticeCmdRef.current;
+                if (tracked) {
+                    const match = cmds.find((c) =>
+                        tracked.id ? c.id === tracked.id : c.command === tracked.command,
+                    );
+                    if (match && (match.status === "ACKNOWLEDGED" || match.status === "REJECTED")) {
+                        pendingNoticeCmdRef.current = null;
+                        setNotice({
+                            tone: match.status === "ACKNOWLEDGED" ? "success" : "error",
+                            text:
+                                match.status === "ACKNOWLEDGED"
+                                    ? `Hardware acknowledged ${match.command}${match.hardware_message ? ` — ${match.hardware_message}` : "."}`
+                                    : `Hardware rejected ${match.command}${match.hardware_message ? ` — ${match.hardware_message}` : "."}`,
+                        });
+                    }
+                }
             }
             if (data.syncStatus) {
                 setSyncStatus(data.syncStatus);
@@ -250,7 +318,7 @@ export default function ModeControlHub({
         } finally {
             setLoadingOps(false);
         }
-    }, [deviceId, userSelectedTab]);
+    }, [deviceId, userSelectedTab, onSensorCheckSnapshot, onHardwareStateChanged]);
 
     const [prevDeviceId, setPrevDeviceId] = useState(deviceId);
     if (prevDeviceId !== deviceId) {
@@ -259,12 +327,98 @@ export default function ModeControlHub({
     }
 
     useEffect(() => {
+        lastHwModeRef.current = null;
+        lastHwLedRef.current = null;
+    }, [deviceId]);
+
+    // Instant live sync for hardware LED, Relay, Buzzer & Operating Mode changes (no refresh needed!)
+    useEffect(() => {
+        if (!deviceId) return;
+        const channel = supabase
+            .channel(`mode-hub-device-${deviceId}`)
+            .on(
+                "postgres_changes",
+                {
+                    event: "UPDATE",
+                    schema: "public",
+                    table: "devices",
+                    filter: `id=eq.${deviceId}`,
+                },
+                (payload) => {
+                    const row = payload.new as Record<string, unknown> | undefined;
+                    if (!row) return;
+                    const mode = normalizeMode(row.operating_mode);
+                    const nextLed = String(row.led_state ?? "GREEN").toUpperCase();
+                    const hwModeChanged =
+                        lastHwModeRef.current !== null && lastHwModeRef.current !== mode;
+                    lastHwModeRef.current = mode;
+                    lastHwLedRef.current = nextLed;
+
+                    setDeviceState((prev) => ({
+                        ...prev,
+                        operating_mode: mode,
+                        mode_changed_at:
+                            typeof row.mode_changed_at === "string"
+                                ? row.mode_changed_at
+                                : prev.mode_changed_at,
+                        is_sleeping:
+                            typeof row.is_sleeping === "boolean"
+                                ? row.is_sleeping
+                                : mode === "SLEEP",
+                        sleep_state_changed_at:
+                            typeof row.sleep_state_changed_at === "string"
+                                ? row.sleep_state_changed_at
+                                : prev.sleep_state_changed_at,
+                        relay_on:
+                            typeof row.relay_on === "boolean" ? row.relay_on : prev.relay_on,
+                        buzzer_on:
+                            typeof row.buzzer_on === "boolean"
+                                ? row.buzzer_on
+                                : prev.buzzer_on,
+                        led_state: nextLed,
+                        led_brightness:
+                            typeof row.led_brightness === "number"
+                                ? row.led_brightness
+                                : prev.led_brightness,
+                        sensors_powered:
+                            typeof row.sensors_powered === "boolean"
+                                ? row.sensors_powered
+                                : mode !== "SLEEP",
+                        safety_state:
+                            typeof row.safety_state === "string"
+                                ? row.safety_state
+                                : prev.safety_state,
+                        trip_reason:
+                            typeof row.trip_reason === "string" || row.trip_reason === null
+                                ? (row.trip_reason as string | null)
+                                : prev.trip_reason,
+                        last_seen:
+                            typeof row.last_seen === "string"
+                                ? row.last_seen
+                                : prev.last_seen,
+                    }));
+
+                    if (hwModeChanged) {
+                        setActiveTab(mode);
+                        setUserSelectedTab(false);
+                    }
+                    onHardwareStateChanged?.();
+                },
+            )
+            .subscribe();
+
+        return () => {
+            void supabase.removeChannel(channel);
+        };
+    }, [deviceId, supabase, onHardwareStateChanged]);
+
+    useEffect(() => {
         const initTimer = window.setTimeout(() => {
             void loadOperations();
         }, 0);
         const timer = window.setInterval(() => {
             void loadOperations();
-        }, 6000);
+        }, 2000);
         return () => {
             window.clearTimeout(initTimer);
             window.clearInterval(timer);
@@ -369,8 +523,12 @@ export default function ModeControlHub({
             if (!res.ok) {
                 throw new Error(data.error || "Failed to queue command.");
             }
+            pendingNoticeCmdRef.current = {
+                id: typeof data.command?.id === "string" ? data.command.id : undefined,
+                command,
+            };
             setNotice({
-                tone: "success",
+                tone: "info",
                 text: data.message || `${command} queued for hardware acknowledgement.`,
             });
             await loadOperations();
@@ -387,6 +545,60 @@ export default function ModeControlHub({
             setSendingCommand(null);
         }
     }
+
+    async function deletePendingCommand(commandId?: string) {
+        if (!isOwner) {
+            setNotice({
+                tone: "error",
+                text: "Only a device Owner can delete pending commands.",
+            });
+            return;
+        }
+
+        const key = commandId ?? "ALL";
+        setDeletingCommandId(key);
+        try {
+            const res = await fetch("/api/commands", {
+                method: "DELETE",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                    deviceId,
+                    ...(commandId ? { commandId } : {}),
+                }),
+            });
+            const data = await res.json();
+            if (!res.ok) {
+                throw new Error(data.error || "Failed to delete pending command.");
+            }
+            if (
+                !commandId ||
+                pendingNoticeCmdRef.current?.id === commandId
+            ) {
+                pendingNoticeCmdRef.current = null;
+            }
+            setNotice({
+                tone: "success",
+                text: data.message || "Pending command deleted.",
+            });
+            await loadOperations();
+            onHardwareStateChanged?.();
+        } catch (err) {
+            setNotice({
+                tone: "error",
+                text:
+                    err instanceof Error
+                        ? err.message
+                        : "Unable to delete pending command.",
+            });
+        } finally {
+            setDeletingCommandId(null);
+        }
+    }
+
+    const pendingCommands = useMemo(
+        () => recentCommands.filter((c) => c.status === "PENDING"),
+        [recentCommands],
+    );
 
     const recommendationsEval = useMemo(
         () =>
@@ -776,6 +988,63 @@ export default function ModeControlHub({
                     >
                         Dismiss
                     </button>
+                </div>
+            ) : null}
+
+            {pendingCommands.length > 0 ? (
+                <div className="rounded-[12px] border border-[#F5D799] bg-[#FFFBEB] px-4 py-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-2 text-[12px] font-semibold text-[#92400E]">
+                            <Clock3 className="size-4 shrink-0" />
+                            <span>
+                                Pending Commands Queue ({pendingCommands.length})
+                            </span>
+                        </div>
+                        {isOwner ? (
+                            <button
+                                type="button"
+                                disabled={deletingCommandId !== null}
+                                onClick={() => void deletePendingCommand()}
+                                className="inline-flex h-7 items-center gap-1 rounded-[7px] border border-[#F1CCCC] bg-white px-2.5 text-[10px] font-semibold text-[#A12A2A] transition hover:bg-[#FFF1F1] disabled:opacity-50"
+                            >
+                                <Trash2 className="size-3" />
+                                {deletingCommandId === "ALL"
+                                    ? "Clearing..."
+                                    : "Delete All Pending"}
+                            </button>
+                        ) : null}
+                    </div>
+                    <div className="mt-2.5 flex flex-wrap gap-2">
+                        {pendingCommands.map((cmd) => (
+                            <div
+                                key={cmd.id}
+                                className="inline-flex items-center gap-2 rounded-[8px] border border-[#F3DFB1] bg-white px-2.5 py-1.5 text-[11px]"
+                            >
+                                <span className="font-mono font-semibold text-[#17211D]">
+                                    {cmd.command}
+                                </span>
+                                <span className="text-[10px] text-[#82938C]">
+                                    {formatShortDateTime(cmd.created_at)}
+                                </span>
+                                {isOwner ? (
+                                    <button
+                                        type="button"
+                                        title={`Delete pending ${cmd.command}`}
+                                        disabled={deletingCommandId !== null}
+                                        onClick={() =>
+                                            void deletePendingCommand(cmd.id)
+                                        }
+                                        className="inline-flex items-center gap-1 rounded-[6px] bg-[#FFF1F1] px-2 py-0.5 text-[10px] font-semibold text-[#A12A2A] transition hover:bg-[#FEE2E2] disabled:opacity-50"
+                                    >
+                                        <Trash2 className="size-3" />
+                                        {deletingCommandId === cmd.id
+                                            ? "..."
+                                            : "Delete"}
+                                    </button>
+                                ) : null}
+                            </div>
+                        ))}
+                    </div>
                 </div>
             ) : null}
 
@@ -1173,23 +1442,32 @@ export default function ModeControlHub({
                                     <div className="mt-3 flex flex-wrap gap-1.5">
                                         {(
                                             [
-                                                ["TEST_LED_RED", "Red", "bg-[#DC2626] text-white"],
-                                                ["TEST_LED_GREEN", "Green", "bg-[#059669] text-white"],
-                                                ["TEST_LED_BLUE", "Blue", "bg-[#2563EB] text-white"],
-                                                ["TEST_LED_YELLOW", "Yellow", "bg-[#D97706] text-white"],
-                                                ["TEST_LED_OFF", "OFF", "bg-[#33413C] text-white"],
+                                                ["TEST_LED_RED", "RED", "Red", "bg-[#DC2626] text-white"],
+                                                ["TEST_LED_GREEN", "GREEN", "Green", "bg-[#059669] text-white"],
+                                                ["TEST_LED_BLUE", "BLUE", "Blue", "bg-[#2563EB] text-white"],
+                                                ["TEST_LED_YELLOW", "YELLOW", "Yellow", "bg-[#D97706] text-white"],
+                                                ["TEST_LED_OFF", "OFF", "OFF", "bg-[#33413C] text-white"],
                                             ] as const
-                                        ).map(([cmd, label, cls]) => (
-                                            <button
-                                                key={cmd}
-                                                type="button"
-                                                disabled={!isOwner || sendingCommand !== null}
-                                                onClick={() => void sendHardwareCommand(cmd)}
-                                                className={`h-8 rounded-[7px] px-3 text-[11px] font-semibold transition hover:opacity-90 disabled:opacity-50 ${cls}`}
-                                            >
-                                                {label}
-                                            </button>
-                                        ))}
+                                        ).map(([cmd, colorKey, label, cls]) => {
+                                            const isLit =
+                                                deviceState.led_state.toUpperCase() === colorKey;
+                                            return (
+                                                <button
+                                                    key={cmd}
+                                                    type="button"
+                                                    disabled={!isOwner || sendingCommand !== null}
+                                                    onClick={() => void sendHardwareCommand(cmd)}
+                                                    className={`h-8 rounded-[7px] px-3 text-[11px] font-semibold transition hover:opacity-90 disabled:opacity-50 ${cls} ${
+                                                        isLit
+                                                            ? "ring-2 ring-[#17211D] ring-offset-2"
+                                                            : "opacity-80"
+                                                    }`}
+                                                >
+                                                    {label}
+                                                    {isLit ? " ●" : ""}
+                                                </button>
+                                            );
+                                        })}
                                     </div>
 
                                     <div className="mt-3 flex flex-wrap items-center gap-3 rounded-[9px] bg-[#F7F9F8] p-3">
@@ -1234,10 +1512,21 @@ export default function ModeControlHub({
                     {/* Recent Maintenance Commands Log */}
                     {recentCommands.length > 0 ? (
                         <div className="overflow-hidden rounded-[16px] border border-[#D9E1DE] bg-white">
-                            <div className="border-b border-[#E6ECE9] px-5 py-3.5">
+                            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#E6ECE9] px-5 py-3.5">
                                 <h3 className="text-[13px] font-semibold text-[#17211D]">
                                     Recent Command & Hardware Test Acknowledgements
                                 </h3>
+                                {isOwner && pendingCommands.length > 0 ? (
+                                    <button
+                                        type="button"
+                                        disabled={deletingCommandId !== null}
+                                        onClick={() => void deletePendingCommand()}
+                                        className="inline-flex h-7 items-center gap-1 rounded-[7px] border border-[#F1CCCC] bg-[#FFF6F6] px-2.5 text-[10px] font-semibold text-[#A12A2A] hover:bg-[#FEE2E2] disabled:opacity-50"
+                                    >
+                                        <Trash2 className="size-3" />
+                                        Clear Pending ({pendingCommands.length})
+                                    </button>
+                                ) : null}
                             </div>
                             <div className="divide-y divide-[#EDF1EF]">
                                 {recentCommands.slice(0, 6).map((cmd) => (
@@ -1275,6 +1564,21 @@ export default function ModeControlHub({
                                             >
                                                 {cmd.status}
                                             </span>
+                                            {isOwner && cmd.status === "PENDING" ? (
+                                                <button
+                                                    type="button"
+                                                    disabled={deletingCommandId !== null}
+                                                    onClick={() =>
+                                                        void deletePendingCommand(cmd.id)
+                                                    }
+                                                    className="inline-flex h-6 items-center gap-1 rounded-[6px] border border-[#F1CCCC] bg-[#FFF6F6] px-2 text-[10px] font-semibold text-[#A12A2A] hover:bg-[#FEE2E2] disabled:opacity-50"
+                                                >
+                                                    <Trash2 className="size-3" />
+                                                    {deletingCommandId === cmd.id
+                                                        ? "..."
+                                                        : "Delete"}
+                                                </button>
+                                            ) : null}
                                         </div>
                                     </div>
                                 ))}
@@ -1323,9 +1627,44 @@ export default function ModeControlHub({
 
                                 <p className="mt-1.5 text-[12px] leading-5 text-[#66736E]">
                                     {deviceState.is_sleeping
-                                        ? "Live sensor telemetry is paused while the controller is in low-power sleep. Click Wake Controller to trigger an instant hardware interrupt wake and resume AUTO mode."
-                                        : "Place the device controller into deep power-down sleep to minimize standby consumption. The Wi-Fi module remains awake to receive your remote Wake command."}
+                                        ? "Relay stays ON while the controller sleeps in low-power Power-Down mode. Every 3 minutes it briefly wakes to sample Voltage, Current, Power, and Temperature, updates the dashboard automatically, and returns to sleep."
+                                        : "Place the controller into deep Power-Down sleep while keeping the outlet relay ON. The controller wakes every 3 minutes to publish a fresh sensor reading, or immediately on physical button press."}
                                 </p>
+
+                                <div className="mt-4 grid gap-3 sm:grid-cols-4">
+                                    <div className="rounded-[10px] border border-[#E0E7E4] bg-[#F9FBFA] p-3">
+                                        <p className="text-[10px] font-semibold uppercase tracking-[0.07em] text-[#82938C]">
+                                            Last 3-Min Voltage
+                                        </p>
+                                        <p className="mt-1 font-mono text-[13px] font-semibold text-[#17211D]">
+                                            {liveVoltage !== null ? `${liveVoltage.toFixed(1)} V` : "—"}
+                                        </p>
+                                    </div>
+                                    <div className="rounded-[10px] border border-[#E0E7E4] bg-[#F9FBFA] p-3">
+                                        <p className="text-[10px] font-semibold uppercase tracking-[0.07em] text-[#82938C]">
+                                            Last 3-Min Current
+                                        </p>
+                                        <p className="mt-1 font-mono text-[13px] font-semibold text-[#17211D]">
+                                            {liveCurrent !== null ? `${liveCurrent.toFixed(3)} A` : "—"}
+                                        </p>
+                                    </div>
+                                    <div className="rounded-[10px] border border-[#E0E7E4] bg-[#F9FBFA] p-3">
+                                        <p className="text-[10px] font-semibold uppercase tracking-[0.07em] text-[#82938C]">
+                                            Last 3-Min Power
+                                        </p>
+                                        <p className="mt-1 font-mono text-[13px] font-semibold text-[#17211D]">
+                                            {livePower !== null ? `${livePower.toFixed(1)} W` : "—"}
+                                        </p>
+                                    </div>
+                                    <div className="rounded-[10px] border border-[#E0E7E4] bg-[#F9FBFA] p-3">
+                                        <p className="text-[10px] font-semibold uppercase tracking-[0.07em] text-[#82938C]">
+                                            Last 3-Min Temp
+                                        </p>
+                                        <p className="mt-1 font-mono text-[13px] font-semibold text-[#17211D]">
+                                            {liveTemp !== null ? `${liveTemp.toFixed(1)} °C` : "—"}
+                                        </p>
+                                    </div>
+                                </div>
 
                                 <div className="mt-4 grid gap-3 sm:grid-cols-3">
                                     <div className="rounded-[10px] border border-[#E0E7E4] bg-[#F9FBFA] p-3">
@@ -1439,7 +1778,12 @@ export default function ModeControlHub({
                                             </td>
                                         </tr>
                                     ) : (
-                                        sleepLogs.map((log) => (
+                                        sleepLogs.map((log) => {
+                                            const isActiveRow =
+                                                deviceState.is_sleeping &&
+                                                log.status === "SLEEPING" &&
+                                                log.id === activeSleepSession?.id;
+                                            return (
                                             <tr key={log.id} className="hover:bg-[#F9FBFA]">
                                                 <td className="px-5 py-3 font-mono text-[11px]">
                                                     {formatShortDateTime(log.started_at)}
@@ -1447,12 +1791,14 @@ export default function ModeControlHub({
                                                 <td className="px-4 py-3 font-mono text-[11px]">
                                                     {log.woke_at
                                                         ? formatShortDateTime(log.woke_at)
-                                                        : "Still sleeping..."}
+                                                        : isActiveRow
+                                                            ? "Still sleeping..."
+                                                            : "—"}
                                                 </td>
                                                 <td className="px-4 py-3 font-semibold">
                                                     {typeof log.duration_s === "number"
                                                         ? formatDuration(log.duration_s)
-                                                        : log.status === "SLEEPING"
+                                                        : isActiveRow
                                                             ? liveSleepElapsedLabel
                                                             : "—"}
                                                 </td>
@@ -1465,12 +1811,12 @@ export default function ModeControlHub({
                                                 <td className="px-4 py-3">
                                                     <span
                                                         className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${
-                                                            log.status === "SLEEPING"
+                                                            isActiveRow
                                                                 ? "bg-[#EEF2FF] text-[#3730A3]"
                                                                 : "bg-[#ECFDF7] text-[#007A58]"
                                                         }`}
                                                     >
-                                                        {log.status}
+                                                        {isActiveRow ? "SLEEPING" : "COMPLETED"}
                                                     </span>
                                                 </td>
                                                 <td className="px-4 py-3">
@@ -1487,7 +1833,8 @@ export default function ModeControlHub({
                                                     </span>
                                                 </td>
                                             </tr>
-                                        ))
+                                            );
+                                        })
                                     )}
                                 </tbody>
                             </table>
@@ -1533,15 +1880,16 @@ function OutputStatusPill({
     tone?: "amber" | "neutral";
     ledColor?: string;
 }) {
-    const dotColor = ledColor
-        ? ledColor === "RED"
-            ? "bg-[#EF4444]"
-            : ledColor === "YELLOW"
-                ? "bg-[#F59E0B]"
-                : ledColor === "BLUE"
-                    ? "bg-[#3B82F6]"
-                    : ledColor === "GREEN"
-                        ? "bg-[#10B981]"
+    const normalizedLed = ledColor ? ledColor.toUpperCase() : undefined;
+    const dotColor = normalizedLed
+        ? normalizedLed === "RED"
+            ? "bg-[#EF4444] shadow-[0_0_8px_rgba(239,68,68,0.85)]"
+            : normalizedLed === "YELLOW"
+                ? "bg-[#F59E0B] shadow-[0_0_8px_rgba(245,158,11,0.9)]"
+                : normalizedLed === "BLUE"
+                    ? "bg-[#3B82F6] shadow-[0_0_8px_rgba(59,130,246,0.85)]"
+                    : normalizedLed === "GREEN"
+                        ? "bg-[#10B981] shadow-[0_0_8px_rgba(16,185,129,0.85)]"
                         : "bg-[#9CA3AF]"
         : tone === "amber"
             ? "bg-[#F59E0B]"
@@ -1549,9 +1897,37 @@ function OutputStatusPill({
                 ? "bg-[#10B981]"
                 : "bg-[#9CA3AF]";
 
+    const iconBoxClass = normalizedLed
+        ? normalizedLed === "RED"
+            ? "bg-[#FEE2E2] text-[#DC2626]"
+            : normalizedLed === "YELLOW"
+                ? "bg-[#FEF3C7] text-[#D97706]"
+                : normalizedLed === "BLUE"
+                    ? "bg-[#DBEAFE] text-[#2563EB]"
+                    : normalizedLed === "GREEN"
+                        ? "bg-[#ECFDF7] text-[#059669]"
+                        : "bg-[#F1F5F9] text-[#64748B]"
+        : tone === "amber"
+            ? "bg-[#FEF3C7] text-[#D97706]"
+            : active
+                ? "bg-[#ECFDF7] text-[#007A58]"
+                : "bg-[#F1F5F9] text-[#64748B]";
+
+    const cardBorderClass = normalizedLed
+        ? normalizedLed === "RED"
+            ? "border-[#FCA5A5] bg-[#FFFBFB]"
+            : normalizedLed === "YELLOW"
+                ? "border-[#FCD34D] bg-[#FFFDF2]"
+                : normalizedLed === "BLUE"
+                    ? "border-[#93C5FD] bg-[#F8FBFF]"
+                    : normalizedLed === "GREEN"
+                        ? "border-[#A7E4CF] bg-white"
+                        : "border-[#E0E7E4] bg-[#F9FBFA]"
+        : "border-[#E0E7E4] bg-white";
+
     return (
-        <div className="flex items-center gap-3 rounded-[10px] border border-[#E0E7E4] bg-white px-3.5 py-2.5">
-            <div className="flex size-8 shrink-0 items-center justify-center rounded-[8px] bg-[#ECFDF7] text-[#007A58]">
+        <div className={`flex items-center gap-3 rounded-[10px] border px-3.5 py-2.5 transition-colors ${cardBorderClass}`}>
+            <div className={`flex size-8 shrink-0 items-center justify-center rounded-[8px] transition-colors ${iconBoxClass}`}>
                 {icon}
             </div>
             <div className="min-w-0">
@@ -1559,7 +1935,7 @@ function OutputStatusPill({
                     {label}
                 </p>
                 <div className="mt-0.5 flex items-center gap-1.5">
-                    <span className={`size-2 shrink-0 rounded-full ${dotColor}`} />
+                    <span className={`size-2.5 shrink-0 rounded-full transition-all ${dotColor}`} />
                     <p className="truncate text-[11px] font-semibold text-[#17211D]">
                         {value}
                     </p>
@@ -1639,7 +2015,7 @@ function SensorLogTableCard({
                         </span>
                         {sleepNotice ? (
                             <span className="rounded-full bg-[#EEF2FF] px-2.5 py-0.5 text-[10px] font-semibold text-[#3730A3]">
-                                Paused while asleep
+                                Relay ON · 3-min Wake Logging
                             </span>
                         ) : null}
                     </div>

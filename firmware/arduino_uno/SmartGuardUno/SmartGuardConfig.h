@@ -90,11 +90,19 @@
 #define PIN_PWR_ZMPT       12   // Powers J5 ZMPT101B VCC
 #define PIN_PWR_ACS        A2   // Powers J1 ACS712 VCC (avoids Uno D13 LED/boot blink)
 
-// ESP-01 SoftwareSerial UART (Schematic JP6.12 & JP6.11)
-#define PIN_ESP_RX         10   // Uno RX <- ESP-01 UTXD ("ESP_TX")
-#define PIN_ESP_TX         11   // Uno TX -> R9(1K)/R10(2K) -> ESP-01 URXD ("ESP-RX")
+// ESP-01 SoftwareSerial UART (AT Firmware @ 9600 baud)
+// Set UNO_ESP_ON_D2_D3 to 1 if testing Uno with SoftwareSerial esp(2, 3)
+// Set to 0 (default) for full SmartGuard circuit (D10=RX, D11=TX)
+#define UNO_ESP_ON_D2_D3   0
+#if UNO_ESP_ON_D2_D3 == 1
+  #define PIN_ESP_RX       2    // Uno D2 <- ESP-01 TX
+  #define PIN_ESP_TX       3    // Uno D3 -> 1K/2K divider -> ESP-01 RX
+#else
+  #define PIN_ESP_RX       10   // Uno RX <- ESP-01 UTXD ("ESP_TX")
+  #define PIN_ESP_TX       11   // Uno TX -> R9(1K)/R10(2K) -> ESP-01 URXD ("ESP-RX")
+#endif
 
-#define ESP_UART_BAUD      9600 // Reliable baud rate for 16 MHz SoftwareSerial
+#define ESP_UART_BAUD      9600 // Matches AT+UART_DEF=9600,8,1,0,0
 
 /* ============================================================================
  * OPERATING MODES & SAFETY STATE ENUMS

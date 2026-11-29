@@ -7,12 +7,26 @@
 
 /*
  * ============================================================================
- * SmartGuardComm — Standalone OOP Communication Protocol Library
+ * SmartGuardComm — Standalone OOP ESP-01 AT-Command HTTP/Wi-Fi Library
  *
- * Framed, XOR-checksummed ASCII UART protocol between ATmega328P and ESP-01.
- * Uses AVR Flash PROGMEM (PSTR / snprintf_P) for low SRAM footprint.
+ * Drives an ESP-01 (ESP8266) running factory AT firmware at 9600 baud
+ * (AT+UART_DEF=9600,8,1,0,0) directly from the Arduino over SoftwareSerial:
+ *   - 100% Non-Blocking millis() state machine (zero delay() calls!)
+ *   - Connects to 2.4 GHz Wi-Fi via AT+CWMODE=1 / AT+CIPMUX=0 / AT+CWJAP
+ *   - Sends HTTP/1.0 telemetry, command ACKs, sensor checks, and sleep events
+ *     to http://smartguard.xzynetic.engineer:80 with Bearer authentication
+ *   - Polls /api/device/<code >/pending-command automatically for web controls
+ *   - Stores all static strings in AVR Flash PROGMEM for minimal SRAM footprint
  * ============================================================================
  */
+
+// --- Wi-Fi & SmartGuard Server Credentials (Stored in Flash PROGMEM) ---
+#define SG_WIFI_SSID      "GlobeAtHome_797c0_2.4"
+#define SG_WIFI_PASS      "a7ejKHfg"
+#define SG_SERVER_HOST    "smartguard.xzynetic.engineer"
+#define SG_SERVER_PORT    80
+#define SG_DEVICE_CODE    "SG-458357"
+#define SG_DEVICE_TOKEN   "sgd_e436bd429a15a75935b378a73cfd9e730a3dbb496deaefac30e830637209c51e"
 
 #ifndef SMARTGUARD_ENUMS_DEFINED
 #define SMARTGUARD_ENUMS_DEFINED
@@ -62,20 +76,25 @@ class SmartGuardComm {
 public:
   SmartGuardComm(uint8_t rxPin, uint8_t txPin);
 
-  void begin(uint32_t baud = 9600);
+  void begin(uint32_t baud = 9600, Stream* debugSerial = NULL);
   void poll();
+
+  // True while an AT/HTTP transfer is actively using SoftwareSerial
+  // (caller can briefly pause 1-Wire sensor reads to prevent RX bit jitter)
+  bool isBusy() const;
+  bool isEspResponding() const;
+  bool isWifiConnected() const;
+  bool isCloudOnline() const;
+  void triggerCommandPoll() { _lastPollCmdMs = 0; }
 
   bool hasCommand() const;
   bool readCommand(IncomingCommand& outCmd);
-
-  bool hasConfigUpdate() const;
-  bool readConfigUpdate(IncomingConfig& outCfg);
 
   bool hasNetworkUpdate() const;
   bool readNetworkStatus(NetworkStatus& outNet);
   const NetworkStatus& getNetworkStatus() const;
 
-  void sendTelemetry(
+  bool sendTelemetry(
     const SensorReadings& readings,
     bool relayOn,
     bool buzzerOn,
@@ -111,8 +130,16 @@ public:
     SafetyState safety
   );
 
-  void sendSleepEvent(bool enteringSleep, const char* source);
-  void sendModeEvent(SystemMode mode, const char* source);
+  bool sendSleepEvent(bool enteringSleep, bool relayOn, const char* source);
+  bool sendModeEvent(
+    SystemMode mode,
+    bool relayOn,
+    bool buzzerOn,
+    LedColor ledColor,
+    uint8_t ledBrightness,
+    SafetyState safety,
+    const char* source
+  );
 
   static const char* modeToFlash(SystemMode mode);
   static const char* safetyToFlash(SafetyState safety);
@@ -123,25 +150,91 @@ public:
   static const __FlashStringHelper* ledToStr(LedColor color);
 
 private:
-  SoftwareSerial _serial;
+  enum AtState : uint8_t {
+    AT_BOOT_SETTLE = 0,
+    AT_SEND_AT,
+    AT_WAIT_AT,
+    AT_SEND_ATE0,
+    AT_WAIT_ATE0,
+    AT_SEND_CWMODE,
+    AT_WAIT_CWMODE,
+    AT_SEND_CIPMUX,
+    AT_WAIT_CIPMUX,
+    AT_SEND_CWJAP_Q,
+    AT_WAIT_CWJAP_Q,
+    AT_SEND_CWJAP,
+    AT_WAIT_CWJAP,
+    AT_RETRY_WAIT,
+    AT_IDLE,
+    AT_TCP_START,
+    AT_WAIT_TCP_START,
+    AT_TCP_SEND_LEN,
+    AT_WAIT_SEND_PROMPT,
+    AT_WAIT_HTTP_RESP,
+    AT_TCP_CLOSE,
+    AT_WAIT_TCP_CLOSE
+  };
 
-  static const uint8_t RX_BUF_SIZE = 96;
-  char    _rxBuf[RX_BUF_SIZE];
-  uint8_t _rxPos;
-  bool    _inFrame;
+  enum HttpEndpoint : uint8_t {
+    EP_NONE = 0,
+    EP_POLL_CMD,
+    EP_TELEMETRY,
+    EP_CMD_ACK,
+    EP_SLEEP_EVENT
+  };
+
+  SoftwareSerial _serial;
+  Stream*        _dbg;
+
+  static const uint16_t RX_BUF_SIZE  = 144;
+  static const uint16_t JSON_BUF_MAX = 128;
+  static const uint16_t TX_BODY_MAX  = 340;
+
+  char     _rxBuf[RX_BUF_SIZE];
+  uint16_t _rxPos;
+
+  char     _jsonBuf[JSON_BUF_MAX];
+  uint8_t  _jsonPos;
+  bool     _inHttpBody;
+
+  char         _txBody[TX_BODY_MAX];
+  uint16_t     _txBodyLen;
+  HttpEndpoint _activeEndpoint;
+  bool         _activeIsPost;
+
+  AtState  _state;
+  uint32_t _stateEnterMs;
+  uint32_t _lastRxByteMs;
+  uint32_t _lastPollCmdMs;
+  uint32_t _retryWaitMs;
+
+  bool     _espAtAlive;
+  bool     _cwjapMatched;
+  bool     _sawClosed;
+  int16_t  _httpCode;
+  uint8_t  _consecFails;
+  uint8_t  _txRetries;
 
   bool            _cmdReady;
   IncomingCommand _pendingCmd;
-
-  bool           _cfgReady;
-  IncomingConfig _pendingCfg;
+  char            _lastCmdId[40];
+  uint32_t        _lastCmdHandledMs;
 
   bool           _netReady;
   NetworkStatus  _netStatus;
 
-  void    _processLine(char* line);
-  uint8_t _computeXor(const char* payload) const;
-  void    _sendFramed(const char* payload);
+  void _enterState(AtState next);
+  void _flushSerialRx();
+  void _processLine(char* line);
+  void _handleHttpResponseLine(const char* line);
+  void _parseCommandJson(const char* json);
+  bool _extractJsonField(const char* json, const char* keyPgm, char* out, size_t outSize);
+  void _startHttpTransaction(HttpEndpoint ep, bool isPost);
+  uint16_t _computeHttpRequestLen() const;
+  void _writeHttpRequest();
+  void _finishHttpTransaction(bool ok);
+  void _markNetworkChanged(bool wifiOk, bool cloudOk, int16_t httpCode);
+  const char* _endpointPathPgm(HttpEndpoint ep) const;
 };
 
 #endif // SMARTGUARD_COMM_H

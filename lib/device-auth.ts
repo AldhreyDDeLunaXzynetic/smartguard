@@ -36,6 +36,12 @@ export type DeviceAuthResult = {
     tokenHash: string;
 };
 
+const AUTH_CACHE_TTL_MS = 20_000;
+const deviceAuthCache = new Map<
+    string,
+    { device: AuthenticatedDevice; cachedAt: number }
+>();
+
 export async function authenticateDeviceRequest(
     request: Request,
     requestedDeviceCode: string,
@@ -71,6 +77,26 @@ export async function authenticateDeviceRequest(
             admin: null,
             device: offlineDevice,
             offline: true,
+            tokenHash,
+        };
+    }
+
+    // Fast path: reuse verified device credentials for 20 s to avoid 3 extra
+    // sequential Supabase round-trips on every ESP-01 poll/ACK/telemetry call!
+    const cacheKey = `${normalizedCode}:${tokenHash}`;
+    const cached = deviceAuthCache.get(cacheKey);
+    if (cached && Date.now() - cached.cachedAt < AUTH_CACHE_TTL_MS) {
+        const admin = createAdminClient();
+        const now = new Date().toISOString();
+        void admin
+            .from("devices")
+            .update({ last_seen: now, updated_at: now })
+            .eq("id", cached.device.id)
+            .then(() => undefined, () => undefined);
+        return {
+            admin,
+            device: cached.device,
+            offline: false,
             tokenHash,
         };
     }
@@ -163,9 +189,10 @@ export async function authenticateDeviceRequest(
 
         const authDevice = device as unknown as AuthenticatedDevice;
         const now = new Date().toISOString();
+        deviceAuthCache.set(cacheKey, { device: authDevice, cachedAt: Date.now() });
 
-        // Update network heartbeat & cache device credentials locally for offline failover
-        await Promise.all([
+        // Fire heartbeat & local credential cache in background so ESP-01 HTTP replies stay sub-second
+        void Promise.all([
             admin
                 .from("device_api_credentials")
                 .update({
@@ -198,7 +225,7 @@ export async function authenticateDeviceRequest(
                 log_interval_s: authDevice.log_interval_s ?? 180,
                 token_hash: tokenHash,
             }),
-        ]);
+        ]).catch(() => undefined);
 
         return {
             admin,

@@ -261,8 +261,8 @@ export async function POST(request: Request, context: RouteContext) {
             safetyState: latest.safety_state,
         });
 
-        // Always keep latest device snapshot fresh in local offline DB
-        await cacheDeviceAuthSnapshot({
+        // Keep latest device snapshot fresh in local offline DB asynchronously
+        void cacheDeviceAuthSnapshot({
             id: device.id,
             device_code: device.device_code,
             name: device.name,
@@ -281,7 +281,7 @@ export async function POST(request: Request, context: RouteContext) {
             safety_state: latest.safety_state,
             trip_reason: latest.trip_reason,
             last_seen: latest.ts,
-        });
+        }).catch(() => undefined);
 
         // OFFLINE PATH: save everything locally with synced = false
         if (offline || !admin) {
@@ -434,6 +434,34 @@ export async function POST(request: Request, context: RouteContext) {
                     .eq("id", device.id);
             }
 
+            // If device is reporting awake (AUTO/MAINTENANCE), auto-close any orphaned SLEEPING logs
+            if (latest.operating_mode !== "SLEEP") {
+                const { data: openSleepRows } = await admin
+                    .from("sleep_logs")
+                    .select("id, started_at")
+                    .eq("device_id", device.id)
+                    .eq("status", "SLEEPING");
+
+                if (Array.isArray(openSleepRows) && openSleepRows.length > 0) {
+                    const nowMs = new Date(nowIso).getTime();
+                    for (const row of openSleepRows) {
+                        const dur = Math.max(
+                            1,
+                            Math.round((nowMs - new Date(row.started_at).getTime()) / 1000),
+                        );
+                        await admin
+                            .from("sleep_logs")
+                            .update({
+                                woke_at: nowIso,
+                                duration_s: dur,
+                                wake_source: "HARDWARE",
+                                status: "COMPLETED",
+                            })
+                            .eq("id", row.id);
+                    }
+                }
+            }
+
             // Record alerts in AUTO mode if thresholds breached (avoid flooding same alert within 60s)
             if (
                 !isModeOnlyHeartbeat &&
@@ -466,43 +494,38 @@ export async function POST(request: Request, context: RouteContext) {
                 }
             }
 
-            // Mirror scheduled/latest telemetry to local DB as synced = true
-            for (const row of sensorRows) {
-                await saveTelemetryOffline({
-                    device_id: device.id,
-                    device_code: device.device_code,
-                    ts: row.ts,
-                    voltage_v: row.voltage_v,
-                    current_a: row.current_a,
-                    temp_c: row.temp_c,
-                    power_w: row.power_w,
-                    energy_wh: row.energy_wh,
-                    relay_on: row.relay_on,
-                    buzzer_on: row.buzzer_on,
-                    led_state: row.led_state,
-                    operating_mode: row.operating_mode,
-                    safety_state: row.safety_state,
-                    uptime_s: row.uptime_s,
-                    is_scheduled_log: row.is_scheduled_log,
-                    sync_source: row.sync_source,
-                    client_record_id: row.client_record_id,
-                    synced: true,
-                });
-            }
-
-            // Auto-sync any previously queued offline records now that Supabase is reachable!
-            const syncSummary = await syncOfflineDatabaseToSupabase();
+            // Mirror to local offline DB and trigger background sync without delaying ESP-01 HTTP 200
+            void (async () => {
+                for (const row of sensorRows) {
+                    await saveTelemetryOffline({
+                        device_id: device.id,
+                        device_code: device.device_code,
+                        ts: row.ts,
+                        voltage_v: row.voltage_v,
+                        current_a: row.current_a,
+                        temp_c: row.temp_c,
+                        power_w: row.power_w,
+                        energy_wh: row.energy_wh,
+                        relay_on: row.relay_on,
+                        buzzer_on: row.buzzer_on,
+                        led_state: row.led_state,
+                        operating_mode: row.operating_mode,
+                        safety_state: row.safety_state,
+                        uptime_s: row.uptime_s,
+                        is_scheduled_log: row.is_scheduled_log,
+                        sync_source: row.sync_source,
+                        client_record_id: row.client_record_id,
+                        synced: true,
+                    });
+                }
+                await syncOfflineDatabaseToSupabase();
+            })().catch(() => undefined);
 
             return NextResponse.json({
                 success: true,
                 storedOffline: false,
                 ingested: sensorRows.length,
                 modeUpdated: isModeOnlyHeartbeat,
-                autoSyncedOfflineCount:
-                    syncSummary.syncedTelemetry +
-                    syncSummary.syncedSleepLogs +
-                    syncSummary.syncedAlerts +
-                    syncSummary.syncedTestingSessions,
                 recommendations: evaluation.recommendations,
             });
         } catch (dbErr) {

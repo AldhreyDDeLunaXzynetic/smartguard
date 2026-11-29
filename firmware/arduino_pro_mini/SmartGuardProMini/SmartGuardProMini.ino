@@ -63,10 +63,14 @@ LedColor ledColor      = LED_GREEN;
 uint8_t  ledBrightness = 100; // 0..100 %
 
 // Non-blocking timers (millis)
-uint32_t lastLiveTelemetryMs = 0;
-uint32_t lastDbLogMs         = 0;
-uint32_t lastButtonHandledMs = 0;
-uint32_t lastBlinkMs         = 0;
+uint32_t lastLiveTelemetryMs  = 0;
+uint32_t lastDbLogMs          = 0;
+uint32_t lastButtonHandledMs  = 0;
+uint32_t lastRelayToggleMs    = 0;
+bool     buttonConfirmPending = false;
+uint32_t buttonConfirmStartMs = 0;
+uint8_t  buttonConfirmSamples = 0;
+uint32_t lastBlinkMs          = 0;
 uint32_t protectionReadyMs   = 0;
 uint32_t lastEvalSampleMs    = 0;
 uint8_t  faultConfirmCount   = 0;
@@ -94,16 +98,41 @@ char     pendingSensorCheckId[40] = {0};
 uint32_t sensorCheckRequestedMs   = 0;
 
 // Hardware Interrupt Flags (volatile — set in ISRs, handled non-blockingly in loop)
-volatile bool isrButtonTriggered = false;
+volatile bool isrButtonTriggered  = false;
 volatile bool isrEspWakeTriggered = false;
+volatile bool isrWdtTriggered     = false;
 volatile bool isSleepingNow       = false;
 
-// Sleep metadata
-char pendingSleepTrigger[12] = "WEB";
+// Sleep metadata, WDT 3-min accumulator & zero-drop state-sync flags
+uint32_t sleepAccumulatedSec      = 0;
+char     pendingSleepTrigger[12]  = "WEB";
+char     pendingWakeSource[18]    = "BUTTON_INTERRUPT";
+char     pendingModeSource[12]    = "BUTTON";
+bool     pendingModeSync          = false;
+bool     pendingSleepStartSync    = false;
+bool     pendingWakeSync          = false;
+bool     sleepFlushPending        = false;
+uint32_t sleepFlushStartMs        = 0;
+
+void handleIncomingCommand(const IncomingCommand& cmd);
 
 /* ============================================================================
  * HARDWARE INTERRUPT SERVICE ROUTINES (ISRs)
  * ============================================================================ */
+
+ISR(WDT_vect) {
+  isrWdtTriggered = true;
+}
+
+static void enableWdt8sInterrupt() {
+  noInterrupts();
+  wdt_reset();
+  MCUSR &= ~(1 << WDRF);
+  // ATmega328P timed sequence: Interrupt-ONLY mode (WDIE=1, WDE=0), 8.0s prescaler
+  WDTCSR |= (1 << WDCE) | (1 << WDE);
+  WDTCSR  = (1 << WDIE) | (1 << WDP3) | (1 << WDP0);
+  interrupts();
+}
 
 void isrModeButton() {
   if (isSleepingNow) {
@@ -178,15 +207,15 @@ uint16_t computeSettingsChecksum(const SmartGuardSettings& s) {
 
 void loadDefaultSettings() {
   settings.magic             = EEPROM_MAGIC_SIGNATURE;
-  settings.overVoltageV      = 250.0f;
-  settings.underVoltageV     = 190.0f;
-  settings.warnOverVoltageV  = 242.0f;
-  settings.warnUnderVoltageV = 205.0f;
+  settings.overVoltageV      = 250.0f; // Critical over-voltage trip (>= 250 V)
+  settings.underVoltageV     = 210.0f; // Critical under-voltage trip (<= 210 V)
+  settings.warnOverVoltageV  = 246.0f; // High-voltage warning (246-250 V)
+  settings.warnUnderVoltageV = 215.0f; // Low-voltage warning (210-215 V)
   settings.overCurrentA      = 10.0f;
   settings.overTempC         = 60.0f;
   settings.warnTempC         = 45.0f;
-  settings.zmptScale         = 580.0f;
-  settings.acsSensitivityMvA = 100.0f; // Default ACS712-20A (100 mV/A)
+  settings.zmptScale         = 501.0f; // Calibrated to live multimeter: 240-241V ON / ~60V OFF
+  settings.acsSensitivityMvA = 100.0f; // ACS712-20A (100 mV/A)
   settings.logIntervalSec    = DEFAULT_LOG_INTERVAL_SEC;
   settings.checksum          = computeSettingsChecksum(settings);
 }
@@ -217,6 +246,10 @@ void loadSettingsFromEeprom() {
 
 void applyRelay(bool on) {
   relayOn = on;
+  lastRelayToggleMs    = millis();
+  buttonConfirmPending = false;
+  buttonConfirmSamples = 0;
+  pinMode(PIN_RELAY, OUTPUT);
 #if RELAY_ACTIVE_LOW == 1
   digitalWrite(PIN_RELAY, on ? LOW : HIGH);
 #else
@@ -346,6 +379,24 @@ void updateNonBlockingBuzzerPattern() {
  * MODE TRANSITION & LOW-POWER SLEEP (POWER-DOWN WITH BOD DISABLED)
  * ============================================================================ */
 
+static bool confirmSw1Low40ms() {
+  for (uint8_t i = 0; i < 80; i++) {
+    delayMicroseconds(500);
+    if (digitalRead(PIN_SW_MODE) != LOW) {
+      return false;
+    }
+  }
+  return true;
+}
+
+static bool isCriticalFault(const SensorReadings& r) {
+  if (r.voltageV >= settings.overVoltageV) return true;
+  if (relayOn && r.voltageV >= 60.0f && r.voltageV <= settings.underVoltageV) return true;
+  if (r.currentA >= settings.overCurrentA) return true;
+  if (r.tempC >= settings.overTempC) return true;
+  return false;
+}
+
 void attachAwakeInterrupts() {
   attachInterrupt(digitalPinToInterrupt(PIN_SW_MODE), isrModeButton, FALLING);
 #if HARDWARE_REV_DUAL_INT == 1
@@ -371,81 +422,252 @@ void switchToMode(SystemMode nextMode, const char* source, bool notifyEsp) {
     applyBuzzer(false);
     applyRgbLed(LED_YELLOW, 100); // Solid Yellow on D6 in MAINTENANCE
   } else if (nextMode == MODE_SLEEP) {
+    // Keep relay ON during sleep unless safety protection tripped!
+    if (safetyState != SAFETY_TRIPPED && !relayOn) {
+      applyRelay(true);
+    }
+    beepRemainingSteps = 0;
+    applyBuzzer(false);
+    applyRgbLed(LED_OFF, 0);
     strncpy(pendingSleepTrigger, source ? source : "HARDWARE", sizeof(pendingSleepTrigger) - 1);
     pendingSleepTrigger[sizeof(pendingSleepTrigger) - 1] = '\0';
+    if (notifyEsp) {
+      pendingSleepStartSync = !comm.sendSleepEvent(true, relayOn, pendingSleepTrigger);
+    }
+    sleepFlushPending = true;
+    sleepFlushStartMs = millis();
   }
 
   if (notifyEsp && nextMode != MODE_SLEEP) {
-    comm.sendModeEvent(nextMode, source);
+    strncpy(pendingModeSource, source ? source : "BUTTON", sizeof(pendingModeSource) - 1);
+    pendingModeSource[sizeof(pendingModeSource) - 1] = '\0';
+    pendingModeSync = !comm.sendModeEvent(
+      currentMode,
+      relayOn,
+      buzzerOn,
+      ledColor,
+      ledBrightness,
+      safetyState,
+      pendingModeSource
+    );
   }
 }
 
 /*
  * Enters ATmega328P SLEEP_MODE_PWR_DOWN with Brown-Out Detector (BOD) disabled
- * right before sleep_cpu(). Wakes ONLY on hardware interrupt (INT0 / INT1).
+ * right before sleep_cpu(). Keeps relay ON (unless tripped), wakes immediately
+ * on SW1 hardware interrupt (INT0), and wakes every ~3 minutes via 8s WDT
+ * interrupt to take a fresh sensor reading, publish it to the dashboard, and
+ * return to deep sleep!
  */
 void enterPowerDownSleep() {
-  // 1. Notify awake ESP-01 before halting CPU (short <= 25 ms UART flush)
-  comm.sendSleepEvent(true, pendingSleepTrigger);
+  // 1. Short UART guard (SLEEP_START / SLEEP_CMD ACK already flushed before calling)
   delay(25); // <= 50 ms allowed by rubric; guarantees UART bytes shift out cleanly
 
-  // 2. Cut power to all sensors & shut down high-draw indicators/actuators
+  // 2. Keep relay ON (unless tripped); power off sensors, buzzer & LEDs
+  if (safetyState != SAFETY_TRIPPED && !relayOn) {
+    applyRelay(true);
+  }
   sensors.powerOff();
   beepRemainingSteps = 0;
   applyBuzzer(false);
   applyRgbLed(LED_OFF, 0);
-  applyRelay(false);
 
   // 3. Disable ADC to save ~230 uA during Power-Down sleep
   ADCSRA &= ~(1 << ADEN);
 
   // 4. Wait for SW1 pushbutton to be released before enabling LOW-level wake interrupt
-  //    (prevents immediate accidental wake while the user's finger is still on SW1!)
   uint32_t releaseWaitStart = millis();
   while (digitalRead(PIN_SW_MODE) == LOW && (millis() - releaseWaitStart < 3000UL)) {
     delay(10);
   }
   delay(30);
 
-  // Clear stale interrupt flags and attach LOW-level hardware wake interrupts
-  isrButtonTriggered  = false;
-  isrEspWakeTriggered = false;
-  isSleepingNow       = true;
+  // 5. Duty-cycled Power-Down Sleep loop:
+  //    - ~22 x 8.2s WDT ticks = ~180s (3 min) between scheduled sensor reads
+  //    - INT0 (D2) wakes immediately on real SW1 press (40 ms continuous LOW)
+  uint8_t targetTicks  = (uint8_t)(settings.logIntervalSec / 8U);
+  if (targetTicks < 1) targetTicks = 1;
+  uint8_t wdtTicks     = 0;
+  bool    wokeByButton = false;
+  bool    wokeByWeb    = false;
 
-  detachInterrupt(digitalPinToInterrupt(PIN_SW_MODE));
+  while (true) {
+    isrButtonTriggered  = false;
+    isrEspWakeTriggered = false;
+    isrWdtTriggered     = false;
+    isSleepingNow       = true;
+
+    detachInterrupt(digitalPinToInterrupt(PIN_SW_MODE));
 #if HARDWARE_REV_DUAL_INT == 1
-  detachInterrupt(digitalPinToInterrupt(PIN_ESP_WAKE_INT));
+    detachInterrupt(digitalPinToInterrupt(PIN_ESP_WAKE_INT));
 #endif
 
-  EIFR = bit(INTF0) | bit(INTF1); // Clear any pending external interrupt latches
+    EIFR = bit(INTF0) | bit(INTF1); // Clear any pending external interrupt latches
 
-  attachInterrupt(digitalPinToInterrupt(PIN_SW_MODE), isrModeButton, LOW);
+    attachInterrupt(digitalPinToInterrupt(PIN_SW_MODE), isrModeButton, LOW);
 #if HARDWARE_REV_DUAL_INT == 1
-  attachInterrupt(digitalPinToInterrupt(PIN_ESP_WAKE_INT), isrEspWake, LOW);
+    attachInterrupt(digitalPinToInterrupt(PIN_ESP_WAKE_INT), isrEspWake, LOW);
 #endif
 
-  // 5. Textbook AVR Power-Down sequence with BOD disabled right before sleep_cpu()
-  set_sleep_mode(SLEEP_MODE_PWR_DOWN);
-  noInterrupts();
-  sleep_enable();
-  sleep_bod_disable(); // MUST be called immediately before sleep_cpu()!
-  interrupts();
-  sleep_cpu();         // CPU halts completely here until INT0 or INT1 fires!
+    enableWdt8sInterrupt();
 
-  // ---- EXECUTION RESUMES HERE AFTER HARDWARE INTERRUPT WAKE ----
-  sleep_disable();
-  isSleepingNow = false;
+    set_sleep_mode(SLEEP_MODE_PWR_DOWN);
+    noInterrupts();
+    sleep_enable();
+    sleep_bod_disable(); // MUST be called immediately before sleep_cpu()!
+    interrupts();
+    sleep_cpu();         // CPU halts completely here until INT0, INT1, or 8s WDT!
+
+    // ---- EXECUTION RESUMES HERE AFTER INTERRUPT WAKE ----
+    sleep_disable();
+    isSleepingNow = false;
+    wdt_disable();
+
+    // Case A: Physical SW1 button wake (verify 40 ms continuous LOW to reject EMI)
+    if (isrButtonTriggered && !isrEspWakeTriggered) {
+      if (!confirmSw1Low40ms()) {
+        continue; // Spurious AC/EMI noise pulse on D2 — stay asleep!
+      }
+      wokeByButton = true;
+      break;
+    }
+
+    // Case B: Dedicated ESP-01 wake interrupt pin (if enabled)
+    if (isrEspWakeTriggered) {
+      wokeByWeb = true;
+      break;
+    }
+
+    // Case C: 8-second WDT tick
+    if (isrWdtTriggered) {
+      sleepAccumulatedSec += 8UL;
+      wdtTicks++;
+      if (wdtTicks < targetTicks) {
+        continue; // Not 3 minutes yet — drop straight back into PWR_DOWN!
+      }
+
+      // 3 minutes elapsed! Briefly power on sensors, take settled reading,
+      // publish to dashboard (staying in SLEEP), check once for any queued web
+      // Wake/Mode command, then go straight back to SLEEP_MODE_PWR_DOWN!
+      wdtTicks = 0;
+      ADCSRA |= (1 << ADEN);
+      attachAwakeInterrupts();
+      sensors.powerOn();
+
+      uint32_t wakeStart   = millis();
+      bool     readTrig    = false;
+      bool     sentReading = false;
+      bool     polledWeb   = false;
+      bool     pollStarted = false;
+      uint32_t stepAtMs    = 0;
+
+      while (millis() - wakeStart < 12000UL) {
+        // Allow physical SW1 wake during brief reading window
+        if (digitalRead(PIN_SW_MODE) == LOW && confirmSw1Low40ms()) {
+          wokeByButton = true;
+          break;
+        }
+
+        comm.poll();
+
+        // Pick up any queued WAKE_CMD / SET_MODE_* / TURN_OFF from website
+        if (comm.hasCommand()) {
+          IncomingCommand cmd;
+          if (comm.readCommand(cmd)) {
+            handleIncomingCommand(cmd);
+            if (currentMode != MODE_SLEEP) {
+              wokeByWeb = true;
+              break;
+            }
+          }
+        }
+
+        uint32_t elapsed = millis() - wakeStart;
+        // Wait 600 ms after sensor power-on so ZMPT101B 2.5V bias settles cleanly
+        if (!readTrig && elapsed >= 600UL) {
+          readTrig = true;
+          sensors.triggerImmediateRead();
+        }
+        if (!comm.isBusy()) {
+          sensors.update();
+        }
+
+        // Step 1: Publish the fresh 3-minute reading while staying in MODE_SLEEP
+        if (!sentReading && elapsed >= 1300UL &&
+            sensors.getReadings().validSample &&
+            !comm.isBusy() && comm.isWifiConnected()) {
+          SensorReadings out = sensors.getReadings();
+          if (!relayOn) {
+            out.currentA = 0.0f;
+            out.powerW   = 0.0f;
+          }
+          if (relayOn && isCriticalFault(out)) {
+            safetyState = SAFETY_TRIPPED;
+            applyRelay(false);
+          }
+          if (comm.sendTelemetry(
+                out,
+                relayOn,
+                false,
+                LED_OFF,
+                0,
+                MODE_SLEEP,
+                safetyState,
+                true,
+                (millis() / 1000UL) + sleepAccumulatedSec
+              )) {
+            sentReading = true;
+            stepAtMs    = millis();
+          }
+        }
+
+        // Step 2: Once 3-min reading finishes posting, check ONCE for a queued
+        // web Wake/Mode command; if none, return directly to deep sleep!
+        if (sentReading && !polledWeb && !comm.isBusy() && (millis() - stepAtMs >= 150UL)) {
+          polledWeb = true;
+          stepAtMs  = millis();
+          comm.triggerCommandPoll();
+        } else if (polledWeb && !pollStarted && comm.isBusy()) {
+          pollStarted = true;
+        } else if (polledWeb && !comm.isBusy() &&
+                   (pollStarted || (millis() - stepAtMs >= 1200UL))) {
+          // One extra comm.poll() pass to surface any received command cleanly
+          if (!comm.hasCommand()) {
+            break; // No web mode change — go straight back to sleep!
+          }
+        }
+      }
+
+      if (wokeByButton || wokeByWeb) {
+        break;
+      }
+
+      // Still sleeping: power off sensors & ADC and resume next 3-min sleep cycle
+      sensors.powerOff();
+      applyRgbLed(LED_OFF, 0);
+      ADCSRA &= ~(1 << ADEN);
+      continue;
+    }
+  }
 
   // 6. Re-enable ADC and restore FALLING-edge awake interrupts
   ADCSRA |= (1 << ADEN);
   attachAwakeInterrupts();
 
-  const char* wakeSource = isrEspWakeTriggered ? "WEB_INTERRUPT" : "BUTTON_INTERRUPT";
-  isrButtonTriggered     = false;
-  isrEspWakeTriggered    = false;
-  lastButtonHandledMs    = millis();
+  isrButtonTriggered   = false;
+  isrEspWakeTriggered  = false;
+  isrWdtTriggered      = false;
+  buttonConfirmPending = false;
+  buttonConfirmSamples = 0;
+  lastButtonHandledMs  = millis();
 
-  // 7. Wake sensors, return to AUTO mode, and notify ESP-01 so it closes the sleep log
+  // If a web command already switched mode during the 3-min wake window, return now
+  if (wokeByWeb && currentMode != MODE_SLEEP) {
+    return;
+  }
+
+  // 7. Wake sensors, return to AUTO mode, and reliably notify website (zero-drop)
   currentMode = MODE_AUTO;
   sensors.powerOn();
   if (safetyState != SAFETY_TRIPPED) {
@@ -458,7 +680,13 @@ void enterPowerDownSleep() {
   protectionReadyMs   = millis() + 3000UL;
   faultConfirmCount   = 0;
 
-  comm.sendSleepEvent(false, wakeSource);
+  strncpy(
+    pendingWakeSource,
+    wokeByButton ? "BUTTON_INTERRUPT" : "WEB_INTERRUPT",
+    sizeof(pendingWakeSource) - 1
+  );
+  pendingWakeSource[sizeof(pendingWakeSource) - 1] = '\0';
+  pendingWakeSync = !comm.sendSleepEvent(false, relayOn, pendingWakeSource);
   startStartupRygBeepSequence(); // 3 non-blocking beeps + R-Y-G flash on wake
 }
 
@@ -473,21 +701,8 @@ void evaluateAutoProtection() {
   if (r.validSample && (int32_t)(now - protectionReadyMs) >= 0 && r.lastUpdateMs != lastEvalSampleMs) {
     lastEvalSampleMs = r.lastUpdateMs;
 
-    bool criticalFault = false;
+    bool criticalFault = isCriticalFault(r);
     bool warningActive = false;
-
-    // Note: On SmartGuard.kicad_sch, J5_5 (ZMPT101B) is wired downstream of J4_4 (Relay),
-    // so voltage reads ~0V when relayOn == false or when AC mains is unplugged.
-    // Only check under-voltage when AC mains is actually present (>= 60V RMS).
-    if (r.voltageV >= settings.overVoltageV) {
-      criticalFault = true;
-    } else if (relayOn && r.voltageV >= 60.0f && r.voltageV <= settings.underVoltageV) {
-      criticalFault = true;
-    } else if (r.currentA >= settings.overCurrentA) {
-      criticalFault = true;
-    } else if (r.tempC >= settings.overTempC) {
-      criticalFault = true;
-    }
 
     if (!criticalFault) {
       faultConfirmCount = 0;
@@ -529,14 +744,13 @@ void evaluateAutoProtection() {
     if (beepRemainingSteps == 0) {
       if (buzzerOn) applyBuzzer(false);
 
-      // Show live ESP-01 Wi-Fi / Website connection status on the R-Y-G LEDs:
-      //   - SOLID GREEN (D7)        = Connected to Wi-Fi AND Website is ONLINE
+      // Show live ESP-01 AT Wi-Fi / Website connection status on the R-Y-G LEDs:
+      //   - SOLID GREEN (D7)        = Connected to Wi-Fi AND Website is ONLINE (HTTP 200)
       //   - FAST BLINK GREEN (D7)   = Wi-Fi connected, reaching Website
-      //   - SLOW BLINK YELLOW (D6)  = Waiting for ESP-01 / Wi-Fi connection
-      bool espLinkAlive = (lastEspNetRxMs > 0 && (now - lastEspNetRxMs < 12000UL));
-      if (espLinkAlive && espCloudOnline) {
+      //   - SLOW BLINK YELLOW (D6)  = Connecting ESP-01 / Wi-Fi
+      if (comm.isCloudOnline()) {
         if (ledColor != LED_GREEN) applyRgbLed(LED_GREEN, 100);
-      } else if (espLinkAlive && espWifiConnected) {
+      } else if (comm.isWifiConnected()) {
         if (now - lastNetBlinkMs >= 250UL) {
           lastNetBlinkMs = now;
           netBlinkPhase  = !netBlinkPhase;
@@ -568,9 +782,12 @@ void handleIncomingCommand(const IncomingCommand& cmd) {
     switchToMode(MODE_MAINTENANCE, "WEB", false);
     msg = F("MAINTENANCE active");
   } else if (strcmp_P(cmd.command, PSTR("SLEEP_CMD")) == 0) {
+    if (safetyState != SAFETY_TRIPPED && !relayOn) {
+      applyRelay(true); // Keep relay ON during sleep!
+    }
     comm.sendCommandAck(
-      cmd.cmdId, true, MODE_SLEEP, false, false, LED_OFF, 0, true, safetyState,
-      F("Entering PWR_DOWN (BOD off)")
+      cmd.cmdId, true, MODE_SLEEP, relayOn, false, LED_OFF, 0, true, safetyState,
+      F("Sleep (relay ON, 3m WDT)")
     );
     switchToMode(MODE_SLEEP, "WEB", false);
     return;
@@ -581,6 +798,10 @@ void handleIncomingCommand(const IncomingCommand& cmd) {
   } else if (strcmp_P(cmd.command, PSTR("TURN_ON")) == 0) {
     if (currentMode == MODE_MAINTENANCE || safetyState == SAFETY_NORMAL) {
       applyRelay(true);
+      protectionReadyMs   = millis() + 2000UL; // Let relay close & voltage settle before UV check
+      faultConfirmCount   = 0;
+      sensors.triggerImmediateRead();
+      lastLiveTelemetryMs = 0;
       msg = F("Relay ON");
     } else {
       accepted = false;
@@ -588,6 +809,7 @@ void handleIncomingCommand(const IncomingCommand& cmd) {
     }
   } else if (strcmp_P(cmd.command, PSTR("TURN_OFF")) == 0) {
     applyRelay(false);
+    lastLiveTelemetryMs = 0;
     msg = F("Relay OFF");
   } else if (strcmp_P(cmd.command, PSTR("RESET_TRIP")) == 0) {
     safetyState = SAFETY_NORMAL;
@@ -664,26 +886,6 @@ void handleIncomingCommand(const IncomingCommand& cmd) {
   );
 }
 
-void handleIncomingConfig(const IncomingConfig& cfg) {
-  if (cfg.overVoltageV >= 220.0f && cfg.overVoltageV <= 280.0f) {
-    settings.overVoltageV = cfg.overVoltageV;
-  }
-  if (cfg.underVoltageV >= 150.0f && cfg.underVoltageV <= 215.0f) {
-    settings.underVoltageV = cfg.underVoltageV;
-  }
-  if (cfg.overCurrentA >= 1.0f && cfg.overCurrentA <= 30.0f) {
-    settings.overCurrentA = cfg.overCurrentA;
-  }
-  if (cfg.overTempC >= 35.0f && cfg.overTempC <= 95.0f) {
-    settings.overTempC = cfg.overTempC;
-  }
-  if (cfg.logIntervalSec >= MIN_LOG_INTERVAL_SEC &&
-      cfg.logIntervalSec <= MAX_LOG_INTERVAL_SEC) {
-    settings.logIntervalSec = cfg.logIntervalSec;
-  }
-  saveSettingsToEeprom();
-}
-
 /* ============================================================================
  * SETUP
  * ============================================================================ */
@@ -693,7 +895,7 @@ void setup() {
 
 #if PRO_MINI_SERIAL_DEBUG == 1
   Serial.begin(9600);
-  Serial.println(F("[SmartGuard] Arduino Pro Mini Booting..."));
+  Serial.println(F("[SG] Boot"));
 #endif
 
   // 1. Disable unused pins & peripherals first for minimum quiescent power
@@ -704,8 +906,6 @@ void setup() {
 
   // 3. Configure output actuator pins (pre-load OFF latch before OUTPUT to prevent boot chirp)
   applyBuzzer(false);
-  applyRelay(true);
-  pinMode(PIN_RELAY, OUTPUT);
   pinMode(PIN_BUZZER, OUTPUT);
   pinMode(PIN_LED_RED, OUTPUT);
   pinMode(PIN_LED_YELLOW, OUTPUT);
@@ -724,10 +924,14 @@ void setup() {
 #endif
   attachAwakeInterrupts();
 
-  // 5. Initialize OOP Sensor & Communication libraries
+  // 5. Initialize OOP Sensor & ESP-01 AT Communication libraries (9600 baud)
   sensors.begin(settings.zmptScale, settings.acsSensitivityMvA);
   sensors.powerOn();
-  comm.begin(ESP_UART_BAUD);
+#if PRO_MINI_SERIAL_DEBUG == 1
+  comm.begin(ESP_UART_BAUD, &Serial);
+#else
+  comm.begin(ESP_UART_BAUD, NULL);
+#endif
 
   lastLiveTelemetryMs = millis();
   lastDbLogMs         = millis();
@@ -749,17 +953,40 @@ void setup() {
 void loop() {
   uint32_t now = millis();
 
-  // 1. Handle physical SW1 hardware interrupt mode cycling (debounced via millis)
+  // 1. Handle physical SW1 hardware interrupt mode cycling with AC/EMI immunity:
+  //    - Blanks D2 for 400 ms after any relay toggle (D3 relay switching 230V AC
+  //      induces EMI spikes on adjacent D2/SW1 PCB traces)
+  //    - Requires SW1 to stay continuously LOW for 80 ms (>= 20 loop checks while
+  //      pausing sensor bursts) spanning ~5 full 60 Hz AC cycles so AC/ESD taps
+  //      are 100% rejected while real human button presses work cleanly!
   if (isrButtonTriggered) {
     isrButtonTriggered = false;
-    if (now - lastButtonHandledMs >= BUTTON_DEBOUNCE_MS) {
-      lastButtonHandledMs = now;
-      if (currentMode == MODE_AUTO) {
-        switchToMode(MODE_MAINTENANCE, "BUTTON", true);
-      } else if (currentMode == MODE_MAINTENANCE) {
-        switchToMode(MODE_SLEEP, "BUTTON", true);
-      } else {
-        switchToMode(MODE_AUTO, "BUTTON", true);
+    if ((now - lastRelayToggleMs >= 400UL) &&
+        (now - lastButtonHandledMs >= BUTTON_DEBOUNCE_MS) &&
+        digitalRead(PIN_SW_MODE) == LOW) {
+      buttonConfirmPending = true;
+      buttonConfirmStartMs = now;
+      buttonConfirmSamples = 1;
+    }
+  }
+
+  if (buttonConfirmPending) {
+    if (digitalRead(PIN_SW_MODE) != LOW) {
+      buttonConfirmPending = false; // AC/EMI glitch — reject immediately!
+      buttonConfirmSamples = 0;
+    } else {
+      if (buttonConfirmSamples < 255) buttonConfirmSamples++;
+      if ((now - buttonConfirmStartMs >= 80UL) && (buttonConfirmSamples >= 20)) {
+        buttonConfirmPending = false;
+        buttonConfirmSamples = 0;
+        lastButtonHandledMs  = now;
+        if (currentMode == MODE_AUTO) {
+          switchToMode(MODE_MAINTENANCE, "BUTTON", true);
+        } else if (currentMode == MODE_MAINTENANCE) {
+          switchToMode(MODE_SLEEP, "BUTTON", true);
+        } else {
+          switchToMode(MODE_AUTO, "BUTTON", true);
+        }
       }
     }
   }
@@ -785,13 +1012,6 @@ void loop() {
     }
   }
 
-  if (comm.hasConfigUpdate()) {
-    IncomingConfig cfg;
-    if (comm.readConfigUpdate(cfg)) {
-      handleIncomingConfig(cfg);
-    }
-  }
-
   if (comm.hasCommand()) {
     IncomingCommand cmd;
     if (comm.readCommand(cmd)) {
@@ -799,15 +1019,46 @@ void loop() {
     }
   }
 
+  // Zero-drop retry queue for hardware button mode/LED/sleep/wake events
+  if (!comm.isBusy() && comm.isWifiConnected()) {
+    if (pendingWakeSync) {
+      if (comm.sendSleepEvent(false, relayOn, pendingWakeSource)) {
+        pendingWakeSync = false;
+      }
+    } else if (pendingSleepStartSync) {
+      if (comm.sendSleepEvent(true, relayOn, pendingSleepTrigger)) {
+        pendingSleepStartSync = false;
+      }
+    } else if (pendingModeSync) {
+      if (comm.sendModeEvent(
+            currentMode,
+            relayOn,
+            buzzerOn,
+            ledColor,
+            ledBrightness,
+            safetyState,
+            pendingModeSource
+          )) {
+        pendingModeSync = false;
+      }
+    }
+  }
+
   // 4. Non-blocking buzzer test pattern & deferred on-demand sensor check
   updateNonBlockingBuzzerPattern();
 
   if (pendingSensorCheck && currentMode != MODE_SLEEP &&
-      (now - sensorCheckRequestedMs >= 950UL)) {
+      !comm.isBusy() && (now - sensorCheckRequestedMs >= 950UL)) {
     pendingSensorCheck = false;
+    SensorReadings snap = sensors.getReadings();
+    if (!relayOn) {
+      // Keep real measured voltage (e.g. ~61V single-pole), zero open-relay current/power
+      snap.currentA = 0.0f;
+      snap.powerW   = 0.0f;
+    }
     comm.sendSensorCheckAck(
       pendingSensorCheckId,
-      sensors.getReadings(),
+      snap,
       currentMode,
       relayOn,
       buzzerOn,
@@ -820,8 +1071,10 @@ void loop() {
   // 5. Operating Mode State Machine (switch-case + enum)
   switch (currentMode) {
     case MODE_AUTO: {
-      // Continuously sample sensors non-blockingly & run autonomous protection
-      sensors.update();
+      // Pause 1-Wire/ADC bursts while ESP-01 is active or confirming a SW1 press
+      if (!comm.isBusy() && !buttonConfirmPending) {
+        sensors.update();
+      }
       evaluateAutoProtection();
 
       // Check 3-5 minute scheduled database logging interval
@@ -830,14 +1083,23 @@ void loop() {
       bool dueForLivePush    = (lastLiveTelemetryMs == 0) ||
                                (now - lastLiveTelemetryMs >= LIVE_TELEMETRY_INTERVAL_MS);
 
-      if ((dueForDbLog || dueForLivePush) && sensors.getReadings().validSample) {
+      if ((dueForDbLog || dueForLivePush) &&
+          sensors.getReadings().validSample &&
+          !comm.isBusy() &&
+          comm.isWifiConnected()) {
         if (dueForDbLog) {
           lastDbLogMs = now;
         }
         lastLiveTelemetryMs = now;
 
+        SensorReadings out = sensors.getReadings();
+        if (!relayOn) {
+          out.currentA = 0.0f;
+          out.powerW   = 0.0f;
+        }
+
         comm.sendTelemetry(
-          sensors.getReadings(),
+          out,
           relayOn,
           buzzerOn,
           ledColor,
@@ -845,8 +1107,16 @@ void loop() {
           currentMode,
           safetyState,
           dueForDbLog,
-          now / 1000UL
+          (now / 1000UL) + sleepAccumulatedSec
         );
+#if PRO_MINI_SERIAL_DEBUG == 1
+        Serial.print(F("[SNS] V="));
+        Serial.print(out.voltageV, 1);
+        Serial.print(F(" I="));
+        Serial.print(out.currentA, 2);
+        Serial.print(F(" T="));
+        Serial.println(out.tempC, 1);
+#endif
       }
       break;
     }
@@ -854,12 +1124,21 @@ void loop() {
     case MODE_MAINTENANCE: {
       // Automatic protection & scheduled DB logging are PAUSED in MAINTENANCE!
       // Sensors remain powered for on-demand Sensor Check requests.
-      sensors.update();
+      if (!comm.isBusy() && !buttonConfirmPending) {
+        sensors.update();
+      }
       break;
     }
 
     case MODE_SLEEP: {
-      // Halts CPU in SLEEP_MODE_PWR_DOWN with BOD disabled until INT0/INT1 wakes it
+      // Allow any pending SLEEP_START / SLEEP_CMD ACK HTTP POST to finish
+      // cleanly (exits immediately once idle; max 12 s) before halting CPU.
+      if (sleepFlushPending && (pendingSleepStartSync || comm.isBusy()) &&
+          (now - sleepFlushStartMs < 12000UL)) {
+        break;
+      }
+      sleepFlushPending     = false;
+      pendingSleepStartSync = false;
       enterPowerDownSleep();
       break;
     }

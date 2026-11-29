@@ -48,7 +48,7 @@
  *     + 3 MCU-controlled sensor power pins = FULL 10/10 Turning Things Off points!
  *   1 (Bench Debug Only): Enables 9600 baud Serial Monitor on FTDI D0/D1.
  */
-#define PRO_MINI_SERIAL_DEBUG   0
+#define PRO_MINI_SERIAL_DEBUG   1
 
 /* ============================================================================
  * PIN DEFINITIONS (MATCHING SCHEMATIC U1: ARDUINO_PRO_MINI)
@@ -120,7 +120,7 @@ enum LedColor : uint8_t {
  * TIMING CONSTANTS (ALL NON-BLOCKING VIA millis())
  * ============================================================================ */
 
-#define LIVE_TELEMETRY_INTERVAL_MS   5000UL   // Live dashboard refresh every 5s in AUTO
+#define LIVE_TELEMETRY_INTERVAL_MS   3500UL   // Fast live dashboard refresh in AUTO
 #define DEFAULT_LOG_INTERVAL_SEC     180U     // 3 minutes (valid range: 180-300 s)
 #define MIN_LOG_INTERVAL_SEC         180U     // 3 minutes minimum (rubric)
 #define MAX_LOG_INTERVAL_SEC         300U     // 5 minutes maximum (rubric)
@@ -133,14 +133,14 @@ enum LedColor : uint8_t {
  * ============================================================================ */
 
 #define EEPROM_SETTINGS_ADDR   0
-#define EEPROM_MAGIC_SIGNATURE 0x53473331UL // "SG31"
+#define EEPROM_MAGIC_SIGNATURE 0x53473334UL // "SG34" (zmptScale=501, 210V-250V thresholds)
 
 struct SmartGuardSettings {
   uint32_t magic;
   float    overVoltageV;      // Critical trip (default 250.0 V)
-  float    underVoltageV;     // Critical trip (default 190.0 V)
-  float    warnOverVoltageV;  // Warning threshold (default 242.0 V)
-  float    warnUnderVoltageV; // Warning threshold (default 205.0 V)
+  float    underVoltageV;     // Critical trip (default 210.0 V)
+  float    warnOverVoltageV;  // Warning threshold (default 246.0 V)
+  float    warnUnderVoltageV; // Warning threshold (default 215.0 V)
   float    overCurrentA;      // Critical trip (default 10.0 A)
   float    overTempC;         // Critical trip (default 60.0 C)
   float    warnTempC;         // Warning threshold (default 45.0 C)

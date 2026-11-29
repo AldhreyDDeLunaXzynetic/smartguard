@@ -54,6 +54,8 @@ export default async function DashboardPage() {
           remote_on_allowed,
           rated_current,
           relay_on,
+          operating_mode,
+          led_state,
           safety_state,
           trip_reason,
           last_seen,

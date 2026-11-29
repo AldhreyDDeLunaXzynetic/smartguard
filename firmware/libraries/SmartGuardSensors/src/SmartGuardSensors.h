@@ -104,10 +104,12 @@ private:
 
   SensorReadings _readings;
 
-  void _startAcWindow();
-  void _stepAcSampling();
-  void _stepTemperature();
-  void _writePowerPin(uint8_t pin, bool on);
+  void  _startAcWindow();
+  bool  _isPinFloating(uint8_t pin);
+  float _sampleChannelRmsVolts(uint8_t pin, uint8_t oversample);
+  void  _stepAcSampling();
+  void  _stepTemperature();
+  void  _writePowerPin(uint8_t pin, bool on);
 };
 
 #endif // SMARTGUARD_SENSORS_H
