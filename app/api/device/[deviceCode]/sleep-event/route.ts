@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { NextResponse } from "next/server";
 
-import { authenticateDeviceRequest } from "@/lib/device-auth";
+import { authenticateDeviceRequest, patchCachedDevice } from "@/lib/device-auth";
 import {
     cacheDeviceAuthSnapshot,
     closeOpenSleepLogOffline,
@@ -224,16 +224,28 @@ export async function POST(request: Request, context: RouteContext) {
 
         try {
             if (eventType === "SLEEP_START") {
-                // Close any previously orphaned SLEEPING rows so only ONE active sleep can ever exist
+                // Close any previously orphaned SLEEPING rows so only ONE active sleep can ever exist,
+                // while deduplicating a SLEEP_START immediately following SLEEP_CMD command-ack.
                 const { data: staleOpen } = await admin
                     .from("sleep_logs")
-                    .select("id, started_at")
+                    .select("id, started_at, trigger_source")
                     .eq("device_id", device.id)
                     .eq("status", "SLEEPING");
 
+                const nowMs = new Date(nowIso).getTime();
+                const recentMatching = (staleOpen ?? []).find(
+                    (row) =>
+                        String(row.trigger_source ?? "").toUpperCase() ===
+                            triggerSource &&
+                        Math.abs(nowMs - new Date(row.started_at).getTime()) <=
+                            20_000,
+                );
+
                 if (Array.isArray(staleOpen) && staleOpen.length > 0) {
-                    const nowMs = new Date(nowIso).getTime();
                     for (const row of staleOpen) {
+                        if (recentMatching && row.id === recentMatching.id) {
+                            continue;
+                        }
                         const dur = Math.max(
                             1,
                             Math.round((nowMs - new Date(row.started_at).getTime()) / 1000),
@@ -249,25 +261,25 @@ export async function POST(request: Request, context: RouteContext) {
                             .eq("id", row.id);
                     }
                 }
-                await closeOpenSleepLogOffline(device.id, nowIso, "HARDWARE", true);
+                if (!recentMatching) {
+                    await closeOpenSleepLogOffline(device.id, nowIso, "HARDWARE", true);
 
-                const { data: inserted, error: insErr } = await admin
-                    .from("sleep_logs")
-                    .insert({
-                        device_id: device.id,
-                        started_at: nowIso,
-                        trigger_source: triggerSource,
-                        status: "SLEEPING",
-                        sync_source: syncSource,
-                        client_record_id: clientRecordId,
-                    })
-                    .select("*")
-                    .single();
+                    const { error: insErr } = await admin
+                        .from("sleep_logs")
+                        .insert({
+                            device_id: device.id,
+                            started_at: nowIso,
+                            trigger_source: triggerSource,
+                            status: "SLEEPING",
+                            sync_source: syncSource,
+                            client_record_id: clientRecordId,
+                        });
 
-                if (insErr) {
-                    if (isConnectivityError(insErr)) throw insErr;
-                    // Table not yet created -> save locally so sleep logs still work!
-                    return await handleOfflineSave();
+                    if (insErr) {
+                        if (isConnectivityError(insErr)) throw insErr;
+                        // Table not yet created -> save locally so sleep logs still work!
+                        return await handleOfflineSave();
+                    }
                 }
 
                 await admin
@@ -276,7 +288,7 @@ export async function POST(request: Request, context: RouteContext) {
                         operating_mode: "SLEEP",
                         mode_changed_at: nowIso,
                         is_sleeping: true,
-                        sleep_state_changed_at: nowIso,
+                        ...(recentMatching ? {} : { sleep_state_changed_at: nowIso }),
                         relay_on: resolvedRelayOn,
                         sensors_powered: false,
                         buzzer_on: false,
@@ -286,26 +298,41 @@ export async function POST(request: Request, context: RouteContext) {
                     })
                     .eq("id", device.id);
 
-                await saveSleepLogOffline({
-                    client_record_id: clientRecordId,
-                    device_id: device.id,
-                    device_code: device.device_code,
-                    started_at: nowIso,
-                    woke_at: null,
-                    duration_s: null,
-                    trigger_source: triggerSource,
-                    wake_source: null,
-                    status: "SLEEPING",
-                    sync_source: "ONLINE",
-                    synced: true,
+                patchCachedDevice(device.id, {
+                    operating_mode: "SLEEP",
+                    is_sleeping: true,
+                    relay_on: resolvedRelayOn,
+                    sensors_powered: false,
+                    buzzer_on: false,
+                    led_state: "OFF",
+                    last_seen: nowIso,
                 });
 
-                await syncOfflineDatabaseToSupabase();
+                if (!recentMatching) {
+                    void (async () => {
+                        await saveSleepLogOffline({
+                            client_record_id: clientRecordId,
+                            device_id: device.id,
+                            device_code: device.device_code,
+                            started_at: nowIso,
+                            woke_at: null,
+                            duration_s: null,
+                            trigger_source: triggerSource,
+                            wake_source: null,
+                            status: "SLEEPING",
+                            sync_source: "ONLINE",
+                            synced: true,
+                        });
+                        await syncOfflineDatabaseToSupabase();
+                    })().catch(() => undefined);
+                }
 
-                return NextResponse.json({
-                    success: true,
-                    storedOffline: false,
-                    sleepLog: inserted,
+                return new NextResponse('{"success":true}\n', {
+                    status: 200,
+                    headers: {
+                        "Content-Type": "application/json",
+                        "Content-Length": "17",
+                    },
                 });
             } else {
                 // Close ALL open SLEEPING sessions in Supabase (prevents orphaned rows)
@@ -321,7 +348,6 @@ export async function POST(request: Request, context: RouteContext) {
                     return await handleOfflineSave();
                 }
 
-                let savedLog = null;
                 if (Array.isArray(openSessions) && openSessions.length > 0) {
                     const wakeMs = new Date(nowIso).getTime();
                     for (let idx = 0; idx < openSessions.length; idx++) {
@@ -335,7 +361,7 @@ export async function POST(request: Request, context: RouteContext) {
                                 ? Math.round(body.durationS)
                                 : Math.max(1, Math.round((wakeMs - startMs) / 1000));
 
-                        const { data: updated, error: updErr } = await admin
+                        const { error: updErr } = await admin
                             .from("sleep_logs")
                             .update({
                                 woke_at: nowIso,
@@ -343,12 +369,9 @@ export async function POST(request: Request, context: RouteContext) {
                                 wake_source: idx === 0 ? wakeSource : "HARDWARE",
                                 status: "COMPLETED",
                             })
-                            .eq("id", sess.id)
-                            .select("*")
-                            .single();
+                            .eq("id", sess.id);
 
                         if (updErr && isConnectivityError(updErr)) throw updErr;
-                        if (idx === 0) savedLog = updated;
                     }
                 } else {
                     const durationS =
@@ -361,7 +384,7 @@ export async function POST(request: Request, context: RouteContext) {
                         new Date(nowIso).getTime() - durationS * 1000,
                     ).toISOString();
 
-                    const { data: created, error: createErr } = await admin
+                    const { error: createErr } = await admin
                         .from("sleep_logs")
                         .insert({
                             device_id: device.id,
@@ -373,12 +396,9 @@ export async function POST(request: Request, context: RouteContext) {
                             status: "COMPLETED",
                             sync_source: syncSource,
                             client_record_id: clientRecordId,
-                        })
-                        .select("*")
-                        .single();
+                        });
 
                     if (createErr && isConnectivityError(createErr)) throw createErr;
-                    savedLog = created;
                 }
 
                 await admin
@@ -396,13 +416,26 @@ export async function POST(request: Request, context: RouteContext) {
                     })
                     .eq("id", device.id);
 
-                await closeOpenSleepLogOffline(device.id, nowIso, wakeSource, true);
-                await syncOfflineDatabaseToSupabase();
+                patchCachedDevice(device.id, {
+                    operating_mode: "AUTO",
+                    is_sleeping: false,
+                    relay_on: resolvedRelayOn,
+                    sensors_powered: true,
+                    led_state: "GREEN",
+                    last_seen: nowIso,
+                });
 
-                return NextResponse.json({
-                    success: true,
-                    storedOffline: false,
-                    sleepLog: savedLog,
+                void (async () => {
+                    await closeOpenSleepLogOffline(device.id, nowIso, wakeSource, true);
+                    await syncOfflineDatabaseToSupabase();
+                })().catch(() => undefined);
+
+                return new NextResponse('{"success":true}\n', {
+                    status: 200,
+                    headers: {
+                        "Content-Type": "application/json",
+                        "Content-Length": "17",
+                    },
                 });
             }
         } catch (err) {

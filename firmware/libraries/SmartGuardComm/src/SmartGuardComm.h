@@ -52,9 +52,9 @@ enum LedColor : uint8_t {
 #endif
 
 struct IncomingCommand {
-  char cmdId[40];
-  char command[24];
-  char value[16];
+  char cmdId[38];
+  char command[22];
+  char value[12];
 };
 
 struct IncomingConfig {
@@ -86,6 +86,16 @@ public:
   bool isWifiConnected() const;
   bool isCloudOnline() const;
   void triggerCommandPoll() { _lastPollCmdMs = 0; }
+  void setPollHoldMs(uint16_t holdMs) {
+    _pollHoldMs      = (holdMs > 30000U) ? 30000U : holdMs;
+    _autoPollEnabled = (_pollHoldMs > 0);
+  }
+  bool startSleepLongPoll(uint16_t holdMs);
+  bool isSleepPollArmed() const;
+  void cancelIdlePoll();
+  void abortPendingTransaction();
+  bool hasSerialData() { return _serial.available() > 0; }
+  bool wasLastHttpOk() const { return _lastHttpOk; }
 
   bool hasCommand() const;
   bool readCommand(IncomingCommand& outCmd);
@@ -106,7 +116,7 @@ public:
     uint32_t uptimeSec
   );
 
-  void sendCommandAck(
+  bool sendCommandAck(
     const char* cmdId,
     bool accepted,
     SystemMode mode,
@@ -130,7 +140,7 @@ public:
     SafetyState safety
   );
 
-  bool sendSleepEvent(bool enteringSleep, bool relayOn, const char* source);
+  bool sendSleepEvent(bool enteringSleep, bool relayOn, const __FlashStringHelper* source);
   bool sendModeEvent(
     SystemMode mode,
     bool relayOn,
@@ -138,7 +148,7 @@ public:
     LedColor ledColor,
     uint8_t ledBrightness,
     SafetyState safety,
-    const char* source
+    const __FlashStringHelper* source
   );
 
   static const char* modeToFlash(SystemMode mode);
@@ -186,16 +196,18 @@ private:
   SoftwareSerial _serial;
   Stream*        _dbg;
 
-  static const uint16_t RX_BUF_SIZE  = 144;
-  static const uint16_t JSON_BUF_MAX = 128;
-  static const uint16_t TX_BODY_MAX  = 340;
+  static const uint16_t RX_BUF_SIZE  = 224;
+  static const uint16_t JSON_BUF_MAX = 104;
+  static const uint16_t TX_BODY_MAX  = 304;
 
   char     _rxBuf[RX_BUF_SIZE];
   uint16_t _rxPos;
 
   char     _jsonBuf[JSON_BUF_MAX];
   uint8_t  _jsonPos;
+  int8_t   _jsonDepth;
   bool     _inHttpBody;
+  bool     _gotCompleteBody;
 
   char         _txBody[TX_BODY_MAX];
   uint16_t     _txBodyLen;
@@ -207,17 +219,21 @@ private:
   uint32_t _lastRxByteMs;
   uint32_t _lastPollCmdMs;
   uint32_t _retryWaitMs;
+  uint16_t _pollHoldMs;
+  bool     _autoPollEnabled;
 
   bool     _espAtAlive;
   bool     _cwjapMatched;
   bool     _sawClosed;
+  bool     _sawSendOk;
+  bool     _lastHttpOk;
   int16_t  _httpCode;
   uint8_t  _consecFails;
   uint8_t  _txRetries;
 
   bool            _cmdReady;
   IncomingCommand _pendingCmd;
-  char            _lastCmdId[40];
+  char            _lastCmdId[38];
   uint32_t        _lastCmdHandledMs;
 
   bool           _netReady;

@@ -6,6 +6,7 @@ import {
     useCallback,
     useEffect,
     useMemo,
+    useRef,
     useState,
 } from "react";
 
@@ -45,6 +46,7 @@ import {
 } from "@/lib/supabase/client";
 
 import ModeControlHub, {
+    type OperationsLiveSyncPayload,
     type SensorCheckSnapshot,
 } from "@/components/dashboard/mode-control-hub";
 
@@ -80,8 +82,32 @@ export type SmartGuardDevice = {
     | string
     | null;
 
+    is_sleeping?:
+    | boolean
+    | null;
+
+    sleep_state_changed_at?:
+    | string
+    | null;
+
     led_state?:
     | string
+    | null;
+
+    led_brightness?:
+    | number
+    | null;
+
+    buzzer_on?:
+    | boolean
+    | null;
+
+    sensors_powered?:
+    | boolean
+    | null;
+
+    log_interval_s?:
+    | number
     | null;
 
     safety_state:
@@ -209,8 +235,11 @@ type LiveDashboardProps = {
 const ONLINE_THRESHOLD_MS =
     30_000;
 
+const SLEEP_ONLINE_THRESHOLD_MS =
+    240_000;
+
 const FALLBACK_SYNC_MS =
-    2_500;
+    4_000;
 
 /*
  * ============================================================
@@ -330,6 +359,13 @@ export default function LiveDashboard({
             deviceId: string;
             snapshot: SensorCheckSnapshot;
         } | null>(null);
+
+    const selectedDeviceIdRef = useRef(selectedDeviceId);
+    useEffect(() => {
+        selectedDeviceIdRef.current = selectedDeviceId;
+    }, [selectedDeviceId]);
+
+    const syncStartedAtRef = useRef<number>(0);
 
     const handleSensorCheckSnapshot =
         useCallback(
@@ -461,6 +497,56 @@ export default function LiveDashboard({
                         error,
                     );
 
+                    try {
+                        const fallbackRes = await fetch(
+                            `/api/devices/${deviceId}/operations`,
+                            { cache: "no-store" },
+                        );
+                        if (fallbackRes.ok) {
+                            const payload = await fallbackRes.json();
+                            const fallbackRows = [
+                                ...(Array.isArray(payload.telemetryLogs)
+                                    ? payload.telemetryLogs
+                                    : []),
+                                ...(Array.isArray(payload.scheduledTelemetryLogs)
+                                    ? payload.scheduledTelemetryLogs
+                                    : []),
+                            ] as TelemetryRow[];
+                            if (
+                                fallbackRows.length > 0 &&
+                                selectedDeviceIdRef.current === deviceId
+                            ) {
+                                setTelemetry((current) => {
+                                    const merged = new Map<string, TelemetryRow>();
+                                    for (const item of current) {
+                                        if (item.device_id !== deviceId) continue;
+                                        const key =
+                                            item.id !== undefined && item.id !== null
+                                                ? String(item.id)
+                                                : item.ts;
+                                        merged.set(key, item);
+                                    }
+                                    for (const item of fallbackRows) {
+                                        const normalized: TelemetryRow = {
+                                            ...item,
+                                            device_id: item.device_id ?? deviceId,
+                                        };
+                                        const key =
+                                            normalized.id !== undefined && normalized.id !== null
+                                                ? String(normalized.id)
+                                                : normalized.ts;
+                                        merged.set(key, normalized);
+                                    }
+                                    return Array.from(merged.values())
+                                        .sort((a, b) => parseTimestamp(a.ts) - parseTimestamp(b.ts))
+                                        .slice(-60);
+                                });
+                            }
+                        }
+                    } catch {
+                        // Ignore fallback error when completely offline
+                    }
+
                     return;
                 }
 
@@ -472,9 +558,31 @@ export default function LiveDashboard({
                         ) as unknown as TelemetryRow[]
                     ).reverse();
 
-                setTelemetry(
-                    rows,
-                );
+                if (selectedDeviceIdRef.current !== deviceId) {
+                    return;
+                }
+
+                setTelemetry((current) => {
+                    const merged = new Map<string, TelemetryRow>();
+                    for (const item of current) {
+                        if (item.device_id !== deviceId) continue;
+                        const key =
+                            item.id !== undefined && item.id !== null
+                                ? String(item.id)
+                                : item.ts;
+                        merged.set(key, item);
+                    }
+                    for (const item of rows) {
+                        const key =
+                            item.id !== undefined && item.id !== null
+                                ? String(item.id)
+                                : item.ts;
+                        merged.set(key, item);
+                    }
+                    return Array.from(merged.values())
+                        .sort((a, b) => parseTimestamp(a.ts) - parseTimestamp(b.ts))
+                        .slice(-60);
+                });
             },
             [
                 supabase,
@@ -487,16 +595,17 @@ export default function LiveDashboard({
      * =========================================================
      */
 
+    const deviceIdsKey = useMemo(
+        () => devices.map((d) => d.id).join(","),
+        [devices],
+    );
+
     const loadDevices =
         useCallback(
             async () => {
-                const ids =
-                    devices.map(
-                        (
-                            device,
-                        ) =>
-                            device.id,
-                    );
+                const ids = deviceIdsKey
+                    ? deviceIdsKey.split(",")
+                    : [];
 
                 if (
                     ids.length ===
@@ -505,7 +614,7 @@ export default function LiveDashboard({
                     return;
                 }
 
-                const {
+                let {
                     data,
                     error,
                 } =
@@ -523,7 +632,13 @@ export default function LiveDashboard({
                             rated_current,
                             relay_on,
                             operating_mode,
+                            is_sleeping,
+                            sleep_state_changed_at,
                             led_state,
+                            led_brightness,
+                            buzzer_on,
+                            sensors_powered,
+                            log_interval_s,
                             safety_state,
                             trip_reason,
                             last_seen,
@@ -545,6 +660,39 @@ export default function LiveDashboard({
                         );
 
                 if (
+                    error &&
+                    (error.code === "42703" ||
+                        String(error.message).includes("column"))
+                ) {
+                    const legacyRes = await supabase
+                        .from("devices")
+                        .select(
+                            `
+                            id,
+                            device_code,
+                            name,
+                            location,
+                            remote_on_allowed,
+                            rated_current,
+                            relay_on,
+                            operating_mode,
+                            led_state,
+                            safety_state,
+                            trip_reason,
+                            last_seen,
+                            firmware_version,
+                            created_at,
+                            updated_at
+                            `,
+                        )
+                        .in("id", ids)
+                        .order("created_at", { ascending: true });
+
+                    data = legacyRes.data as typeof data;
+                    error = legacyRes.error;
+                }
+
+                if (
                     error
                 ) {
                     console.warn(
@@ -563,7 +711,7 @@ export default function LiveDashboard({
                 );
             },
             [
-                devices,
+                deviceIdsKey,
                 supabase,
             ],
         );
@@ -577,13 +725,9 @@ export default function LiveDashboard({
     const loadActiveAlerts =
         useCallback(
             async () => {
-                const ids =
-                    devices.map(
-                        (
-                            device,
-                        ) =>
-                            device.id,
-                    );
+                const ids = deviceIdsKey
+                    ? deviceIdsKey.split(",")
+                    : [];
 
                 if (
                     ids.length ===
@@ -647,7 +791,7 @@ export default function LiveDashboard({
                 );
             },
             [
-                devices,
+                deviceIdsKey,
                 supabase,
             ],
         );
@@ -667,6 +811,15 @@ export default function LiveDashboard({
                     return;
                 }
 
+                const now = Date.now();
+                if (
+                    syncStartedAtRef.current > 0 &&
+                    now - syncStartedAtRef.current < 12_000
+                ) {
+                    return;
+                }
+                syncStartedAtRef.current = now;
+
                 setSyncing(
                     true,
                 );
@@ -684,6 +837,7 @@ export default function LiveDashboard({
                         ],
                     );
                 } finally {
+                    syncStartedAtRef.current = 0;
                     setSyncing(
                         false,
                     );
@@ -696,6 +850,104 @@ export default function LiveDashboard({
                 loadActiveAlerts,
             ],
         );
+
+    const handleHardwareStateChanged =
+        useCallback(() => {
+            void loadDevices();
+            if (selectedDeviceId) {
+                void loadSelectedTelemetry(
+                    selectedDeviceId,
+                );
+            }
+        }, [loadDevices, loadSelectedTelemetry, selectedDeviceId]);
+
+    const handleOperationsLiveSync =
+        useCallback((payload: OperationsLiveSyncPayload) => {
+            if (!payload.deviceId || payload.deviceId !== selectedDeviceIdRef.current) {
+                return;
+            }
+            const incomingRows = (payload.telemetryRows ?? []).filter(
+                (row) => Boolean(row && row.ts),
+            );
+            if (incomingRows.length > 0) {
+                setTelemetry((current) => {
+                    const merged = new Map<string, TelemetryRow>();
+                    for (const item of current) {
+                        if (item.device_id !== payload.deviceId) continue;
+                        const key =
+                            item.id !== undefined && item.id !== null
+                                ? String(item.id)
+                                : item.ts;
+                        merged.set(key, item);
+                    }
+                    for (const item of incomingRows) {
+                        const normalized: TelemetryRow = {
+                            ...item,
+                            device_id: payload.deviceId,
+                        };
+                        const key =
+                            normalized.id !== undefined && normalized.id !== null
+                                ? String(normalized.id)
+                                : normalized.ts;
+                        merged.set(key, normalized);
+                    }
+                    return Array.from(merged.values())
+                        .sort((a, b) => parseTimestamp(a.ts) - parseTimestamp(b.ts))
+                        .slice(-60);
+                });
+            }
+
+            if (payload.deviceState) {
+                const ds = payload.deviceState;
+                setDevices((current) =>
+                    current.map((device) => {
+                        if (device.id !== payload.deviceId) return device;
+                        const prevLastSeenMs = parseTimestamp(device.last_seen);
+                        const nextLastSeenMs = parseTimestamp(ds.last_seen);
+                        return {
+                            ...device,
+                            operating_mode: ds.operating_mode ?? device.operating_mode,
+                            is_sleeping:
+                                typeof ds.is_sleeping === "boolean"
+                                    ? ds.is_sleeping
+                                    : device.is_sleeping,
+                            sleep_state_changed_at:
+                                ds.sleep_state_changed_at ?? device.sleep_state_changed_at,
+                            relay_on:
+                                typeof ds.relay_on === "boolean"
+                                    ? ds.relay_on
+                                    : device.relay_on,
+                            buzzer_on:
+                                typeof ds.buzzer_on === "boolean"
+                                    ? ds.buzzer_on
+                                    : device.buzzer_on,
+                            led_state: ds.led_state ?? device.led_state,
+                            led_brightness:
+                                typeof ds.led_brightness === "number"
+                                    ? ds.led_brightness
+                                    : device.led_brightness,
+                            sensors_powered:
+                                typeof ds.sensors_powered === "boolean"
+                                    ? ds.sensors_powered
+                                    : device.sensors_powered,
+                            log_interval_s:
+                                typeof ds.log_interval_s === "number"
+                                    ? ds.log_interval_s
+                                    : device.log_interval_s,
+                            safety_state: ds.safety_state || device.safety_state,
+                            trip_reason:
+                                ds.trip_reason !== undefined
+                                    ? ds.trip_reason
+                                    : device.trip_reason,
+                            last_seen:
+                                nextLastSeenMs >= prevLastSeenMs
+                                    ? ds.last_seen
+                                    : device.last_seen,
+                        };
+                    }),
+                );
+            }
+        }, []);
 
     /*
      * =========================================================
@@ -798,11 +1050,23 @@ export default function LiveDashboard({
                             (
                                 current,
                             ) => {
-                                const next =
-                                    [
-                                        ...current,
-                                        row,
-                                    ];
+                                const rowKey =
+                                    row.id !== undefined && row.id !== null
+                                        ? String(row.id)
+                                        : row.ts;
+                                const next = [
+                                    ...current.filter(
+                                        (item) =>
+                                            (item.id !== undefined && item.id !== null
+                                                ? String(item.id)
+                                                : item.ts) !== rowKey,
+                                    ),
+                                    row,
+                                ].sort(
+                                    (a, b) =>
+                                        parseTimestamp(a.ts) -
+                                        parseTimestamp(b.ts),
+                                );
 
                                 return next.slice(
                                     -60,
@@ -838,6 +1102,12 @@ export default function LiveDashboard({
                                                         "string"
                                                         ? row.operating_mode
                                                         : device.operating_mode,
+
+                                                is_sleeping:
+                                                    typeof row.operating_mode ===
+                                                        "string"
+                                                        ? row.operating_mode.toUpperCase() === "SLEEP"
+                                                        : device.is_sleeping,
 
                                                 led_state:
                                                     typeof row.led_state ===
@@ -946,11 +1216,21 @@ export default function LiveDashboard({
                 );
         }
 
+        const {
+            data: { subscription: authSubscription },
+        } = supabase.auth.onAuthStateChange((_event, session) => {
+            if (session?.access_token) {
+                supabase.realtime.setAuth(session.access_token);
+            }
+        });
+
         void startRealtime();
 
         return () => {
             cancelled =
                 true;
+
+            authSubscription.unsubscribe();
 
             void supabase.removeChannel(
                 channel,
@@ -983,7 +1263,7 @@ export default function LiveDashboard({
 
     /*
      * =========================================================
-     * FALLBACK POLLING
+     * FALLBACK POLLING + VISIBILITY RECOVERY
      * =========================================================
      */
 
@@ -996,10 +1276,27 @@ export default function LiveDashboard({
                 FALLBACK_SYNC_MS,
             );
 
+        function handleResumeSync() {
+            if (
+                typeof document !== "undefined" &&
+                document.hidden
+            ) {
+                return;
+            }
+            void syncDashboard();
+        }
+
+        window.addEventListener("focus", handleResumeSync);
+        window.addEventListener("online", handleResumeSync);
+        document.addEventListener("visibilitychange", handleResumeSync);
+
         return () => {
             window.clearInterval(
                 timer,
             );
+            window.removeEventListener("focus", handleResumeSync);
+            window.removeEventListener("online", handleResumeSync);
+            document.removeEventListener("visibilitychange", handleResumeSync);
         };
     }, [
         syncDashboard,
@@ -1109,13 +1406,17 @@ export default function LiveDashboard({
             latestTelemetry,
         );
 
+    const isSelectedSleeping =
+        String(selectedDevice?.operating_mode ?? "").toUpperCase() === "SLEEP" ||
+        Boolean(selectedDevice?.is_sleeping);
+
     const selectedOnline =
         nowMs > 0 &&
         latestHeartbeat >
         0 &&
         nowMs -
         latestHeartbeat <=
-        ONLINE_THRESHOLD_MS;
+        (isSelectedSleeping ? SLEEP_ONLINE_THRESHOLD_MS : ONLINE_THRESHOLD_MS);
 
     const onlineDeviceCount =
         nowMs > 0
@@ -1127,13 +1428,16 @@ export default function LiveDashboard({
                         parseTimestamp(
                             device.last_seen,
                         );
+                    const devSleeping =
+                        String(device.operating_mode ?? "").toUpperCase() === "SLEEP" ||
+                        Boolean(device.is_sleeping);
 
                     return (
                         timestamp >
                         0 &&
                         nowMs -
                         timestamp <=
-                        ONLINE_THRESHOLD_MS
+                        (devSleeping ? SLEEP_ONLINE_THRESHOLD_MS : ONLINE_THRESHOLD_MS)
                     );
                 },
             ).length
@@ -1440,6 +1744,9 @@ export default function LiveDashboard({
                                     online={
                                         selectedOnline
                                     }
+                                    sleeping={
+                                        isSelectedSleeping
+                                    }
                                 />
 
                             </div>
@@ -1633,6 +1940,9 @@ export default function LiveDashboard({
                             {
                                 selectedDevice.device_code
                             }
+                            {latestTelemetry?.ts
+                                ? ` · Updated ${formatChartTime(latestTelemetry.ts)}`
+                                : ""}
                         </p>
 
                     </div>
@@ -1640,6 +1950,10 @@ export default function LiveDashboard({
                     {!selectedOnline ? (
                         <span className="rounded-full bg-[#F2F5F4] px-2.5 py-1 text-[10px] font-semibold text-[#66736E]">
                             Showing last known values
+                        </span>
+                    ) : isSelectedSleeping ? (
+                        <span className="rounded-full bg-[#EEF2FF] px-2.5 py-1 text-[10px] font-semibold text-[#3730A3]">
+                            Sleep mode — sampling every 3 min
                         </span>
                     ) : null}
 
@@ -1749,9 +2063,9 @@ export default function LiveDashboard({
                 liveTemp={temperature}
                 liveRelayOn={selectedDevice.relay_on}
                 liveSafetyState={displaySafetyState}
-                nowMs={nowMs}
-                onHardwareStateChanged={() => void syncDashboard()}
+                onHardwareStateChanged={handleHardwareStateChanged}
                 onSensorCheckSnapshot={handleSensorCheckSnapshot}
+                onLiveDataSync={handleOperationsLiveSync}
             />
 
             {/* ==================================================
@@ -2390,27 +2704,38 @@ function DeviceDetail({
 
 function StatusBadge({
     online,
+    sleeping = false,
 }: {
-    online:
-    boolean;
+    online: boolean;
+    sleeping?: boolean;
 }) {
+    const label = online
+        ? sleeping
+            ? "Sleeping"
+            : "Online"
+        : "Offline";
+
     return (
         <span
-            className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[10px] font-semibold ${online
-                ? "bg-[#ECFDF7] text-[#007A58]"
-                : "bg-[#F2F5F4] text-[#66736E]"
-                }`}
+            className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[10px] font-semibold ${
+                online
+                    ? sleeping
+                        ? "bg-[#EEF2FF] text-[#3730A3]"
+                        : "bg-[#ECFDF7] text-[#007A58]"
+                    : "bg-[#F2F5F4] text-[#66736E]"
+            }`}
         >
             <span
-                className={`size-1.5 rounded-full ${online
-                    ? "bg-[#10B981]"
-                    : "bg-[#9CA3AF]"
-                    }`}
+                className={`size-1.5 rounded-full ${
+                    online
+                        ? sleeping
+                            ? "bg-[#6366F1]"
+                            : "bg-[#10B981]"
+                        : "bg-[#9CA3AF]"
+                }`}
             />
 
-            {online
-                ? "Online"
-                : "Offline"}
+            {label}
         </span>
     );
 }
@@ -2462,11 +2787,9 @@ function MiniStatus({
             ? "bg-[#EF4444] shadow-[0_0_8px_rgba(239,68,68,0.85)]"
             : ledColor === "YELLOW"
                 ? "bg-[#F59E0B] shadow-[0_0_8px_rgba(245,158,11,0.9)]"
-                : ledColor === "BLUE"
-                    ? "bg-[#3B82F6] shadow-[0_0_8px_rgba(59,130,246,0.85)]"
-                    : ledColor === "GREEN"
-                        ? "bg-[#10B981] shadow-[0_0_8px_rgba(16,185,129,0.85)]"
-                        : "bg-[#9CA3AF]"
+                : ledColor === "GREEN"
+                    ? "bg-[#10B981] shadow-[0_0_8px_rgba(16,185,129,0.85)]"
+                    : "bg-[#9CA3AF]"
         : active
             ? "bg-[#10B981]"
             : "bg-[#AAB3AF]";
@@ -2476,11 +2799,9 @@ function MiniStatus({
             ? "border-[#FCA5A5] bg-[#FFFBFB]"
             : ledColor === "YELLOW"
                 ? "border-[#FCD34D] bg-[#FFFDF2]"
-                : ledColor === "BLUE"
-                    ? "border-[#93C5FD] bg-[#F8FBFF]"
-                    : ledColor === "GREEN"
-                        ? "border-[#A7E4CF] bg-[#F4FBF8]"
-                        : "border-[#E0E7E4] bg-[#F9FBFA]"
+                : ledColor === "GREEN"
+                    ? "border-[#A7E4CF] bg-[#F4FBF8]"
+                    : "border-[#E0E7E4] bg-[#F9FBFA]"
         : "border-[#E0E7E4] bg-[#F9FBFA]";
 
     return (

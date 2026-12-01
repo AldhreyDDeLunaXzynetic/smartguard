@@ -36,11 +36,27 @@ export type DeviceAuthResult = {
     tokenHash: string;
 };
 
-const AUTH_CACHE_TTL_MS = 20_000;
+const AUTH_CACHE_TTL_MS = 300_000;
+const HEARTBEAT_THROTTLE_MS = 4_000;
 const deviceAuthCache = new Map<
     string,
     { device: AuthenticatedDevice; cachedAt: number }
 >();
+const lastHeartbeatWriteByDevice = new Map<string, number>();
+
+export function patchCachedDevice(
+    deviceId: string,
+    patch: Partial<AuthenticatedDevice>,
+) {
+    for (const [key, entry] of deviceAuthCache.entries()) {
+        if (entry.device.id === deviceId) {
+            deviceAuthCache.set(key, {
+                device: { ...entry.device, ...patch },
+                cachedAt: entry.cachedAt,
+            });
+        }
+    }
+}
 
 export async function authenticateDeviceRequest(
     request: Request,
@@ -81,18 +97,23 @@ export async function authenticateDeviceRequest(
         };
     }
 
-    // Fast path: reuse verified device credentials for 20 s to avoid 3 extra
+    // Fast path: reuse verified device credentials for 60 s to avoid extra
     // sequential Supabase round-trips on every ESP-01 poll/ACK/telemetry call!
     const cacheKey = `${normalizedCode}:${tokenHash}`;
     const cached = deviceAuthCache.get(cacheKey);
     if (cached && Date.now() - cached.cachedAt < AUTH_CACHE_TTL_MS) {
         const admin = createAdminClient();
-        const now = new Date().toISOString();
-        void admin
-            .from("devices")
-            .update({ last_seen: now, updated_at: now })
-            .eq("id", cached.device.id)
-            .then(() => undefined, () => undefined);
+        const nowMs = Date.now();
+        const prevHb = lastHeartbeatWriteByDevice.get(cached.device.id) ?? 0;
+        if (nowMs - prevHb >= HEARTBEAT_THROTTLE_MS) {
+            lastHeartbeatWriteByDevice.set(cached.device.id, nowMs);
+            const now = new Date(nowMs).toISOString();
+            void admin
+                .from("devices")
+                .update({ last_seen: now, updated_at: now })
+                .eq("id", cached.device.id)
+                .then(() => undefined, () => undefined);
+        }
         return {
             admin,
             device: cached.device,
@@ -111,10 +132,7 @@ export async function authenticateDeviceRequest(
             .maybeSingle();
 
         if (credentialError) {
-            if (isConnectivityError(credentialError)) {
-                throw credentialError;
-            }
-            return null;
+            throw credentialError;
         }
 
         if (!credential || !credential.is_active) {
@@ -173,10 +191,7 @@ export async function authenticateDeviceRequest(
                 .maybeSingle();
 
             if (legacyRes.error) {
-                if (isConnectivityError(legacyRes.error)) {
-                    throw legacyRes.error;
-                }
-                return null;
+                throw legacyRes.error;
             }
             device = legacyRes.data as Record<string, unknown> | null;
         } else {
@@ -234,21 +249,28 @@ export async function authenticateDeviceRequest(
             tokenHash,
         };
     } catch (err) {
-        if (isConnectivityError(err)) {
-            const offlineDevice = await authenticateDeviceOffline(
-                normalizedCode,
-                tokenHash,
-            );
-            if (!offlineDevice) {
-                return null;
-            }
+        // Fall back to stale in-memory verified credential or local offline snapshot
+        // on any transient Supabase error so valid hardware tokens never get false 401s.
+        if (cached) {
             return {
-                admin: null,
-                device: offlineDevice,
-                offline: true,
+                admin: createAdminClient(),
+                device: cached.device,
+                offline: false,
                 tokenHash,
             };
         }
-        return null;
+        const offlineDevice = await authenticateDeviceOffline(
+            normalizedCode,
+            tokenHash,
+        );
+        if (!offlineDevice) {
+            return null;
+        }
+        return {
+            admin: isConnectivityError(err) ? null : createAdminClient(),
+            device: offlineDevice,
+            offline: isConnectivityError(err),
+            tokenHash,
+        };
     }
 }

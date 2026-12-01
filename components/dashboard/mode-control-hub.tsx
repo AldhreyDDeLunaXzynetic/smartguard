@@ -1,6 +1,7 @@
 "use client";
 
 import {
+    memo,
     useCallback,
     useEffect,
     useMemo,
@@ -143,6 +144,12 @@ export type SensorCheckSnapshot = {
     temp_c?: number;
 };
 
+export type OperationsLiveSyncPayload = {
+    deviceId: string;
+    telemetryRows?: DataLogEntry[];
+    deviceState?: OperationsDeviceState | null;
+};
+
 type ModeControlHubProps = {
     deviceId: string;
     deviceCode: string;
@@ -154,12 +161,14 @@ type ModeControlHubProps = {
     liveTemp: number | null;
     liveRelayOn: boolean;
     liveSafetyState: string;
-    nowMs: number;
     onHardwareStateChanged?: () => void;
     onSensorCheckSnapshot?: (snapshot: SensorCheckSnapshot | null) => void;
+    onLiveDataSync?: (payload: OperationsLiveSyncPayload) => void;
 };
 
-export default function ModeControlHub({
+const MODE_FALLBACK_SYNC_MS = 4_000;
+
+function ModeControlHub({
     deviceId,
     deviceCode,
     deviceName,
@@ -170,14 +179,33 @@ export default function ModeControlHub({
     liveTemp,
     liveRelayOn,
     liveSafetyState,
-    nowMs,
     onHardwareStateChanged,
     onSensorCheckSnapshot,
+    onLiveDataSync,
 }: ModeControlHubProps) {
     const supabase = useMemo(() => createClient(), []);
     const lastHwModeRef = useRef<OperatingMode | null>(null);
     const lastHwLedRef = useRef<string | null>(null);
     const pendingNoticeCmdRef = useRef<{ id?: string; command: string } | null>(null);
+    const userSelectedTabRef = useRef(false);
+    const opsReqSeqRef = useRef(0);
+    const latestDeviceEventMsRef = useRef(0);
+    const pendingModeTargetRef = useRef<{
+        mode: OperatingMode;
+        expiresAt: number;
+    } | null>(null);
+    const onHardwareStateChangedRef = useRef(onHardwareStateChanged);
+    const onSensorCheckSnapshotRef = useRef(onSensorCheckSnapshot);
+    const onLiveDataSyncRef = useRef(onLiveDataSync);
+    useEffect(() => {
+        onHardwareStateChangedRef.current = onHardwareStateChanged;
+    }, [onHardwareStateChanged]);
+    useEffect(() => {
+        onSensorCheckSnapshotRef.current = onSensorCheckSnapshot;
+    }, [onSensorCheckSnapshot]);
+    useEffect(() => {
+        onLiveDataSyncRef.current = onLiveDataSync;
+    }, [onLiveDataSync]);
 
     const [activeTab, setActiveTab] = useState<OperatingMode>("AUTO");
     const [userSelectedTab, setUserSelectedTab] = useState(false);
@@ -201,6 +229,7 @@ export default function ModeControlHub({
     });
 
     const [telemetryLogs, setTelemetryLogs] = useState<DataLogEntry[]>([]);
+    const [scheduledTelemetryLogs, setScheduledTelemetryLogs] = useState<DataLogEntry[]>([]);
     const [sleepLogs, setSleepLogs] = useState<SleepLogEntry[]>([]);
     const [latestSensorCheck, setLatestSensorCheck] = useState<CommandItem | null>(null);
     const [recentCommands, setRecentCommands] = useState<CommandItem[]>([]);
@@ -220,105 +249,174 @@ export default function ModeControlHub({
 
     const isOwner = accessRole === "owner";
 
-    const loadOperations = useCallback(async () => {
-        if (!deviceId) return;
-        setLoadingOps(true);
-        try {
-            const res = await fetch(`/api/devices/${deviceId}/operations`, {
-                cache: "no-store",
+    const updateSensorSnapshot = useCallback((checkCmd: CommandItem | null) => {
+        const cb = onSensorCheckSnapshotRef.current;
+        if (!cb) return;
+        const snap = checkCmd?.ack_payload?.sensorSnapshot;
+        const snapTs = checkCmd?.executed_at ?? checkCmd?.created_at;
+        if (snap && snapTs) {
+            cb({
+                ts: snapTs,
+                voltage_v: snap.voltage_v,
+                current_a: snap.current_a,
+                power_w: snap.power_w,
+                temp_c: snap.temp_c,
             });
-            if (!res.ok) return;
-            const data = await res.json();
+        } else {
+            cb(null);
+        }
+    }, []);
 
-            if (typeof data.accessRole === "string") {
-                setAccessRole(data.accessRole);
-            }
-            if (typeof data.onlineReachable === "boolean") {
-                setOnlineReachable(data.onlineReachable);
-            }
-            if (data.deviceState) {
-                const mode = normalizeMode(data.deviceState.operating_mode);
-                const nextLed = String(data.deviceState.led_state ?? "GREEN").toUpperCase();
-                const hwModeChanged =
-                    lastHwModeRef.current !== null && lastHwModeRef.current !== mode;
-                const hwLedChanged =
-                    lastHwLedRef.current !== null && lastHwLedRef.current !== nextLed;
-                lastHwModeRef.current = mode;
-                lastHwLedRef.current = nextLed;
+    const loadOperations = useCallback(
+        async (options?: { lite?: boolean }) => {
+            if (!deviceId) return;
+            const reqSeq = ++opsReqSeqRef.current;
+            const startedAt = Date.now();
+            setLoadingOps(true);
+            try {
+                const url = options?.lite
+                    ? `/api/devices/${deviceId}/operations?lite=1`
+                    : `/api/devices/${deviceId}/operations`;
+                const res = await fetch(url, { cache: "no-store" });
+                if (!res.ok) return;
+                const data = await res.json();
 
-                setDeviceState({
-                    ...data.deviceState,
-                    operating_mode: mode,
-                    led_state: nextLed,
-                });
-                setLedBrightnessDraft(
-                    typeof data.deviceState.led_brightness === "number"
-                        ? data.deviceState.led_brightness
-                        : 100,
-                );
-                // Always follow real hardware mode transitions (e.g. SW1 physical press)
-                if (!userSelectedTab || hwModeChanged) {
-                    setActiveTab(mode);
-                    if (hwModeChanged) {
-                        setUserSelectedTab(false);
+                // Drop out-of-order responses so stale polls never revert mode/state!
+                if (reqSeq !== opsReqSeqRef.current) return;
+
+                if (typeof data.accessRole === "string") {
+                    setAccessRole(data.accessRole);
+                }
+                if (typeof data.onlineReachable === "boolean") {
+                    setOnlineReachable(data.onlineReachable);
+                }
+
+                // Only apply deviceState if no newer Realtime device update arrived while fetching
+                if (data.deviceState && startedAt >= latestDeviceEventMsRef.current) {
+                    const mode = normalizeMode(data.deviceState.operating_mode);
+                    const nextLed = String(data.deviceState.led_state ?? "GREEN").toUpperCase();
+                    const expectTarget = pendingModeTargetRef.current;
+                    if (expectTarget && Date.now() > expectTarget.expiresAt) {
+                        pendingModeTargetRef.current = null;
+                    }
+                    const activeExpect = pendingModeTargetRef.current;
+                    const staleDuringPendingSwitch =
+                        Boolean(activeExpect) && mode !== activeExpect?.mode;
+
+                    const hwModeChanged =
+                        lastHwModeRef.current !== null && lastHwModeRef.current !== mode;
+                    const hwLedChanged =
+                        lastHwLedRef.current !== null && lastHwLedRef.current !== nextLed;
+
+                    if (!staleDuringPendingSwitch) {
+                        lastHwModeRef.current = mode;
+                        lastHwLedRef.current = nextLed;
+                        if (activeExpect && mode === activeExpect.mode) {
+                            pendingModeTargetRef.current = null;
+                        }
+                        setDeviceState({
+                            ...data.deviceState,
+                            operating_mode: mode,
+                            led_state: nextLed,
+                        });
+                        setLedBrightnessDraft(
+                            typeof data.deviceState.led_brightness === "number"
+                                ? data.deviceState.led_brightness
+                                : 100,
+                        );
+                        // Only follow real hardware mode transitions; never snap back during user tab preview
+                        if (!userSelectedTabRef.current || hwModeChanged) {
+                            setActiveTab(mode);
+                            if (hwModeChanged) {
+                                userSelectedTabRef.current = false;
+                                setUserSelectedTab(false);
+                            }
+                        }
+                        if (hwModeChanged || hwLedChanged) {
+                            onHardwareStateChangedRef.current?.();
+                        }
                     }
                 }
-                if (hwModeChanged || hwLedChanged) {
-                    onHardwareStateChanged?.();
+
+                const nextTelemetryLogs = Array.isArray(data.telemetryLogs)
+                    ? (data.telemetryLogs as DataLogEntry[])
+                    : null;
+                const nextScheduledLogs = Array.isArray(data.scheduledTelemetryLogs)
+                    ? (data.scheduledTelemetryLogs as DataLogEntry[])
+                    : null;
+
+                if (nextTelemetryLogs) {
+                    setTelemetryLogs(nextTelemetryLogs);
                 }
-            }
-            if (Array.isArray(data.telemetryLogs)) {
-                setTelemetryLogs(data.telemetryLogs);
-            }
-            if (Array.isArray(data.sleepLogs)) {
-                setSleepLogs(data.sleepLogs);
-            }
-            const checkCmd = (data.latestSensorCheck ?? null) as CommandItem | null;
-            setLatestSensorCheck(checkCmd);
-            if (onSensorCheckSnapshot) {
-                const snap = checkCmd?.ack_payload?.sensorSnapshot;
-                const snapTs = checkCmd?.executed_at ?? checkCmd?.created_at;
-                if (snap && snapTs) {
-                    onSensorCheckSnapshot({
-                        ts: snapTs,
-                        voltage_v: snap.voltage_v,
-                        current_a: snap.current_a,
-                        power_w: snap.power_w,
-                        temp_c: snap.temp_c,
-                    });
-                } else {
-                    onSensorCheckSnapshot(null);
-                }
-            }
-            if (Array.isArray(data.recentCommands)) {
-                const cmds = data.recentCommands as CommandItem[];
-                setRecentCommands(cmds);
-                const tracked = pendingNoticeCmdRef.current;
-                if (tracked) {
-                    const match = cmds.find((c) =>
-                        tracked.id ? c.id === tracked.id : c.command === tracked.command,
-                    );
-                    if (match && (match.status === "ACKNOWLEDGED" || match.status === "REJECTED")) {
-                        pendingNoticeCmdRef.current = null;
-                        setNotice({
-                            tone: match.status === "ACKNOWLEDGED" ? "success" : "error",
-                            text:
-                                match.status === "ACKNOWLEDGED"
-                                    ? `Hardware acknowledged ${match.command}${match.hardware_message ? ` — ${match.hardware_message}` : "."}`
-                                    : `Hardware rejected ${match.command}${match.hardware_message ? ` — ${match.hardware_message}` : "."}`,
+                if (nextScheduledLogs || nextTelemetryLogs) {
+                    const combinedSched = [
+                        ...(nextScheduledLogs ?? []),
+                        ...(nextTelemetryLogs ?? []).filter(isThreeMinScheduledRecord),
+                    ];
+                    if (combinedSched.length > 0 || nextScheduledLogs) {
+                        setScheduledTelemetryLogs((prev) => {
+                            let acc = nextScheduledLogs ? nextScheduledLogs : prev;
+                            for (const row of combinedSched) {
+                                acc = mergeLogList(acc, row, 30);
+                            }
+                            return acc;
                         });
                     }
                 }
+                if (nextTelemetryLogs || nextScheduledLogs || data.deviceState) {
+                    onLiveDataSyncRef.current?.({
+                        deviceId,
+                        telemetryRows: [
+                            ...(nextTelemetryLogs ?? []),
+                            ...(nextScheduledLogs ?? []),
+                        ],
+                        deviceState: data.deviceState ?? null,
+                    });
+                }
+                if (Array.isArray(data.sleepLogs)) {
+                    setSleepLogs(data.sleepLogs);
+                }
+                if ("latestSensorCheck" in data) {
+                    const checkCmd = (data.latestSensorCheck ?? null) as CommandItem | null;
+                    setLatestSensorCheck(checkCmd);
+                    updateSensorSnapshot(checkCmd);
+                }
+                if (Array.isArray(data.recentCommands)) {
+                    const cmds = data.recentCommands as CommandItem[];
+                    setRecentCommands(cmds);
+                    const tracked = pendingNoticeCmdRef.current;
+                    if (tracked) {
+                        const match = cmds.find((c) =>
+                            tracked.id ? c.id === tracked.id : c.command === tracked.command,
+                        );
+                        if (
+                            match &&
+                            (match.status === "ACKNOWLEDGED" || match.status === "REJECTED")
+                        ) {
+                            pendingNoticeCmdRef.current = null;
+                            setNotice({
+                                tone: match.status === "ACKNOWLEDGED" ? "success" : "error",
+                                text:
+                                    match.status === "ACKNOWLEDGED"
+                                        ? `Hardware acknowledged ${match.command}${match.hardware_message ? ` — ${match.hardware_message}` : "."}`
+                                        : `Hardware rejected ${match.command}${match.hardware_message ? ` — ${match.hardware_message}` : "."}`,
+                            });
+                        }
+                    }
+                }
+                if (data.syncStatus) {
+                    setSyncStatus(data.syncStatus);
+                }
+            } catch {
+                // Retain last known local UI state if offline
+            } finally {
+                if (reqSeq === opsReqSeqRef.current) {
+                    setLoadingOps(false);
+                }
             }
-            if (data.syncStatus) {
-                setSyncStatus(data.syncStatus);
-            }
-        } catch {
-            // Retain last known local UI state if offline
-        } finally {
-            setLoadingOps(false);
-        }
-    }, [deviceId, userSelectedTab, onSensorCheckSnapshot, onHardwareStateChanged]);
+        },
+        [deviceId, updateSensorSnapshot],
+    );
 
     const [prevDeviceId, setPrevDeviceId] = useState(deviceId);
     if (prevDeviceId !== deviceId) {
@@ -329,11 +427,21 @@ export default function ModeControlHub({
     useEffect(() => {
         lastHwModeRef.current = null;
         lastHwLedRef.current = null;
+        pendingModeTargetRef.current = null;
+        latestDeviceEventMsRef.current = 0;
+        userSelectedTabRef.current = false;
     }, [deviceId]);
 
-    // Instant live sync for hardware LED, Relay, Buzzer & Operating Mode changes (no refresh needed!)
+    useEffect(() => {
+        userSelectedTabRef.current = userSelectedTab;
+    }, [userSelectedTab]);
+
+    // Instant live sync for hardware LED, Relay, Buzzer, Mode & Command ACKs
+    // Applies Realtime payload directly in <1 ms with zero redundant refetch storms!
     useEffect(() => {
         if (!deviceId) return;
+        let cancelled = false;
+        let sleepRefreshTimer: number | null = null;
         const channel = supabase
             .channel(`mode-hub-device-${deviceId}`)
             .on(
@@ -347,12 +455,17 @@ export default function ModeControlHub({
                 (payload) => {
                     const row = payload.new as Record<string, unknown> | undefined;
                     if (!row) return;
+                    latestDeviceEventMsRef.current = Date.now();
                     const mode = normalizeMode(row.operating_mode);
                     const nextLed = String(row.led_state ?? "GREEN").toUpperCase();
                     const hwModeChanged =
                         lastHwModeRef.current !== null && lastHwModeRef.current !== mode;
                     lastHwModeRef.current = mode;
                     lastHwLedRef.current = nextLed;
+
+                    if (pendingModeTargetRef.current?.mode === mode) {
+                        pendingModeTargetRef.current = null;
+                    }
 
                     setDeviceState((prev) => ({
                         ...prev,
@@ -384,6 +497,10 @@ export default function ModeControlHub({
                             typeof row.sensors_powered === "boolean"
                                 ? row.sensors_powered
                                 : mode !== "SLEEP",
+                        log_interval_s:
+                            typeof row.log_interval_s === "number"
+                                ? row.log_interval_s
+                                : prev.log_interval_s,
                         safety_state:
                             typeof row.safety_state === "string"
                                 ? row.safety_state
@@ -398,19 +515,174 @@ export default function ModeControlHub({
                                 : prev.last_seen,
                     }));
 
-                    if (hwModeChanged) {
-                        setActiveTab(mode);
-                        setUserSelectedTab(false);
+                    if (typeof row.led_brightness === "number") {
+                        setLedBrightnessDraft(row.led_brightness);
                     }
-                    onHardwareStateChanged?.();
+
+                    if (hwModeChanged) {
+                        userSelectedTabRef.current = false;
+                        setUserSelectedTab(false);
+                        setActiveTab(mode);
+                    }
                 },
             )
-            .subscribe();
+            .on(
+                "postgres_changes",
+                {
+                    event: "*",
+                    schema: "public",
+                    table: "commands",
+                    filter: `device_id=eq.${deviceId}`,
+                },
+                (payload) => {
+                    if (payload.eventType === "DELETE") {
+                        const deletedId = (payload.old as { id?: string } | undefined)?.id;
+                        if (deletedId) {
+                            setRecentCommands((prev) =>
+                                prev.filter((item) => item.id !== deletedId),
+                            );
+                        }
+                        return;
+                    }
+
+                    const raw = payload.new as CommandItem | undefined;
+                    if (!raw || !raw.id) return;
+
+                    setRecentCommands((prev) => {
+                        const next = [
+                            raw,
+                            ...prev.filter((item) => item.id !== raw.id),
+                        ];
+                        next.sort(
+                            (a, b) =>
+                                new Date(b.created_at).getTime() -
+                                new Date(a.created_at).getTime(),
+                        );
+                        return next.slice(0, 20);
+                    });
+
+                    const status = String(raw.status ?? "").toUpperCase();
+                    if (
+                        raw.command === "READ_SENSORS" &&
+                        status === "ACKNOWLEDGED"
+                    ) {
+                        setLatestSensorCheck(raw);
+                        updateSensorSnapshot(raw);
+                    }
+
+                    const tracked = pendingNoticeCmdRef.current;
+                    if (
+                        tracked &&
+                        (tracked.id ? raw.id === tracked.id : raw.command === tracked.command) &&
+                        (status === "ACKNOWLEDGED" || status === "REJECTED")
+                    ) {
+                        pendingNoticeCmdRef.current = null;
+                        setNotice({
+                            tone: status === "ACKNOWLEDGED" ? "success" : "error",
+                            text:
+                                status === "ACKNOWLEDGED"
+                                    ? `Hardware acknowledged ${raw.command}${raw.hardware_message ? ` — ${raw.hardware_message}` : "."}`
+                                    : `Hardware rejected ${raw.command}${raw.hardware_message ? ` — ${raw.hardware_message}` : "."}`,
+                        });
+                    }
+
+                    // Lazy-refresh sleep logs in background only after sleep/wake ACKs settle
+                    if (
+                        status === "ACKNOWLEDGED" &&
+                        (raw.command === "SLEEP_CMD" ||
+                            raw.command === "WAKE_CMD" ||
+                            raw.command === "SET_MODE_AUTO" ||
+                            raw.command === "SET_MODE_MAINTENANCE")
+                    ) {
+                        if (sleepRefreshTimer !== null) {
+                            window.clearTimeout(sleepRefreshTimer);
+                        }
+                        sleepRefreshTimer = window.setTimeout(() => {
+                            if (!cancelled) void loadOperations();
+                        }, 350);
+                    }
+                },
+            )
+            .on(
+                "postgres_changes",
+                {
+                    event: "*",
+                    schema: "public",
+                    table: "sleep_logs",
+                    filter: `device_id=eq.${deviceId}`,
+                },
+                (payload) => {
+                    if (payload.eventType === "DELETE") {
+                        const deletedId = (payload.old as { id?: string } | undefined)?.id;
+                        if (deletedId) {
+                            setSleepLogs((prev) => prev.filter((item) => item.id !== deletedId));
+                        }
+                        return;
+                    }
+                    const row = payload.new as SleepLogEntry | undefined;
+                    if (!row || !row.id) return;
+                    setSleepLogs((prev) => {
+                        const next = [row, ...prev.filter((item) => item.id !== row.id)];
+                        next.sort(
+                            (a, b) =>
+                                new Date(b.started_at).getTime() -
+                                new Date(a.started_at).getTime(),
+                        );
+                        return next.slice(0, 40);
+                    });
+                },
+            )
+            .on(
+                "postgres_changes",
+                {
+                    event: "INSERT",
+                    schema: "public",
+                    table: "telemetry",
+                    filter: `device_id=eq.${deviceId}`,
+                },
+                (payload) => {
+                    const row = payload.new as DataLogEntry | undefined;
+                    if (!row || !row.ts) return;
+                    setTelemetryLogs((prev) => mergeLogList(prev, row, 60));
+                    if (isThreeMinScheduledRecord(row)) {
+                        setScheduledTelemetryLogs((prev) => mergeLogList(prev, row, 30));
+                    }
+                    onLiveDataSyncRef.current?.({
+                        deviceId,
+                        telemetryRows: [row],
+                    });
+                },
+            );
+
+        async function connectChannel() {
+            const {
+                data: { session },
+            } = await supabase.auth.getSession();
+            if (session?.access_token) {
+                supabase.realtime.setAuth(session.access_token);
+            }
+            if (!cancelled) {
+                channel.subscribe();
+            }
+        }
+        const {
+            data: { subscription: authSubscription },
+        } = supabase.auth.onAuthStateChange((_event, session) => {
+            if (session?.access_token) {
+                supabase.realtime.setAuth(session.access_token);
+            }
+        });
+        void connectChannel();
 
         return () => {
+            cancelled = true;
+            authSubscription.unsubscribe();
+            if (sleepRefreshTimer !== null) {
+                window.clearTimeout(sleepRefreshTimer);
+            }
             void supabase.removeChannel(channel);
         };
-    }, [deviceId, supabase, onHardwareStateChanged]);
+    }, [deviceId, supabase, updateSensorSnapshot, loadOperations]);
 
     useEffect(() => {
         const initTimer = window.setTimeout(() => {
@@ -418,10 +690,20 @@ export default function ModeControlHub({
         }, 0);
         const timer = window.setInterval(() => {
             void loadOperations();
-        }, 2000);
+        }, MODE_FALLBACK_SYNC_MS);
+        function handleResumeOps() {
+            if (typeof document !== "undefined" && document.hidden) return;
+            void loadOperations();
+        }
+        window.addEventListener("focus", handleResumeOps);
+        window.addEventListener("online", handleResumeOps);
+        document.addEventListener("visibilitychange", handleResumeOps);
         return () => {
             window.clearTimeout(initTimer);
             window.clearInterval(timer);
+            window.removeEventListener("focus", handleResumeOps);
+            window.removeEventListener("online", handleResumeOps);
+            document.removeEventListener("visibilitychange", handleResumeOps);
         };
     }, [loadOperations]);
 
@@ -506,6 +788,23 @@ export default function ModeControlHub({
             return;
         }
 
+        if (command === "SET_MODE_MAINTENANCE") {
+            pendingModeTargetRef.current = {
+                mode: "MAINTENANCE",
+                expiresAt: Date.now() + 20_000,
+            };
+        } else if (command === "SET_MODE_AUTO" || command === "WAKE_CMD") {
+            pendingModeTargetRef.current = {
+                mode: "AUTO",
+                expiresAt: Date.now() + 20_000,
+            };
+        } else if (command === "SLEEP_CMD") {
+            pendingModeTargetRef.current = {
+                mode: "SLEEP",
+                expiresAt: Date.now() + 20_000,
+            };
+        }
+
         setSendingCommand(command);
         setNotice(null);
 
@@ -523,6 +822,34 @@ export default function ModeControlHub({
             if (!res.ok) {
                 throw new Error(data.error || "Failed to queue command.");
             }
+            const createdCmd = data.command as CommandItem | undefined;
+            if (createdCmd?.id) {
+                setRecentCommands((prev) => {
+                    const isModeCmd = [
+                        "SET_MODE_AUTO",
+                        "SET_MODE_MAINTENANCE",
+                        "SLEEP_CMD",
+                        "WAKE_CMD",
+                    ].includes(command);
+                    const filtered = prev.filter((item) => {
+                        if (item.id === createdCmd.id) return false;
+                        if (
+                            isModeCmd &&
+                            item.status === "PENDING" &&
+                            [
+                                "SET_MODE_AUTO",
+                                "SET_MODE_MAINTENANCE",
+                                "SLEEP_CMD",
+                                "WAKE_CMD",
+                            ].includes(item.command)
+                        ) {
+                            return false;
+                        }
+                        return true;
+                    });
+                    return [createdCmd, ...filtered].slice(0, 20);
+                });
+            }
             pendingNoticeCmdRef.current = {
                 id: typeof data.command?.id === "string" ? data.command.id : undefined,
                 command,
@@ -531,9 +858,8 @@ export default function ModeControlHub({
                 tone: "info",
                 text: data.message || `${command} queued for hardware acknowledgement.`,
             });
-            await loadOperations();
-            onHardwareStateChanged?.();
         } catch (err) {
+            pendingModeTargetRef.current = null;
             setNotice({
                 tone: "error",
                 text:
@@ -570,6 +896,12 @@ export default function ModeControlHub({
             if (!res.ok) {
                 throw new Error(data.error || "Failed to delete pending command.");
             }
+            setRecentCommands((prev) =>
+                prev.filter((item) => {
+                    if (item.status !== "PENDING") return true;
+                    return commandId ? item.id !== commandId : false;
+                }),
+            );
             if (
                 !commandId ||
                 pendingNoticeCmdRef.current?.id === commandId
@@ -580,8 +912,6 @@ export default function ModeControlHub({
                 tone: "success",
                 text: data.message || "Pending command deleted.",
             });
-            await loadOperations();
-            onHardwareStateChanged?.();
         } catch (err) {
             setNotice({
                 tone: "error",
@@ -598,6 +928,11 @@ export default function ModeControlHub({
     const pendingCommands = useMemo(
         () => recentCommands.filter((c) => c.status === "PENDING"),
         [recentCommands],
+    );
+
+    const pendingCommandTypes = useMemo(
+        () => new Set(pendingCommands.map((c) => c.command)),
+        [pendingCommands],
     );
 
     const recommendationsEval = useMemo(
@@ -625,28 +960,81 @@ export default function ModeControlHub({
         ],
     );
 
+    const latestThreeMinRecord = scheduledTelemetryLogs[0] ?? null;
+    const sleepVoltage = toFiniteNumberOrNull(latestThreeMinRecord?.voltage_v);
+    const sleepCurrent = toFiniteNumberOrNull(latestThreeMinRecord?.current_a);
+    const sleepPower = toFiniteNumberOrNull(latestThreeMinRecord?.power_w);
+    const sleepTemp = toFiniteNumberOrNull(
+        latestThreeMinRecord?.temp_c ?? latestThreeMinRecord?.temperature_c,
+    );
+
+    const sleepRecommendationsEval = useMemo(
+        () =>
+            evaluateRecommendations({
+                voltageV: sleepVoltage,
+                currentA: sleepCurrent,
+                powerW: sleepPower,
+                tempC: sleepTemp,
+                relayOn:
+                    typeof latestThreeMinRecord?.relay_on === "boolean"
+                        ? latestThreeMinRecord.relay_on
+                        : (deviceState.relay_on ?? liveRelayOn),
+                ratedCurrentA,
+                operatingMode: "SLEEP",
+                isSleeping: deviceState.is_sleeping,
+                safetyState:
+                    typeof latestThreeMinRecord?.safety_state === "string"
+                        ? latestThreeMinRecord.safety_state
+                        : (deviceState.safety_state || liveSafetyState),
+            }),
+        [
+            sleepVoltage,
+            sleepCurrent,
+            sleepPower,
+            sleepTemp,
+            latestThreeMinRecord,
+            deviceState.relay_on,
+            deviceState.is_sleeping,
+            deviceState.safety_state,
+            liveRelayOn,
+            ratedCurrentA,
+            liveSafetyState,
+        ],
+    );
+
     const visibleTelemetryLogs = useMemo(() => {
         if (!logFilterScheduledOnly) return telemetryLogs.slice(0, 25);
-        const scheduled = telemetryLogs.filter((r) => Boolean(r.is_scheduled_log));
-        return (scheduled.length > 0 ? scheduled : telemetryLogs).slice(0, 25);
-    }, [telemetryLogs, logFilterScheduledOnly]);
+        const scheduled =
+            scheduledTelemetryLogs.length > 0
+                ? scheduledTelemetryLogs
+                : telemetryLogs.filter(isThreeMinScheduledRecord);
+        return scheduled.slice(0, 25);
+    }, [telemetryLogs, scheduledTelemetryLogs, logFilterScheduledOnly]);
 
     const activeSleepSession = useMemo(
         () => sleepLogs.find((s) => s.status === "SLEEPING") ?? null,
         [sleepLogs],
     );
 
-    const liveSleepElapsedLabel = useMemo(() => {
-        if (!deviceState.is_sleeping) return "—";
-        const startStr =
-            activeSleepSession?.started_at ?? deviceState.sleep_state_changed_at;
-        if (!startStr || nowMs <= 0) return "Sleeping...";
-        const elapsedS = Math.max(
-            0,
-            Math.floor((nowMs - new Date(startStr).getTime()) / 1000),
-        );
-        return formatDuration(elapsedS);
-    }, [deviceState.is_sleeping, deviceState.sleep_state_changed_at, activeSleepSession, nowMs]);
+    const sleepStartedAt =
+        activeSleepSession?.started_at ?? deviceState.sleep_state_changed_at;
+
+    const sendingModeGroup =
+        sendingCommand === "SET_MODE_AUTO" ||
+        sendingCommand === "SET_MODE_MAINTENANCE" ||
+        sendingCommand === "SLEEP_CMD" ||
+        sendingCommand === "WAKE_CMD";
+    const sendingRelayGroup =
+        sendingCommand === "TURN_ON" ||
+        sendingCommand === "TURN_OFF" ||
+        sendingCommand === "RESET_TRIP";
+    const sendingBuzzerGroup =
+        sendingCommand === "TEST_BUZZER_ON" ||
+        sendingCommand === "TEST_BUZZER_OFF" ||
+        sendingCommand === "TEST_BUZZER_BEEP";
+    const sendingLedGroup = Boolean(
+        sendingCommand && sendingCommand.startsWith("TEST_LED_"),
+    );
 
     function handleExportPdf() {
         downloadSmartGuardPdf(
@@ -738,6 +1126,12 @@ export default function ModeControlHub({
                             <span className="rounded-full bg-[#F2F5F4] px-2.5 py-1 text-[10px] font-semibold text-[#53615C]">
                                 Active Mode: {deviceState.operating_mode}
                             </span>
+
+                            {!isOwner ? (
+                                <span className="rounded-full bg-[#EEF2FF] px-2.5 py-1 text-[10px] font-semibold text-[#3730A3]">
+                                    Viewer · Read-Only Readings
+                                </span>
+                            ) : null}
                         </div>
 
                         <p className="mt-1.5 text-[11px] text-[#66736E]">
@@ -782,7 +1176,7 @@ export default function ModeControlHub({
                             {
                                 id: "MAINTENANCE" as OperatingMode,
                                 title: "MAINTENANCE Mode",
-                                desc: "Pause auto protection; test sensors, relay, buzzer & RGB LED",
+                                desc: "Pause auto protection; test sensors, relay, buzzer & R-Y-G LED",
                                 icon: Wrench,
                             },
                             {
@@ -801,6 +1195,7 @@ export default function ModeControlHub({
                                 key={item.id}
                                 type="button"
                                 onClick={() => {
+                                    userSelectedTabRef.current = true;
                                     setActiveTab(item.id);
                                     setUserSelectedTab(true);
                                 }}
@@ -1065,7 +1460,15 @@ export default function ModeControlHub({
                             </div>
                             <button
                                 type="button"
-                                disabled={!isOwner || sendingCommand !== null}
+                                disabled={
+                                    !isOwner ||
+                                    sendingModeGroup ||
+                                    pendingCommandTypes.has(
+                                        deviceState.is_sleeping
+                                            ? "WAKE_CMD"
+                                            : "SET_MODE_AUTO",
+                                    )
+                                }
                                 onClick={() =>
                                     void sendHardwareCommand(
                                         deviceState.is_sleeping
@@ -1073,7 +1476,7 @@ export default function ModeControlHub({
                                             : "SET_MODE_AUTO",
                                     )
                                 }
-                                className="inline-flex h-8 items-center gap-1.5 rounded-[8px] bg-[#007A58] px-3 text-[11px] font-semibold text-white hover:bg-[#00664A] disabled:opacity-50"
+                                className="inline-flex h-8 items-center gap-1.5 rounded-[8px] bg-[#007A58] px-3 text-[11px] font-semibold text-white hover:bg-[#00664A] disabled:cursor-not-allowed disabled:opacity-45"
                             >
                                 Activate AUTO Mode
                             </button>
@@ -1081,75 +1484,7 @@ export default function ModeControlHub({
                     ) : null}
 
                     {/* RECOMMENDATIONS PANEL */}
-                    <div className="overflow-hidden rounded-[16px] border border-[#D9E1DE] bg-white">
-                        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#E6ECE9] px-5 py-4 sm:px-6">
-                            <div>
-                                <h3 className="text-[15px] font-semibold text-[#17211D]">
-                                    Smart Recommendations & Threshold Diagnostics
-                                </h3>
-                                <p className="mt-0.5 text-[11px] text-[#82938C]">
-                                    Automated safety suggestions based on live ZMPT101B voltage, ACS712 current, and DS18B20 temperature readings
-                                </p>
-                            </div>
-                            <span
-                                className={`rounded-full px-2.5 py-1 text-[10px] font-semibold uppercase ${
-                                    recommendationsEval.overallSeverity === "CRITICAL"
-                                        ? "bg-[#FFF1F1] text-[#A12A2A]"
-                                        : recommendationsEval.overallSeverity === "WARNING"
-                                            ? "bg-[#FFF8E8] text-[#9A6200]"
-                                            : "bg-[#ECFDF7] text-[#007A58]"
-                                }`}
-                            >
-                                Status: {recommendationsEval.overallSeverity}
-                            </span>
-                        </div>
-
-                        <div className="grid gap-3 p-5 sm:grid-cols-2 sm:px-6">
-                            {recommendationsEval.recommendations.map((rec) => {
-                                const toneStyle =
-                                    rec.severity === "CRITICAL"
-                                        ? "border-[#F1CCCC] bg-[#FFF6F6] text-[#8B2020]"
-                                        : rec.severity === "WARNING"
-                                            ? "border-[#F3DFB1] bg-[#FFF8E8] text-[#8A5300]"
-                                            : rec.severity === "INFO"
-                                                ? "border-[#D6E6E0] bg-[#F7FBF9] text-[#33413C]"
-                                                : "border-[#A7E4CF] bg-[#ECFDF7]/60 text-[#00664A]";
-
-                                return (
-                                    <div
-                                        key={rec.id}
-                                        className={`rounded-[12px] border p-4 ${toneStyle}`}
-                                    >
-                                        <div className="flex items-start justify-between gap-2">
-                                            <div className="flex items-center gap-2">
-                                                {rec.severity === "CRITICAL" ? (
-                                                    <ShieldAlert className="size-4 shrink-0" />
-                                                ) : rec.severity === "WARNING" ? (
-                                                    <AlertTriangle className="size-4 shrink-0" />
-                                                ) : rec.severity === "INFO" ? (
-                                                    <Info className="size-4 shrink-0" />
-                                                ) : (
-                                                    <CheckCircle2 className="size-4 shrink-0" />
-                                                )}
-                                                <p className="text-[12px] font-semibold">
-                                                    {rec.title}
-                                                </p>
-                                            </div>
-                                            <span className="shrink-0 rounded-full bg-white/80 px-2 py-0.5 font-mono text-[10px] font-semibold text-[#33413C]">
-                                                {rec.readingLabel}
-                                            </span>
-                                        </div>
-                                        <p className="mt-2 text-[11px] leading-5 opacity-90">
-                                            {rec.suggestion}
-                                        </p>
-                                        <p className="mt-2 text-[10px] font-medium opacity-75">
-                                            Threshold rule: {rec.thresholdLabel}
-                                        </p>
-                                    </div>
-                                );
-                            })}
-                        </div>
-                    </div>
+                    <RecommendationsCard evaluation={recommendationsEval} />
 
                     {/* DATABASE SENSOR LOG TABLE (3-5 MIN LOG INTERVAL) */}
                     <SensorLogTableCard
@@ -1189,22 +1524,30 @@ export default function ModeControlHub({
                             {deviceState.operating_mode !== "MAINTENANCE" ? (
                                 <button
                                     type="button"
-                                    disabled={!isOwner || sendingCommand !== null}
+                                    disabled={
+                                        !isOwner ||
+                                        sendingModeGroup ||
+                                        pendingCommandTypes.has("SET_MODE_MAINTENANCE")
+                                    }
                                     onClick={() =>
                                         void sendHardwareCommand("SET_MODE_MAINTENANCE")
                                     }
-                                    className="inline-flex h-9 items-center gap-1.5 rounded-[8px] bg-[#1D4ED8] px-3.5 text-[11px] font-semibold text-white hover:bg-[#1E40AF] disabled:opacity-50"
+                                    className="inline-flex h-9 items-center gap-1.5 rounded-[8px] bg-[#1D4ED8] px-3.5 text-[11px] font-semibold text-white hover:bg-[#1E40AF] disabled:cursor-not-allowed disabled:opacity-45"
                                 >
                                     Enter MAINTENANCE Mode
                                 </button>
                             ) : (
                                 <button
                                     type="button"
-                                    disabled={!isOwner || sendingCommand !== null}
+                                    disabled={
+                                        !isOwner ||
+                                        sendingModeGroup ||
+                                        pendingCommandTypes.has("SET_MODE_AUTO")
+                                    }
                                     onClick={() =>
                                         void sendHardwareCommand("SET_MODE_AUTO")
                                     }
-                                    className="inline-flex h-9 items-center gap-1.5 rounded-[8px] bg-[#007A58] px-3.5 text-[11px] font-semibold text-white hover:bg-[#00664A] disabled:opacity-50"
+                                    className="inline-flex h-9 items-center gap-1.5 rounded-[8px] bg-[#007A58] px-3.5 text-[11px] font-semibold text-white hover:bg-[#00664A] disabled:cursor-not-allowed disabled:opacity-45"
                                 >
                                     Resume AUTO Mode
                                 </button>
@@ -1226,7 +1569,7 @@ export default function ModeControlHub({
                                 </div>
                                 <button
                                     type="button"
-                                    disabled={!isOwner || sendingCommand !== null}
+                                    disabled={!isOwner || sendingCommand === "READ_SENSORS"}
                                     onClick={() =>
                                         void sendHardwareCommand("READ_SENSORS")
                                     }
@@ -1344,31 +1687,55 @@ export default function ModeControlHub({
                                         <div className="flex flex-wrap gap-1.5">
                                             <button
                                                 type="button"
-                                                disabled={!isOwner || sendingCommand !== null}
+                                                disabled={
+                                                    !isOwner ||
+                                                    sendingRelayGroup ||
+                                                    deviceState.relay_on ||
+                                                    pendingCommandTypes.has("TURN_ON")
+                                                }
                                                 onClick={() =>
                                                     void sendHardwareCommand("TURN_ON")
                                                 }
-                                                className="h-8 rounded-[7px] bg-[#007A58] px-3 text-[11px] font-semibold text-white hover:bg-[#00664A] disabled:opacity-50"
+                                                className="h-8 rounded-[7px] bg-[#007A58] px-3 text-[11px] font-semibold text-white hover:bg-[#00664A] disabled:cursor-not-allowed disabled:opacity-45"
                                             >
-                                                Relay ON
+                                                {deviceState.relay_on
+                                                    ? "Relay ON (Active)"
+                                                    : pendingCommandTypes.has("TURN_ON")
+                                                        ? "Turning ON..."
+                                                        : "Relay ON"}
                                             </button>
                                             <button
                                                 type="button"
-                                                disabled={!isOwner || sendingCommand !== null}
+                                                disabled={
+                                                    !isOwner ||
+                                                    sendingRelayGroup ||
+                                                    !deviceState.relay_on ||
+                                                    pendingCommandTypes.has("TURN_OFF")
+                                                }
                                                 onClick={() =>
                                                     void sendHardwareCommand("TURN_OFF")
                                                 }
-                                                className="h-8 rounded-[7px] bg-[#9D3030] px-3 text-[11px] font-semibold text-white hover:bg-[#842626] disabled:opacity-50"
+                                                className="h-8 rounded-[7px] bg-[#9D3030] px-3 text-[11px] font-semibold text-white hover:bg-[#842626] disabled:cursor-not-allowed disabled:opacity-45"
                                             >
-                                                Relay OFF
+                                                {!deviceState.relay_on
+                                                    ? "Relay OFF (Active)"
+                                                    : pendingCommandTypes.has("TURN_OFF")
+                                                        ? "Turning OFF..."
+                                                        : "Relay OFF"}
                                             </button>
                                             <button
                                                 type="button"
-                                                disabled={!isOwner || sendingCommand !== null}
+                                                disabled={
+                                                    !isOwner ||
+                                                    sendingRelayGroup ||
+                                                    (deviceState.safety_state !== "TRIPPED" &&
+                                                        deviceState.safety_state !== "FAULT") ||
+                                                    pendingCommandTypes.has("RESET_TRIP")
+                                                }
                                                 onClick={() =>
                                                     void sendHardwareCommand("RESET_TRIP")
                                                 }
-                                                className="inline-flex h-8 items-center gap-1 rounded-[7px] border border-[#D9E1DE] bg-white px-2.5 text-[11px] font-semibold text-[#33413C] hover:bg-[#F2F5F4] disabled:opacity-50"
+                                                className="inline-flex h-8 items-center gap-1 rounded-[7px] border border-[#D9E1DE] bg-white px-2.5 text-[11px] font-semibold text-[#33413C] hover:bg-[#F2F5F4] disabled:cursor-not-allowed disabled:opacity-45"
                                             >
                                                 <RotateCcw className="size-3" />
                                                 Reset Trip
@@ -1392,45 +1759,59 @@ export default function ModeControlHub({
                                         <div className="flex flex-wrap gap-1.5">
                                             <button
                                                 type="button"
-                                                disabled={!isOwner || sendingCommand !== null}
+                                                disabled={
+                                                    !isOwner ||
+                                                    sendingBuzzerGroup ||
+                                                    pendingCommandTypes.has("TEST_BUZZER_BEEP")
+                                                }
                                                 onClick={() =>
                                                     void sendHardwareCommand("TEST_BUZZER_BEEP")
                                                 }
-                                                className="inline-flex h-8 items-center gap-1 rounded-[7px] bg-[#007A58] px-3 text-[11px] font-semibold text-white hover:bg-[#00664A] disabled:opacity-50"
+                                                className="inline-flex h-8 items-center gap-1 rounded-[7px] bg-[#007A58] px-3 text-[11px] font-semibold text-white hover:bg-[#00664A] disabled:cursor-not-allowed disabled:opacity-45"
                                             >
                                                 <BellRing className="size-3" />
                                                 3x Beep Test
                                             </button>
                                             <button
                                                 type="button"
-                                                disabled={!isOwner || sendingCommand !== null}
+                                                disabled={
+                                                    !isOwner ||
+                                                    sendingBuzzerGroup ||
+                                                    deviceState.buzzer_on ||
+                                                    pendingCommandTypes.has("TEST_BUZZER_ON")
+                                                }
                                                 onClick={() =>
                                                     void sendHardwareCommand("TEST_BUZZER_ON")
                                                 }
-                                                className="h-8 rounded-[7px] border border-[#D9E1DE] bg-white px-2.5 text-[11px] font-semibold text-[#33413C] hover:bg-[#F2F5F4] disabled:opacity-50"
+                                                className="h-8 rounded-[7px] border border-[#D9E1DE] bg-white px-2.5 text-[11px] font-semibold text-[#33413C] hover:bg-[#F2F5F4] disabled:cursor-not-allowed disabled:opacity-45"
                                             >
-                                                ON
+                                                {deviceState.buzzer_on ? "ON ●" : "ON"}
                                             </button>
                                             <button
                                                 type="button"
-                                                disabled={!isOwner || sendingCommand !== null}
+                                                disabled={
+                                                    !isOwner ||
+                                                    sendingBuzzerGroup ||
+                                                    !deviceState.buzzer_on ||
+                                                    pendingCommandTypes.has("TEST_BUZZER_OFF")
+                                                }
                                                 onClick={() =>
                                                     void sendHardwareCommand("TEST_BUZZER_OFF")
                                                 }
-                                                className="h-8 rounded-[7px] border border-[#D9E1DE] bg-white px-2.5 text-[11px] font-semibold text-[#33413C] hover:bg-[#F2F5F4] disabled:opacity-50"
+                                                className="h-8 rounded-[7px] border border-[#D9E1DE] bg-white px-2.5 text-[11px] font-semibold text-[#33413C] hover:bg-[#F2F5F4] disabled:cursor-not-allowed disabled:opacity-45"
                                             >
-                                                OFF
+                                                {!deviceState.buzzer_on ? "OFF ●" : "OFF"}
                                             </button>
                                         </div>
                                     </div>
                                 </div>
 
-                                {/* 3. RGB Status LED Control + PWM Brightness */}
+                                {/* 3. Status Indicator LED Control (Red / Yellow / Green) + PWM */}
                                 <div className="rounded-[12px] border border-[#E0E7E4] p-4">
                                     <div className="flex items-center justify-between gap-2">
                                         <div>
                                             <p className="text-[12px] font-semibold text-[#17211D]">
-                                                3. RGB Status Indicator LED
+                                                3. Status Indicator LED (Red / Yellow / Green)
                                             </p>
                                             <p className="text-[10px] text-[#82938C]">
                                                 Current: {deviceState.led_state} · Brightness{" "}
@@ -1443,9 +1824,8 @@ export default function ModeControlHub({
                                         {(
                                             [
                                                 ["TEST_LED_RED", "RED", "Red", "bg-[#DC2626] text-white"],
-                                                ["TEST_LED_GREEN", "GREEN", "Green", "bg-[#059669] text-white"],
-                                                ["TEST_LED_BLUE", "BLUE", "Blue", "bg-[#2563EB] text-white"],
                                                 ["TEST_LED_YELLOW", "YELLOW", "Yellow", "bg-[#D97706] text-white"],
+                                                ["TEST_LED_GREEN", "GREEN", "Green", "bg-[#059669] text-white"],
                                                 ["TEST_LED_OFF", "OFF", "OFF", "bg-[#33413C] text-white"],
                                             ] as const
                                         ).map(([cmd, colorKey, label, cls]) => {
@@ -1455,12 +1835,17 @@ export default function ModeControlHub({
                                                 <button
                                                     key={cmd}
                                                     type="button"
-                                                    disabled={!isOwner || sendingCommand !== null}
+                                                    disabled={
+                                                        !isOwner ||
+                                                        sendingLedGroup ||
+                                                        isLit ||
+                                                        pendingCommandTypes.has(cmd)
+                                                    }
                                                     onClick={() => void sendHardwareCommand(cmd)}
-                                                    className={`h-8 rounded-[7px] px-3 text-[11px] font-semibold transition hover:opacity-90 disabled:opacity-50 ${cls} ${
+                                                    className={`h-8 rounded-[7px] px-3 text-[11px] font-semibold transition hover:opacity-90 disabled:cursor-not-allowed ${cls} ${
                                                         isLit
-                                                            ? "ring-2 ring-[#17211D] ring-offset-2"
-                                                            : "opacity-80"
+                                                            ? "ring-2 ring-[#17211D] ring-offset-2 opacity-100"
+                                                            : "opacity-85 disabled:opacity-45"
                                                     }`}
                                                 >
                                                     {label}
@@ -1492,14 +1877,19 @@ export default function ModeControlHub({
                                         />
                                         <button
                                             type="button"
-                                            disabled={!isOwner || sendingCommand !== null}
+                                            disabled={
+                                                !isOwner ||
+                                                sendingLedGroup ||
+                                                ledBrightnessDraft === deviceState.led_brightness ||
+                                                pendingCommandTypes.has("TEST_LED_PWM")
+                                            }
                                             onClick={() =>
                                                 void sendHardwareCommand(
                                                     "TEST_LED_PWM",
                                                     ledBrightnessDraft,
                                                 )
                                             }
-                                            className="h-8 rounded-[7px] bg-[#007A58] px-3 text-[11px] font-semibold text-white hover:bg-[#00664A] disabled:opacity-50"
+                                            className="h-8 rounded-[7px] bg-[#007A58] px-3 text-[11px] font-semibold text-white hover:bg-[#00664A] disabled:cursor-not-allowed disabled:opacity-45"
                                         >
                                             Apply Level
                                         </button>
@@ -1617,6 +2007,13 @@ export default function ModeControlHub({
                                     <span className="rounded-full bg-[#F2F5F4] px-2.5 py-1 text-[10px] font-semibold text-[#53615C]">
                                         Wi-Fi Bridge: Listening
                                     </span>
+
+                                    <span className="rounded-full bg-[#F2F5F4] px-2.5 py-1 text-[10px] font-semibold text-[#53615C]">
+                                        Last 3-Min Reading:{" "}
+                                        {latestThreeMinRecord?.ts
+                                            ? formatShortDateTime(latestThreeMinRecord.ts)
+                                            : "Pending"}
+                                    </span>
                                 </div>
 
                                 <h3 className="mt-3 text-[18px] font-semibold text-[#17211D]">
@@ -1627,8 +2024,8 @@ export default function ModeControlHub({
 
                                 <p className="mt-1.5 text-[12px] leading-5 text-[#66736E]">
                                     {deviceState.is_sleeping
-                                        ? "Relay stays ON while the controller sleeps in low-power Power-Down mode. Every 3 minutes it briefly wakes to sample Voltage, Current, Power, and Temperature, updates the dashboard automatically, and returns to sleep."
-                                        : "Place the controller into deep Power-Down sleep while keeping the outlet relay ON. The controller wakes every 3 minutes to publish a fresh sensor reading, or immediately on physical button press."}
+                                        ? "Relay stays ON while the controller sleeps in low-power Power-Down mode. Every 3 minutes it briefly wakes to sample Voltage, Current, Power, and Temperature, updates the dashboard automatically, and wakes immediately on Web Interrupt or SW1 button press."
+                                        : "Place the controller into deep Power-Down sleep while keeping the outlet relay ON. The controller wakes every 3 minutes to publish a fresh sensor reading, or immediately on Web Wake command or physical SW1 button press."}
                                 </p>
 
                                 <div className="mt-4 grid gap-3 sm:grid-cols-4">
@@ -1637,7 +2034,7 @@ export default function ModeControlHub({
                                             Last 3-Min Voltage
                                         </p>
                                         <p className="mt-1 font-mono text-[13px] font-semibold text-[#17211D]">
-                                            {liveVoltage !== null ? `${liveVoltage.toFixed(1)} V` : "—"}
+                                            {sleepVoltage !== null ? `${sleepVoltage.toFixed(1)} V` : "—"}
                                         </p>
                                     </div>
                                     <div className="rounded-[10px] border border-[#E0E7E4] bg-[#F9FBFA] p-3">
@@ -1645,7 +2042,7 @@ export default function ModeControlHub({
                                             Last 3-Min Current
                                         </p>
                                         <p className="mt-1 font-mono text-[13px] font-semibold text-[#17211D]">
-                                            {liveCurrent !== null ? `${liveCurrent.toFixed(3)} A` : "—"}
+                                            {sleepCurrent !== null ? `${sleepCurrent.toFixed(3)} A` : "—"}
                                         </p>
                                     </div>
                                     <div className="rounded-[10px] border border-[#E0E7E4] bg-[#F9FBFA] p-3">
@@ -1653,7 +2050,7 @@ export default function ModeControlHub({
                                             Last 3-Min Power
                                         </p>
                                         <p className="mt-1 font-mono text-[13px] font-semibold text-[#17211D]">
-                                            {livePower !== null ? `${livePower.toFixed(1)} W` : "—"}
+                                            {sleepPower !== null ? `${sleepPower.toFixed(1)} W` : "—"}
                                         </p>
                                     </div>
                                     <div className="rounded-[10px] border border-[#E0E7E4] bg-[#F9FBFA] p-3">
@@ -1661,7 +2058,7 @@ export default function ModeControlHub({
                                             Last 3-Min Temp
                                         </p>
                                         <p className="mt-1 font-mono text-[13px] font-semibold text-[#17211D]">
-                                            {liveTemp !== null ? `${liveTemp.toFixed(1)} °C` : "—"}
+                                            {sleepTemp !== null ? `${sleepTemp.toFixed(1)} °C` : "—"}
                                         </p>
                                     </div>
                                 </div>
@@ -1685,7 +2082,10 @@ export default function ModeControlHub({
                                             Current Sleep Timer
                                         </p>
                                         <p className="mt-1 font-mono text-[13px] font-semibold text-[#17211D]">
-                                            {liveSleepElapsedLabel}
+                                            <SleepElapsedTimer
+                                                active={deviceState.is_sleeping}
+                                                startedAt={sleepStartedAt}
+                                            />
                                         </p>
                                     </div>
 
@@ -1694,7 +2094,7 @@ export default function ModeControlHub({
                                             Wake Mechanism
                                         </p>
                                         <p className="mt-1 text-[12px] font-semibold text-[#17211D]">
-                                            Remote Interrupt / Device Button
+                                            Web Hardware Interrupt / SW1 Button
                                         </p>
                                     </div>
                                 </div>
@@ -1705,28 +2105,40 @@ export default function ModeControlHub({
                                     type="button"
                                     disabled={
                                         !isOwner ||
-                                        sendingCommand !== null ||
-                                        deviceState.is_sleeping
+                                        sendingModeGroup ||
+                                        deviceState.is_sleeping ||
+                                        pendingCommandTypes.has("SLEEP_CMD")
                                     }
                                     onClick={() => void sendHardwareCommand("SLEEP_CMD")}
                                     className="inline-flex h-11 w-full items-center justify-center gap-2 rounded-[10px] bg-[#312E81] px-4 text-[12px] font-semibold text-white transition hover:bg-[#3730A3] disabled:cursor-not-allowed disabled:opacity-45"
                                 >
                                     <Moon className="size-4" />
-                                    {sendingCommand === "SLEEP_CMD"
-                                        ? "Sending Sleep Command..."
-                                        : "Put Microcontroller to Sleep"}
+                                    {deviceState.is_sleeping
+                                        ? "Controller Already Asleep"
+                                        : sendingCommand === "SLEEP_CMD" ||
+                                            pendingCommandTypes.has("SLEEP_CMD")
+                                            ? "Entering Sleep..."
+                                            : "Put Microcontroller to Sleep"}
                                 </button>
 
                                 <button
                                     type="button"
-                                    disabled={!isOwner || sendingCommand !== null}
+                                    disabled={
+                                        !isOwner ||
+                                        sendingModeGroup ||
+                                        !deviceState.is_sleeping ||
+                                        pendingCommandTypes.has("WAKE_CMD")
+                                    }
                                     onClick={() => void sendHardwareCommand("WAKE_CMD")}
                                     className="inline-flex h-11 w-full items-center justify-center gap-2 rounded-[10px] bg-[#007A58] px-4 text-[12px] font-semibold text-white transition hover:bg-[#00664A] disabled:cursor-not-allowed disabled:opacity-45"
                                 >
                                     <Sun className="size-4" />
-                                    {sendingCommand === "WAKE_CMD"
-                                        ? "Triggering Wake Interrupt..."
-                                        : "Wake Microcontroller (Return to AUTO)"}
+                                    {!deviceState.is_sleeping
+                                        ? "Controller Already Awake"
+                                        : sendingCommand === "WAKE_CMD" ||
+                                            pendingCommandTypes.has("WAKE_CMD")
+                                            ? "Triggering Wake..."
+                                            : "Wake Microcontroller (Return to AUTO)"}
                                 </button>
 
                                 {!isOwner ? (
@@ -1795,12 +2207,20 @@ export default function ModeControlHub({
                                                             ? "Still sleeping..."
                                                             : "—"}
                                                 </td>
-                                                <td className="px-4 py-3 font-semibold">
-                                                    {typeof log.duration_s === "number"
-                                                        ? formatDuration(log.duration_s)
-                                                        : isActiveRow
-                                                            ? liveSleepElapsedLabel
-                                                            : "—"}
+                                                    <td className="px-4 py-3 font-semibold">
+                                                    {typeof log.duration_s === "number" ? (
+                                                        formatDuration(log.duration_s)
+                                                    ) : isActiveRow ? (
+                                                        <SleepElapsedTimer
+                                                            active
+                                                            startedAt={
+                                                                activeSleepSession?.started_at ??
+                                                                deviceState.sleep_state_changed_at
+                                                            }
+                                                        />
+                                                    ) : (
+                                                        "—"
+                                                    )}
                                                 </td>
                                                 <td className="px-4 py-3 text-[11px]">
                                                     {log.trigger_source}
@@ -1841,12 +2261,19 @@ export default function ModeControlHub({
                         </div>
                     </div>
 
-                    {/* Same Sensor Data Log Table as AUTO (Frozen while asleep) */}
+                    {/* Same Smart Recommendations as AUTO (Frozen to last 3-min sample during sleep) */}
+                    <RecommendationsCard
+                        evaluation={sleepRecommendationsEval}
+                        frozen={deviceState.is_sleeping}
+                    />
+
+                    {/* Scheduled 3-Min Sensor Data Log Table (Unchanged unless 3 mins pass) */}
                     <SensorLogTableCard
                         deviceCode={deviceCode}
-                        logs={visibleTelemetryLogs}
+                        logs={scheduledTelemetryLogs.slice(0, 25)}
                         logIntervalS={deviceState.log_interval_s}
-                        scheduledOnly={logFilterScheduledOnly}
+                        scheduledOnly
+                        lockScheduledOnly
                         onToggleScheduledOnly={setLogFilterScheduledOnly}
                         isOwner={isOwner}
                         sendingCommand={sendingCommand}
@@ -1864,6 +2291,37 @@ export default function ModeControlHub({
 /* ============================================================
    SUBCOMPONENTS
 ============================================================ */
+
+function SleepElapsedTimer({
+    active,
+    startedAt,
+}: {
+    active: boolean;
+    startedAt: string | null | undefined;
+}) {
+    const [tickMs, setTickMs] = useState(0);
+
+    useEffect(() => {
+        if (!active || !startedAt) return;
+        const init = window.setTimeout(() => setTickMs(Date.now()), 0);
+        const id = window.setInterval(() => setTickMs(Date.now()), 1000);
+        return () => {
+            window.clearTimeout(init);
+            window.clearInterval(id);
+        };
+    }, [active, startedAt]);
+
+    if (!active) return <>—</>;
+    if (!startedAt || tickMs <= 0) return <>Sleeping...</>;
+    const elapsedS = Math.max(
+        0,
+        Math.floor((tickMs - new Date(startedAt).getTime()) / 1000),
+    );
+    return <>{formatDuration(elapsedS)}</>;
+}
+
+const MemoizedModeControlHub = memo(ModeControlHub);
+export default MemoizedModeControlHub;
 
 function OutputStatusPill({
     icon,
@@ -1886,11 +2344,9 @@ function OutputStatusPill({
             ? "bg-[#EF4444] shadow-[0_0_8px_rgba(239,68,68,0.85)]"
             : normalizedLed === "YELLOW"
                 ? "bg-[#F59E0B] shadow-[0_0_8px_rgba(245,158,11,0.9)]"
-                : normalizedLed === "BLUE"
-                    ? "bg-[#3B82F6] shadow-[0_0_8px_rgba(59,130,246,0.85)]"
-                    : normalizedLed === "GREEN"
-                        ? "bg-[#10B981] shadow-[0_0_8px_rgba(16,185,129,0.85)]"
-                        : "bg-[#9CA3AF]"
+                : normalizedLed === "GREEN"
+                    ? "bg-[#10B981] shadow-[0_0_8px_rgba(16,185,129,0.85)]"
+                    : "bg-[#9CA3AF]"
         : tone === "amber"
             ? "bg-[#F59E0B]"
             : active
@@ -1902,11 +2358,9 @@ function OutputStatusPill({
             ? "bg-[#FEE2E2] text-[#DC2626]"
             : normalizedLed === "YELLOW"
                 ? "bg-[#FEF3C7] text-[#D97706]"
-                : normalizedLed === "BLUE"
-                    ? "bg-[#DBEAFE] text-[#2563EB]"
-                    : normalizedLed === "GREEN"
-                        ? "bg-[#ECFDF7] text-[#059669]"
-                        : "bg-[#F1F5F9] text-[#64748B]"
+                : normalizedLed === "GREEN"
+                    ? "bg-[#ECFDF7] text-[#059669]"
+                    : "bg-[#F1F5F9] text-[#64748B]"
         : tone === "amber"
             ? "bg-[#FEF3C7] text-[#D97706]"
             : active
@@ -1918,11 +2372,9 @@ function OutputStatusPill({
             ? "border-[#FCA5A5] bg-[#FFFBFB]"
             : normalizedLed === "YELLOW"
                 ? "border-[#FCD34D] bg-[#FFFDF2]"
-                : normalizedLed === "BLUE"
-                    ? "border-[#93C5FD] bg-[#F8FBFF]"
-                    : normalizedLed === "GREEN"
-                        ? "border-[#A7E4CF] bg-white"
-                        : "border-[#E0E7E4] bg-[#F9FBFA]"
+                : normalizedLed === "GREEN"
+                    ? "border-[#A7E4CF] bg-white"
+                    : "border-[#E0E7E4] bg-[#F9FBFA]"
         : "border-[#E0E7E4] bg-white";
 
     return (
@@ -1985,6 +2437,7 @@ function SensorLogTableCard({
     logs,
     logIntervalS,
     scheduledOnly,
+    lockScheduledOnly = false,
     onToggleScheduledOnly,
     isOwner,
     sendingCommand,
@@ -1995,6 +2448,7 @@ function SensorLogTableCard({
     logs: DataLogEntry[];
     logIntervalS: number;
     scheduledOnly: boolean;
+    lockScheduledOnly?: boolean;
     onToggleScheduledOnly: (val: boolean) => void;
     isOwner: boolean;
     sendingCommand: string | null;
@@ -2030,12 +2484,16 @@ function SensorLogTableCard({
                             <button
                                 key={sec}
                                 type="button"
-                                disabled={!isOwner || sendingCommand !== null}
+                                disabled={
+                                    !isOwner ||
+                                    sendingCommand === "SET_LOG_INTERVAL" ||
+                                    logIntervalS === sec
+                                }
                                 onClick={() => onChangeInterval(sec)}
-                                className={`rounded-[6px] px-2 py-1 text-[10px] font-semibold transition ${
+                                className={`rounded-[6px] px-2 py-1 text-[10px] font-semibold transition disabled:cursor-not-allowed ${
                                     logIntervalS === sec
                                         ? "bg-[#007A58] text-white"
-                                        : "text-[#53615C] hover:bg-white"
+                                        : "text-[#53615C] hover:bg-white disabled:opacity-45"
                                 }`}
                             >
                                 {sec / 60}m
@@ -2043,17 +2501,23 @@ function SensorLogTableCard({
                         ))}
                     </div>
 
-                    <button
-                        type="button"
-                        onClick={() => onToggleScheduledOnly(!scheduledOnly)}
-                        className={`h-8 rounded-[8px] border px-2.5 text-[10px] font-semibold transition ${
-                            scheduledOnly
-                                ? "border-[#007A58] bg-[#ECFDF7] text-[#007A58]"
-                                : "border-[#D9E1DE] bg-white text-[#53615C]"
-                        }`}
-                    >
-                        {scheduledOnly ? "Scheduled Logs Only" : "All DB Readings"}
-                    </button>
+                    {!lockScheduledOnly ? (
+                        <button
+                            type="button"
+                            onClick={() => onToggleScheduledOnly(!scheduledOnly)}
+                            className={`h-8 rounded-[8px] border px-2.5 text-[10px] font-semibold transition ${
+                                scheduledOnly
+                                    ? "border-[#007A58] bg-[#ECFDF7] text-[#007A58]"
+                                    : "border-[#D9E1DE] bg-white text-[#53615C]"
+                            }`}
+                        >
+                            {scheduledOnly ? "Scheduled Logs Only" : "All DB Readings"}
+                        </button>
+                    ) : (
+                        <span className="inline-flex h-8 items-center rounded-[8px] border border-[#C7D2FE] bg-[#EEF2FF] px-2.5 text-[10px] font-semibold text-[#3730A3]">
+                            3-Min Scheduled Records Only
+                        </span>
+                    )}
                 </div>
             </div>
 
@@ -2150,21 +2614,124 @@ function SensorLogTableCard({
    HELPERS
 ============================================================ */
 
+function RecommendationsCard({
+    evaluation,
+    frozen = false,
+}: {
+    evaluation: ReturnType<typeof evaluateRecommendations>;
+    frozen?: boolean;
+}) {
+    return (
+        <div className="overflow-hidden rounded-[16px] border border-[#D9E1DE] bg-white">
+            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#E6ECE9] px-5 py-4 sm:px-6">
+                <div>
+                    <h3 className="text-[15px] font-semibold text-[#17211D]">
+                        Smart Recommendations & Threshold Diagnostics
+                    </h3>
+                    <p className="mt-0.5 text-[11px] text-[#82938C]">
+                        {frozen
+                            ? "Dashboard synced with latest 3-minute sleep sample (live stream paused while asleep)"
+                            : "Automated safety suggestions based on live ZMPT101B voltage, ACS712 current, and DS18B20 temperature readings"}
+                    </p>
+                </div>
+                <span
+                    className={`rounded-full px-2.5 py-1 text-[10px] font-semibold uppercase ${
+                        evaluation.overallSeverity === "CRITICAL"
+                            ? "bg-[#FFF1F1] text-[#A12A2A]"
+                            : evaluation.overallSeverity === "WARNING"
+                                ? "bg-[#FFF8E8] text-[#9A6200]"
+                                : "bg-[#ECFDF7] text-[#007A58]"
+                    }`}
+                >
+                    Status: {evaluation.overallSeverity}
+                </span>
+            </div>
+
+            <div className="grid gap-3 p-5 sm:grid-cols-2 sm:px-6">
+                {evaluation.recommendations.map((rec) => {
+                    const toneStyle =
+                        rec.severity === "CRITICAL"
+                            ? "border-[#F1CCCC] bg-[#FFF6F6] text-[#8B2020]"
+                            : rec.severity === "WARNING"
+                                ? "border-[#F3DFB1] bg-[#FFF8E8] text-[#8A5300]"
+                                : rec.severity === "INFO"
+                                    ? "border-[#D6E6E0] bg-[#F7FBF9] text-[#33413C]"
+                                    : "border-[#A7E4CF] bg-[#ECFDF7]/60 text-[#00664A]";
+
+                    return (
+                        <div
+                            key={rec.id}
+                            className={`rounded-[12px] border p-4 ${toneStyle}`}
+                        >
+                            <div className="flex items-start justify-between gap-2">
+                                <div className="flex items-center gap-2">
+                                    {rec.severity === "CRITICAL" ? (
+                                        <ShieldAlert className="size-4 shrink-0" />
+                                    ) : rec.severity === "WARNING" ? (
+                                        <AlertTriangle className="size-4 shrink-0" />
+                                    ) : rec.severity === "INFO" ? (
+                                        <Info className="size-4 shrink-0" />
+                                    ) : (
+                                        <CheckCircle2 className="size-4 shrink-0" />
+                                    )}
+                                    <p className="text-[12px] font-semibold">
+                                        {rec.title}
+                                    </p>
+                                </div>
+                                <span className="shrink-0 rounded-full bg-white/80 px-2 py-0.5 font-mono text-[10px] font-semibold text-[#33413C]">
+                                    {rec.readingLabel}
+                                </span>
+                            </div>
+                            <p className="mt-2 text-[11px] leading-5 opacity-90">
+                                {rec.suggestion}
+                            </p>
+                            <p className="mt-2 text-[10px] font-medium opacity-75">
+                                Threshold rule: {rec.thresholdLabel}
+                            </p>
+                        </div>
+                    );
+                })}
+            </div>
+        </div>
+    );
+}
+
 function normalizeMode(v: unknown): OperatingMode {
     const s = typeof v === "string" ? v.trim().toUpperCase() : "";
     if (s === "MAINTENANCE" || s === "SLEEP" || s === "AUTO") return s;
     return "AUTO";
 }
 
-function fmtNum(v: unknown, decimals: number, unit: string): string {
-    if (typeof v === "number" && Number.isFinite(v)) {
-        return `${v.toFixed(decimals)} ${unit}`;
-    }
+function isThreeMinScheduledRecord(row: DataLogEntry): boolean {
+    return (
+        Boolean(row.is_scheduled_log) ||
+        String(row.operating_mode ?? "").trim().toUpperCase() === "SLEEP"
+    );
+}
+
+function mergeLogList(
+    prev: DataLogEntry[],
+    row: DataLogEntry,
+    limit: number,
+): DataLogEntry[] {
+    const key = row.id ?? row.ts;
+    const next = [row, ...prev.filter((item) => (item.id ?? item.ts) !== key)];
+    next.sort((a, b) => new Date(b.ts).getTime() - new Date(a.ts).getTime());
+    return next.slice(0, limit);
+}
+
+function toFiniteNumberOrNull(v: unknown): number | null {
+    if (typeof v === "number" && Number.isFinite(v)) return v;
     if (typeof v === "string" && v.trim() !== "") {
         const n = Number(v);
-        if (Number.isFinite(n)) return `${n.toFixed(decimals)} ${unit}`;
+        if (Number.isFinite(n)) return n;
     }
-    return "—";
+    return null;
+}
+
+function fmtNum(v: unknown, decimals: number, unit: string): string {
+    const n = toFiniteNumberOrNull(v);
+    return n !== null ? `${n.toFixed(decimals)} ${unit}` : "—";
 }
 
 function formatShortDateTime(iso: string): string {

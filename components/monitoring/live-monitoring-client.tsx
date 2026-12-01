@@ -4,6 +4,7 @@ import {
     useCallback,
     useEffect,
     useMemo,
+    useRef,
     useState,
 } from "react";
 
@@ -13,13 +14,17 @@ import {
     Bolt,
     ChevronDown,
     CirclePower,
+    Clock3,
+    Cpu,
     Gauge,
+    Moon,
     PlugZap,
     RefreshCw,
     ShieldCheck,
     Thermometer,
     Wifi,
     WifiOff,
+    Wrench,
     Zap,
 } from "lucide-react";
 
@@ -46,6 +51,15 @@ export type MonitoringDevice = {
     name: string;
     location: string | null;
     relay_on: boolean;
+    operating_mode?: string | null;
+    mode_changed_at?: string | null;
+    is_sleeping?: boolean | null;
+    sleep_state_changed_at?: string | null;
+    led_state?: string | null;
+    led_brightness?: number | null;
+    buzzer_on?: boolean | null;
+    sensors_powered?: boolean | null;
+    log_interval_s?: number | null;
     safety_state: string;
     trip_reason: string | null;
     last_seen: string | null;
@@ -94,6 +108,18 @@ export type MonitoringTelemetry = {
     relay_on?:
     boolean | null;
 
+    operating_mode?:
+    string | null;
+
+    led_state?:
+    string | null;
+
+    is_scheduled_log?:
+    boolean | null;
+
+    sync_source?:
+    string | null;
+
     safety_state?:
     string | null;
 
@@ -109,10 +135,19 @@ type Props = {
 
     initialTelemetry:
     MonitoringTelemetry[];
+
+    initialScheduledTelemetry?:
+    MonitoringTelemetry[];
 };
 
 const ONLINE_THRESHOLD_MS =
     30_000;
+
+const SLEEP_ONLINE_THRESHOLD_MS =
+    240_000;
+
+const FALLBACK_SYNC_MS =
+    4_000;
 
 const COMPARE_DEVICE_LIMIT =
     3;
@@ -134,21 +169,18 @@ const COMPARE_METRICS: Record<
     {
         label: string;
         unit: string;
+        decimals: number;
+        stroke: string;
+        fill: string;
         keys: readonly string[];
     }
 > = {
-    power: {
-        label: "Power",
-        unit: "W",
-        keys: [
-            "power_w",
-            "power",
-        ],
-    },
-
     voltage: {
         label: "Voltage",
         unit: "V",
+        decimals: 1,
+        stroke: "#2563EB",
+        fill: "#DBEAFE",
         keys: [
             "voltage_v",
             "voltage",
@@ -158,15 +190,33 @@ const COMPARE_METRICS: Record<
     current: {
         label: "Current",
         unit: "A",
+        decimals: 3,
+        stroke: "#0D9488",
+        fill: "#CCFBF1",
         keys: [
             "current_a",
             "current",
         ],
     },
 
+    power: {
+        label: "Power",
+        unit: "W",
+        decimals: 1,
+        stroke: "#007A58",
+        fill: "#D1FAE9",
+        keys: [
+            "power_w",
+            "power",
+        ],
+    },
+
     temperature: {
         label: "Temperature",
         unit: "°C",
+        decimals: 1,
+        stroke: "#D97706",
+        fill: "#FEF3C7",
         keys: [
             "temperature_c",
             "temp_c",
@@ -175,11 +225,20 @@ const COMPARE_METRICS: Record<
     },
 };
 
+const METRIC_ORDER: readonly CompareMetric[] = [
+    "voltage",
+    "current",
+    "power",
+    "temperature",
+];
+
 const memoryMonitoringTelemetryByDevice = new Map<string, MonitoringTelemetry[]>();
+const memoryScheduledTelemetryByDevice = new Map<string, MonitoringTelemetry[]>();
 
 export default function LiveMonitoringClient({
     initialDevices,
     initialTelemetry,
+    initialScheduledTelemetry = [],
 }: Props) {
     const supabase =
         useMemo(
@@ -206,6 +265,13 @@ export default function LiveMonitoringClient({
             "",
         );
 
+    const selectedDeviceIdRef = useRef(selectedDeviceId);
+    useEffect(() => {
+        selectedDeviceIdRef.current = selectedDeviceId;
+    }, [selectedDeviceId]);
+
+    const syncStartedAtRef = useRef<number>(0);
+
     const [
         telemetry,
         setTelemetry,
@@ -221,6 +287,21 @@ export default function LiveMonitoringClient({
             return initialTelemetry;
         });
 
+    const [
+        scheduledTelemetry,
+        setScheduledTelemetry,
+    ] =
+        useState<MonitoringTelemetry[]>(() => {
+            const firstId = initialDevices[0]?.id;
+            if (firstId) {
+                const cached = memoryScheduledTelemetryByDevice.get(firstId);
+                if (cached && cached.length > 0) {
+                    return cached;
+                }
+            }
+            return initialScheduledTelemetry;
+        });
+
     const [prevInitialTelemetry, setPrevInitialTelemetry] = useState(initialTelemetry);
     if (prevInitialTelemetry !== initialTelemetry) {
         setPrevInitialTelemetry(initialTelemetry);
@@ -229,11 +310,25 @@ export default function LiveMonitoringClient({
         }
     }
 
+    const [prevInitialScheduled, setPrevInitialScheduled] = useState(initialScheduledTelemetry);
+    if (prevInitialScheduled !== initialScheduledTelemetry) {
+        setPrevInitialScheduled(initialScheduledTelemetry);
+        if (initialScheduledTelemetry && initialScheduledTelemetry.length > 0) {
+            setScheduledTelemetry(initialScheduledTelemetry);
+        }
+    }
+
     useEffect(() => {
         if (selectedDeviceId && telemetry.length > 0) {
             memoryMonitoringTelemetryByDevice.set(selectedDeviceId, telemetry);
         }
     }, [selectedDeviceId, telemetry]);
+
+    useEffect(() => {
+        if (selectedDeviceId && scheduledTelemetry.length > 0) {
+            memoryScheduledTelemetryByDevice.set(selectedDeviceId, scheduledTelemetry);
+        }
+    }, [selectedDeviceId, scheduledTelemetry]);
 
     const [
         compareMode,
@@ -289,6 +384,12 @@ export default function LiveMonitoringClient({
         setRealtimeConnected,
     ] =
         useState(false);
+
+    const [
+        realtimeRetryCount,
+        setRealtimeRetryCount,
+    ] =
+        useState(0);
 
     const [
         now,
@@ -377,7 +478,74 @@ export default function LiveMonitoringClient({
                         error,
                     );
 
+                    try {
+                        const fallbackRes = await fetch(
+                            `/api/devices/${deviceId}/operations`,
+                            { cache: "no-store" },
+                        );
+                        if (fallbackRes.ok) {
+                            const payload = await fallbackRes.json();
+                            if (Array.isArray(payload.telemetryLogs)) {
+                                return (payload.telemetryLogs as MonitoringTelemetry[]).map(
+                                    (row) => ({
+                                        ...row,
+                                        device_id: row.device_id ?? deviceId,
+                                    }),
+                                );
+                            }
+                        }
+                    } catch {
+                        // Ignore fallback error when offline
+                    }
+
                     return [];
+                }
+
+                return (
+                    data ??
+                    []
+                ) as MonitoringTelemetry[];
+            },
+            [supabase],
+        );
+
+    const fetchScheduledTelemetry =
+        useCallback(
+            async (
+                deviceId:
+                    string,
+            ) => {
+                const {
+                    data,
+                    error,
+                } =
+                    await supabase
+                        .from(
+                            "telemetry",
+                        )
+                        .select("*")
+                        .eq(
+                            "device_id",
+                            deviceId,
+                        )
+                        .or(
+                            "is_scheduled_log.eq.true,operating_mode.eq.SLEEP",
+                        )
+                        .order(
+                            "ts",
+                            {
+                                ascending:
+                                    false,
+                            },
+                        )
+                        .limit(25);
+
+                if (error) {
+                    console.warn(
+                        "SmartGuard scheduled telemetry refresh:",
+                        error,
+                    );
+                    return null;
                 }
 
                 return (
@@ -418,14 +586,17 @@ export default function LiveMonitoringClient({
             [fetchTelemetry],
         );
 
+    const deviceIdsKey = useMemo(
+        () => devices.map((device) => device.id).join(","),
+        [devices],
+    );
+
     const loadDevices =
         useCallback(
             async () => {
-                const ids =
-                    devices.map(
-                        (device) =>
-                            device.id,
-                    );
+                const ids = deviceIdsKey
+                    ? deviceIdsKey.split(",")
+                    : [];
 
                 if (
                     ids.length ===
@@ -434,13 +605,48 @@ export default function LiveMonitoringClient({
                     return;
                 }
 
-                const {
+                let {
                     data,
+                    error,
                 } =
                     await supabase
                         .from(
                             "devices",
                         )
+                        .select(
+                            `
+                            id,
+                            device_code,
+                            name,
+                            location,
+                            relay_on,
+                            operating_mode,
+                            mode_changed_at,
+                            is_sleeping,
+                            sleep_state_changed_at,
+                            led_state,
+                            led_brightness,
+                            buzzer_on,
+                            sensors_powered,
+                            log_interval_s,
+                            safety_state,
+                            trip_reason,
+                            last_seen,
+                            remote_on_allowed
+                            `,
+                        )
+                        .in(
+                            "id",
+                            ids,
+                        );
+
+                if (
+                    error &&
+                    (error.code === "42703" ||
+                        String(error.message).includes("column"))
+                ) {
+                    const legacyRes = await supabase
+                        .from("devices")
                         .select(
                             `
                             id,
@@ -454,10 +660,11 @@ export default function LiveMonitoringClient({
                             remote_on_allowed
                             `,
                         )
-                        .in(
-                            "id",
-                            ids,
-                        );
+                        .in("id", ids);
+
+                    data = legacyRes.data as typeof data;
+                    error = legacyRes.error;
+                }
 
                 if (data) {
                     setDevices(
@@ -466,7 +673,7 @@ export default function LiveMonitoringClient({
                 }
             },
             [
-                devices,
+                deviceIdsKey,
                 supabase,
             ],
         );
@@ -480,18 +687,33 @@ export default function LiveMonitoringClient({
                     return;
                 }
 
+                const nowMs = Date.now();
+                if (
+                    syncStartedAtRef.current > 0 &&
+                    nowMs - syncStartedAtRef.current < 12_000
+                ) {
+                    return;
+                }
+                syncStartedAtRef.current = nowMs;
+
                 setRefreshing(
                     true,
                 );
 
                 try {
+                    const targetDeviceId = selectedDeviceId;
                     const [
                         selectedRows,
+                        scheduledRows,
                         compareRows,
                     ] =
                         await Promise.all([
                             fetchTelemetry(
-                                selectedDeviceId,
+                                targetDeviceId,
+                            ),
+
+                            fetchScheduledTelemetry(
+                                targetDeviceId,
                             ),
 
                             compareMode &&
@@ -507,9 +729,28 @@ export default function LiveMonitoringClient({
                             loadDevices(),
                         ]);
 
-                    setTelemetry(
-                        selectedRows,
+                    if (selectedDeviceIdRef.current !== targetDeviceId) {
+                        return;
+                    }
+
+                    setTelemetry((current) =>
+                        mergeTelemetryDesc(
+                            current.filter((row) => row.device_id === targetDeviceId),
+                            selectedRows,
+                            60,
+                        ),
                     );
+
+                    const derivedScheduled = selectedRows.filter(isThreeMinRecord);
+                    if (scheduledRows !== null || derivedScheduled.length > 0) {
+                        setScheduledTelemetry((current) =>
+                            mergeTelemetryDesc(
+                                current.filter((row) => row.device_id === targetDeviceId),
+                                [...(scheduledRows ?? []), ...derivedScheduled],
+                                25,
+                            ),
+                        );
+                    }
 
                     if (
                         compareRows
@@ -519,6 +760,7 @@ export default function LiveMonitoringClient({
                         );
                     }
                 } finally {
+                    syncStartedAtRef.current = 0;
                     setRefreshing(
                         false,
                     );
@@ -529,6 +771,7 @@ export default function LiveMonitoringClient({
                 compareMode,
                 compareDeviceIds,
                 fetchTelemetry,
+                fetchScheduledTelemetry,
                 loadCompareTelemetry,
                 loadDevices,
             ],
@@ -543,17 +786,27 @@ export default function LiveMonitoringClient({
 
         let active =
             true;
+        const targetId = selectedDeviceId;
 
         const timer =
             window.setTimeout(
                 () => {
-                    void fetchTelemetry(
-                        selectedDeviceId,
-                    ).then(
-                        (rows) => {
-                            if (active) {
-                                setTelemetry(
-                                    rows,
+                    void Promise.all([
+                        fetchTelemetry(targetId),
+                        fetchScheduledTelemetry(targetId),
+                    ]).then(
+                        ([rows, schedRows]) => {
+                            if (active && selectedDeviceIdRef.current === targetId) {
+                                setTelemetry(rows);
+                                setScheduledTelemetry(
+                                    mergeTelemetryDesc(
+                                        [],
+                                        [
+                                            ...(schedRows ?? []),
+                                            ...rows.filter(isThreeMinRecord),
+                                        ],
+                                        25,
+                                    ),
                                 );
                             }
                         },
@@ -573,6 +826,7 @@ export default function LiveMonitoringClient({
     }, [
         selectedDeviceId,
         fetchTelemetry,
+        fetchScheduledTelemetry,
     ]);
 
     useEffect(() => {
@@ -670,11 +924,28 @@ export default function LiveMonitoringClient({
             return;
         }
 
+        let cancelled = false;
+
         const channel =
             supabase
                 .channel(
                     `monitoring-${selectedDeviceId}`,
-                )
+                );
+
+        async function startRealtime() {
+            const {
+                data: { session },
+            } = await supabase.auth.getSession();
+
+            if (session?.access_token) {
+                supabase.realtime.setAuth(session.access_token);
+            }
+
+            if (cancelled) {
+                return;
+            }
+
+            channel
                 .on(
                     "postgres_changes",
                     {
@@ -695,14 +966,45 @@ export default function LiveMonitoringClient({
                             payload.new as MonitoringTelemetry;
 
                         setTelemetry(
-                            (
-                                current,
-                            ) => [
-                                row,
-                                ...current,
-                            ].slice(
-                                0,
-                                60,
+                            (current) =>
+                                mergeTelemetryDesc(current, [row], 60),
+                        );
+
+                        if (isThreeMinRecord(row)) {
+                            setScheduledTelemetry(
+                                (current) =>
+                                    mergeTelemetryDesc(current, [row], 25),
+                            );
+                        }
+
+                        setDevices((current) =>
+                            current.map((device) =>
+                                device.id === selectedDeviceId
+                                    ? {
+                                        ...device,
+                                        last_seen: row.ts ?? device.last_seen,
+                                        relay_on:
+                                            typeof row.relay_on === "boolean"
+                                                ? row.relay_on
+                                                : device.relay_on,
+                                        operating_mode:
+                                            typeof row.operating_mode === "string"
+                                                ? row.operating_mode
+                                                : device.operating_mode,
+                                        is_sleeping:
+                                            typeof row.operating_mode === "string"
+                                                ? row.operating_mode.toUpperCase() === "SLEEP"
+                                                : device.is_sleeping,
+                                        led_state:
+                                            typeof row.led_state === "string"
+                                                ? row.led_state
+                                                : device.led_state,
+                                        safety_state:
+                                            typeof row.safety_state === "string"
+                                                ? row.safety_state
+                                                : device.safety_state,
+                                    }
+                                    : device,
                             ),
                         );
                     },
@@ -745,15 +1047,34 @@ export default function LiveMonitoringClient({
                         );
                     },
                 )
-                .subscribe(
-                    (status) =>
-                        setRealtimeConnected(
-                            status ===
-                            "SUBSCRIBED",
-                        ),
-                );
+                .subscribe((status) => {
+                    if (status === "SUBSCRIBED") {
+                        setRealtimeConnected(true);
+                        return;
+                    }
+                    if (
+                        status === "CHANNEL_ERROR" ||
+                        status === "TIMED_OUT" ||
+                        status === "CLOSED"
+                    ) {
+                        setRealtimeConnected(false);
+                    }
+                });
+        }
+
+        const {
+            data: { subscription: authSubscription },
+        } = supabase.auth.onAuthStateChange((_event, session) => {
+            if (session?.access_token) {
+                supabase.realtime.setAuth(session.access_token);
+            }
+        });
+
+        void startRealtime();
 
         return () => {
+            cancelled = true;
+            authSubscription.unsubscribe();
             void supabase.removeChannel(
                 channel,
             );
@@ -761,7 +1082,18 @@ export default function LiveMonitoringClient({
     }, [
         selectedDeviceId,
         supabase,
+        realtimeRetryCount,
     ]);
+
+    useEffect(() => {
+        if (realtimeConnected) {
+            return;
+        }
+        const timer = window.setTimeout(() => {
+            setRealtimeRetryCount((current) => current + 1);
+        }, 5_000);
+        return () => window.clearTimeout(timer);
+    }, [realtimeConnected]);
 
     useEffect(() => {
         if (
@@ -845,31 +1177,36 @@ export default function LiveMonitoringClient({
     ]);
 
     useEffect(() => {
-        const liveReady =
-            compareMode
-                ? compareRealtimeReady
-                : realtimeConnected;
-
-        if (liveReady) {
-            return;
-        }
-
+        // Always keep lightweight 4s fallback + focus/visibility sync active even if
+        // Realtime WebSocket says SUBSCRIBED, so live/3-min data never silently stalls.
         const timer =
             window.setInterval(
                 () => {
                     void refresh();
                 },
-                15_000,
+                FALLBACK_SYNC_MS,
             );
 
-        return () =>
+        function handleResumeSync() {
+            if (typeof document !== "undefined" && document.hidden) {
+                return;
+            }
+            void refresh();
+        }
+
+        window.addEventListener("focus", handleResumeSync);
+        window.addEventListener("online", handleResumeSync);
+        document.addEventListener("visibilitychange", handleResumeSync);
+
+        return () => {
             window.clearInterval(
                 timer,
             );
+            window.removeEventListener("focus", handleResumeSync);
+            window.removeEventListener("online", handleResumeSync);
+            document.removeEventListener("visibilitychange", handleResumeSync);
+        };
     }, [
-        compareMode,
-        compareRealtimeReady,
-        realtimeConnected,
         refresh,
     ]);
 
@@ -969,8 +1306,21 @@ export default function LiveMonitoringClient({
         return null;
     }
 
+    const deviceTelemetry = telemetry.filter(
+        (row) => row.device_id === selectedDevice.id,
+    );
+
+    const visibleScheduledLogs = mergeTelemetryDesc(
+        scheduledTelemetry.filter(
+            (row) => row.device_id === selectedDevice.id,
+        ),
+        deviceTelemetry.filter(isThreeMinRecord),
+        25,
+    );
+
     const latest =
-        telemetry[0] ??
+        deviceTelemetry[0] ??
+        visibleScheduledLogs[0] ??
         null;
 
     const voltage =
@@ -1016,15 +1366,43 @@ export default function LiveMonitoringClient({
         );
 
     const lastTimestamp =
-        latest?.ts ??
-        selectedDevice.last_seen;
+        getNewerIsoTimestamp(
+            latest?.ts ?? null,
+            selectedDevice.last_seen ?? null,
+        );
+
+    const rawOperatingMode =
+        String(
+            selectedDevice.operating_mode ??
+            latest?.operating_mode ??
+            (selectedDevice.is_sleeping ? "SLEEP" : "AUTO"),
+        ).toUpperCase();
+
+    const isSleeping =
+        rawOperatingMode === "SLEEP" ||
+        Boolean(selectedDevice.is_sleeping);
+
+    const operatingMode: "AUTO" | "MAINTENANCE" | "SLEEP" =
+        isSleeping
+            ? "SLEEP"
+            : rawOperatingMode === "MAINTENANCE"
+                ? "MAINTENANCE"
+                : "AUTO";
 
     const online =
         now > 0 &&
         isFresh(
             lastTimestamp,
             now,
+            isSleeping ? SLEEP_ONLINE_THRESHOLD_MS : ONLINE_THRESHOLD_MS,
         );
+
+    const connectionLabel =
+        online
+            ? isSleeping
+                ? "SLEEPING"
+                : "ONLINE"
+            : "OFFLINE";
 
     const safety =
         (
@@ -1037,8 +1415,21 @@ export default function LiveMonitoringClient({
         latest?.relay_on ??
         selectedDevice.relay_on;
 
+    const ledState =
+        String(
+            selectedDevice.led_state ??
+            latest?.led_state ??
+            (isSleeping ? "OFF" : operatingMode === "MAINTENANCE" ? "YELLOW" : "GREEN"),
+        ).toUpperCase();
+
+    const chartSourceTelemetry = mergeTelemetryDesc(
+        deviceTelemetry,
+        isSleeping ? visibleScheduledLogs.slice(0, 20) : [],
+        60,
+    );
+
     const chartData =
-        [...telemetry]
+        [...chartSourceTelemetry]
             .reverse()
             .map(
                 (row) => ({
@@ -1057,14 +1448,32 @@ export default function LiveMonitoringClient({
                             },
                         ),
 
+                    voltage:
+                        readNumber(
+                            row,
+                            COMPARE_METRICS.voltage.keys,
+                        ),
+
+                    current:
+                        readNumber(
+                            row,
+                            COMPARE_METRICS.current.keys,
+                        ),
+
                     power:
                         readNumber(
                             row,
-                            [
-                                "power_w",
-                                "power",
-                            ],
+                            COMPARE_METRICS.power.keys,
                         ),
+
+                    temperature:
+                        readNumber(
+                            row,
+                            COMPARE_METRICS.temperature.keys,
+                        ),
+
+                    mode:
+                        String(row.operating_mode ?? "AUTO").toUpperCase(),
                 }),
             );
 
@@ -1120,6 +1529,59 @@ export default function LiveMonitoringClient({
                         <p className="mt-1 text-[11px] text-[#66736E]">
                             Realtime electrical measurements and hardware state.
                         </p>
+
+                        <div className="mt-3 flex flex-wrap items-center gap-2 text-[10px] font-semibold">
+                            <span
+                                className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 ${online
+                                    ? isSleeping
+                                        ? "bg-[#EEF2FF] text-[#3730A3]"
+                                        : "bg-[#ECFDF7] text-[#007A58]"
+                                    : "bg-[#F2F5F4] text-[#66736E]"
+                                    }`}
+                            >
+                                {online ? (
+                                    isSleeping ? (
+                                        <Moon className="size-3.5" />
+                                    ) : (
+                                        <Wifi className="size-3.5" />
+                                    )
+                                ) : (
+                                    <WifiOff className="size-3.5" />
+                                )}
+                                {connectionLabel}
+                            </span>
+
+                            <span
+                                className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 ${operatingMode === "SLEEP"
+                                    ? "bg-[#EEF2FF] text-[#3730A3]"
+                                    : operatingMode === "MAINTENANCE"
+                                        ? "bg-[#FEF3C7] text-[#92400E]"
+                                        : "bg-[#ECFDF7] text-[#007A58]"
+                                    }`}
+                            >
+                                {operatingMode === "SLEEP" ? (
+                                    <Moon className="size-3.5" />
+                                ) : operatingMode === "MAINTENANCE" ? (
+                                    <Wrench className="size-3.5" />
+                                ) : (
+                                    <Cpu className="size-3.5" />
+                                )}
+                                {operatingMode === "SLEEP"
+                                    ? "Deep Sleep Mode"
+                                    : operatingMode === "MAINTENANCE"
+                                        ? "Maintenance Mode"
+                                        : "Auto Mode"}
+                            </span>
+
+                            <span className="inline-flex items-center gap-1.5 rounded-full bg-[#F7F9F8] px-2.5 py-1 text-[#33413C]">
+                                <CirclePower className="size-3.5" />
+                                Relay {relay ? "ON" : "OFF"}
+                            </span>
+
+                            <span className="inline-flex items-center gap-1.5 rounded-full bg-[#F7F9F8] px-2.5 py-1 text-[#33413C]">
+                                LED {ledState}
+                            </span>
+                        </div>
                     </div>
 
                     <div className="flex flex-col gap-2 sm:flex-row">
@@ -1357,6 +1819,8 @@ export default function LiveMonitoringClient({
                         voltage,
                         1,
                     )} V`}
+                    active={compareMetric === "voltage"}
+                    onClick={() => setCompareMetric("voltage")}
                 />
 
                 <MetricCard
@@ -1366,8 +1830,10 @@ export default function LiveMonitoringClient({
                     label="Current"
                     value={`${formatNumber(
                         current,
-                        2,
+                        3,
                     )} A`}
+                    active={compareMetric === "current"}
+                    onClick={() => setCompareMetric("current")}
                 />
 
                 <MetricCard
@@ -1379,6 +1845,8 @@ export default function LiveMonitoringClient({
                         power,
                         1,
                     )} W`}
+                    active={compareMetric === "power"}
+                    onClick={() => setCompareMetric("power")}
                 />
 
                 <MetricCard
@@ -1390,6 +1858,8 @@ export default function LiveMonitoringClient({
                         temperature,
                         1,
                     )} °C`}
+                    active={compareMetric === "temperature"}
+                    onClick={() => setCompareMetric("temperature")}
                 />
 
             </section>
@@ -1398,13 +1868,13 @@ export default function LiveMonitoringClient({
 
                 <div className="rounded-[16px] border border-[#D9E1DE] bg-white p-5 sm:p-6">
 
-                    <div className="flex items-start justify-between gap-4">
+                    <div className="flex flex-wrap items-start justify-between gap-4">
 
                         <div>
                             <p className="text-[9px] font-semibold uppercase tracking-[0.08em] text-[#82938C]">
                                 {compareMode
                                     ? `${compareMetricConfig.label} comparison`
-                                    : "Live power trend"}
+                                    : `Live ${compareMetricConfig.label.toLowerCase()} trend`}
                             </p>
 
                             <h2 className="mt-1 text-[15px] font-semibold text-[#17211D]">
@@ -1416,23 +1886,51 @@ export default function LiveMonitoringClient({
                             </h2>
                         </div>
 
-                        <span className="flex items-center gap-1.5 text-[9px] text-[#66736E]">
+                        <div className="flex flex-wrap items-center gap-3">
+                            <div
+                                role="tablist"
+                                aria-label="Select graph metric"
+                                className="inline-flex rounded-[9px] border border-[#D9E1DE] bg-[#F7F9F8] p-0.5"
+                            >
+                                {METRIC_ORDER.map((metricKey) => {
+                                    const cfg = COMPARE_METRICS[metricKey];
+                                    const isActive = compareMetric === metricKey;
+                                    return (
+                                        <button
+                                            key={metricKey}
+                                            type="button"
+                                            role="tab"
+                                            aria-selected={isActive}
+                                            onClick={() => setCompareMetric(metricKey)}
+                                            className={`rounded-[7px] px-2.5 py-1 text-[10px] font-semibold transition ${isActive
+                                                ? "bg-white text-[#17211D] shadow-sm"
+                                                : "text-[#66736E] hover:text-[#17211D]"
+                                                }`}
+                                        >
+                                            {cfg.label}
+                                        </button>
+                                    );
+                                })}
+                            </div>
 
-                            <span
-                                className={`size-1.5 rounded-full ${realtimeConnected
-                                    ? "bg-[#10B981]"
-                                    : "bg-[#F59E0B]"
-                                    }`}
-                            />
+                            <span className="flex items-center gap-1.5 text-[9px] text-[#66736E]">
 
-                            {compareMode
-                                ? compareRealtimeReady
-                                    ? "Compare realtime"
-                                    : "Compare fallback"
-                                : realtimeConnected
-                                    ? "Realtime"
-                                    : "Fallback sync"}
-                        </span>
+                                <span
+                                    className={`size-1.5 rounded-full ${realtimeConnected
+                                        ? "bg-[#10B981]"
+                                        : "bg-[#F59E0B]"
+                                        }`}
+                                />
+
+                                {compareMode
+                                    ? compareRealtimeReady
+                                        ? "Compare realtime"
+                                        : "Compare fallback"
+                                    : realtimeConnected
+                                        ? "Realtime"
+                                        : "Fallback sync"}
+                            </span>
+                        </div>
 
                     </div>
 
@@ -1553,15 +2051,31 @@ export default function LiveMonitoringClient({
                                             fontSize:
                                                 9,
                                         }}
+                                        unit={` ${compareMetricConfig.unit}`}
                                     />
 
-                                    <Tooltip />
+                                    <Tooltip
+                                        formatter={(value, _name, item) => {
+                                            const modeTag =
+                                                item?.payload &&
+                                                typeof item.payload.mode === "string"
+                                                    ? ` (${item.payload.mode})`
+                                                    : "";
+                                            return [
+                                                `${Number(value).toFixed(
+                                                    compareMetricConfig.decimals,
+                                                )} ${compareMetricConfig.unit}${modeTag}`,
+                                                compareMetricConfig.label,
+                                            ];
+                                        }}
+                                    />
 
                                     <Area
                                         type="monotone"
-                                        dataKey="power"
-                                        stroke="#007A58"
-                                        fill="#D1FAE9"
+                                        dataKey={compareMetric}
+                                        name={compareMetricConfig.label}
+                                        stroke={compareMetricConfig.stroke}
+                                        fill={compareMetricConfig.fill}
                                         strokeWidth={
                                             2
                                         }
@@ -1587,16 +2101,34 @@ export default function LiveMonitoringClient({
                         <StatusRow
                             icon={
                                 online ? (
-                                    <Wifi className="size-4" />
+                                    isSleeping ? (
+                                        <Moon className="size-4 text-[#3730A3]" />
+                                    ) : (
+                                        <Wifi className="size-4 text-[#007A58]" />
+                                    )
                                 ) : (
-                                    <WifiOff className="size-4" />
+                                    <WifiOff className="size-4 text-[#66736E]" />
                                 )
                             }
                             label="Connection"
+                            value={connectionLabel}
+                        />
+
+                        <StatusRow
+                            icon={
+                                operatingMode === "SLEEP" ? (
+                                    <Moon className="size-4 text-[#3730A3]" />
+                                ) : operatingMode === "MAINTENANCE" ? (
+                                    <Wrench className="size-4 text-[#92400E]" />
+                                ) : (
+                                    <Cpu className="size-4 text-[#007A58]" />
+                                )
+                            }
+                            label="Operating mode"
                             value={
-                                online
-                                    ? "ONLINE"
-                                    : "OFFLINE"
+                                operatingMode === "SLEEP"
+                                    ? "SLEEP (Deep Sleep)"
+                                    : operatingMode
                             }
                         />
 
@@ -1610,6 +2142,14 @@ export default function LiveMonitoringClient({
                                     ? "ON"
                                     : "OFF"
                             }
+                        />
+
+                        <StatusRow
+                            icon={
+                                <Activity className="size-4" />
+                            }
+                            label="LED state"
+                            value={ledState}
                         />
 
                         <StatusRow
@@ -1641,6 +2181,16 @@ export default function LiveMonitoringClient({
 
                     </div>
 
+                    {isSleeping ? (
+                        <div className="mt-4 rounded-[8px] border border-[#C7D2FE] bg-[#EEF2FF] px-3 py-2.5 text-[10px] leading-4 text-[#3730A3]">
+                            Device is in Deep Sleep Mode — wakes every ~3 min to measure sensors and publish scheduled telemetry.
+                        </div>
+                    ) : operatingMode === "MAINTENANCE" ? (
+                        <div className="mt-4 rounded-[8px] border border-[#FDE68A] bg-[#FEF3C7] px-3 py-2.5 text-[10px] leading-4 text-[#92400E]">
+                            Maintenance Mode active — auto-protection trip is paused for testing while live telemetry streams.
+                        </div>
+                    ) : null}
+
                     <div className="mt-5 border-t border-[#E6ECE9] pt-4">
 
                         <p className="text-[9px] text-[#82938C]">
@@ -1668,6 +2218,103 @@ export default function LiveMonitoringClient({
 
             </section>
 
+            <section className="rounded-[16px] border border-[#D9E1DE] bg-white p-5 sm:p-6">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div>
+                        <p className="text-[9px] font-semibold uppercase tracking-[0.08em] text-[#82938C]">
+                            Periodic 3-minute history
+                        </p>
+                        <h2 className="mt-1 flex items-center gap-2 text-[15px] font-semibold text-[#17211D]">
+                            <Clock3 className="size-4 text-[#007A58]" />
+                            3-Minute Scheduled &amp; Sleep Telemetry
+                        </h2>
+                    </div>
+                    <span className="rounded-full bg-[#F7F9F8] px-3 py-1 text-[10px] font-semibold text-[#33413C]">
+                        {visibleScheduledLogs.length} record{visibleScheduledLogs.length === 1 ? "" : "s"}
+                    </span>
+                </div>
+
+                {visibleScheduledLogs.length === 0 ? (
+                    <p className="mt-4 rounded-[10px] bg-[#F7F9F8] px-4 py-5 text-[11px] text-[#66736E]">
+                        No 3-minute scheduled or deep sleep telemetry logs recorded yet for this device.
+                    </p>
+                ) : (
+                    <div className="mt-4 overflow-x-auto">
+                        <table className="w-full min-w-[680px] border-collapse text-left text-[11px]">
+                            <thead>
+                                <tr className="border-b border-[#E6ECE9] text-[9px] font-semibold uppercase tracking-[0.08em] text-[#82938C]">
+                                    <th className="py-2 pr-3">Timestamp</th>
+                                    <th className="py-2 pr-3">Mode</th>
+                                    <th className="py-2 pr-3">Voltage</th>
+                                    <th className="py-2 pr-3">Current</th>
+                                    <th className="py-2 pr-3">Power</th>
+                                    <th className="py-2 pr-3">Temp</th>
+                                    <th className="py-2 pr-3">Relay</th>
+                                    <th className="py-2">Log type</th>
+                                </tr>
+                            </thead>
+                            <tbody className="divide-y divide-[#EEF2F0]">
+                                {visibleScheduledLogs.map((row, idx) => {
+                                    const rowMode = String(
+                                        row.operating_mode ?? "AUTO",
+                                    ).toUpperCase();
+                                    const rowVoltage = readNumber(row, ["voltage_v", "voltage"]);
+                                    const rowCurrent = readNumber(row, ["current_a", "current"]);
+                                    const rowPower = readNumber(row, ["power_w", "power"]);
+                                    const rowTemp = readNumber(row, [
+                                        "temperature_c",
+                                        "temp_c",
+                                        "temperature",
+                                    ]);
+                                    return (
+                                        <tr
+                                            key={String(row.id ?? `${row.ts}-${idx}`)}
+                                            className="text-[#17211D]"
+                                        >
+                                            <td className="py-2.5 pr-3 font-medium text-[#33413C]">
+                                                {new Date(row.ts).toLocaleString()}
+                                            </td>
+                                            <td className="py-2.5 pr-3">
+                                                <span
+                                                    className={`inline-flex rounded-full px-2 py-0.5 text-[9px] font-semibold ${rowMode === "SLEEP"
+                                                        ? "bg-[#EEF2FF] text-[#3730A3]"
+                                                        : rowMode === "MAINTENANCE"
+                                                            ? "bg-[#FEF3C7] text-[#92400E]"
+                                                            : "bg-[#ECFDF7] text-[#007A58]"
+                                                        }`}
+                                                >
+                                                    {rowMode}
+                                                </span>
+                                            </td>
+                                            <td className="py-2.5 pr-3 tabular-nums">
+                                                {formatNumber(rowVoltage, 1)} V
+                                            </td>
+                                            <td className="py-2.5 pr-3 tabular-nums">
+                                                {formatNumber(rowCurrent, 3)} A
+                                            </td>
+                                            <td className="py-2.5 pr-3 tabular-nums">
+                                                {formatNumber(rowPower, 1)} W
+                                            </td>
+                                            <td className="py-2.5 pr-3 tabular-nums">
+                                                {formatNumber(rowTemp, 1)} °C
+                                            </td>
+                                            <td className="py-2.5 pr-3">
+                                                {row.relay_on ? "ON" : "OFF"}
+                                            </td>
+                                            <td className="py-2.5 text-[#66736E]">
+                                                {rowMode === "SLEEP"
+                                                    ? "3-Min Sleep Wake"
+                                                    : "3-Min Scheduled"}
+                                            </td>
+                                        </tr>
+                                    );
+                                })}
+                            </tbody>
+                        </table>
+                    </div>
+                )}
+            </section>
+
         </div>
     );
 }
@@ -1676,16 +2323,34 @@ function MetricCard({
     icon,
     label,
     value,
+    active = false,
+    onClick,
 }: {
     icon: React.ReactNode;
     label: string;
     value: string;
+    active?: boolean;
+    onClick?: () => void;
 }) {
     return (
-        <div className="rounded-[14px] border border-[#D9E1DE] bg-white p-5">
+        <button
+            type="button"
+            onClick={onClick}
+            className={`w-full rounded-[14px] border bg-white p-5 text-left transition ${active
+                ? "border-[#007A58] ring-1 ring-[#007A58]/25"
+                : "border-[#D9E1DE] hover:border-[#9EB5AD]"
+                }`}
+        >
 
-            <div className="flex size-9 items-center justify-center rounded-[9px] bg-[#ECFDF7] text-[#007A58]">
-                {icon}
+            <div className="flex items-center justify-between gap-2">
+                <div className="flex size-9 items-center justify-center rounded-[9px] bg-[#ECFDF7] text-[#007A58]">
+                    {icon}
+                </div>
+                {active ? (
+                    <span className="rounded-full bg-[#ECFDF7] px-2 py-0.5 text-[9px] font-semibold text-[#007A58]">
+                        Graph active
+                    </span>
+                ) : null}
             </div>
 
             <p className="mt-4 text-[9px] font-semibold uppercase tracking-[0.08em] text-[#82938C]">
@@ -1696,7 +2361,7 @@ function MetricCard({
                 {value}
             </p>
 
-        </div>
+        </button>
     );
 }
 
@@ -1946,27 +2611,67 @@ function compareSeriesKey(
     )}`;
 }
 
+function parseMonitoringTs(value: string | null | undefined) {
+    if (!value) {
+        return 0;
+    }
+    const time = new Date(value).getTime();
+    return Number.isFinite(time) ? time : 0;
+}
+
+function getNewerIsoTimestamp(a: string | null, b: string | null): string | null {
+    const tA = parseMonitoringTs(a);
+    const tB = parseMonitoringTs(b);
+    if (tA === 0 && tB === 0) {
+        return null;
+    }
+    return tA >= tB ? a : b;
+}
+
+function isThreeMinRecord(row: MonitoringTelemetry): boolean {
+    return (
+        Boolean(row.is_scheduled_log) ||
+        String(row.operating_mode ?? "").toUpperCase() === "SLEEP"
+    );
+}
+
+function mergeTelemetryDesc(
+    existing: MonitoringTelemetry[],
+    incoming: MonitoringTelemetry[],
+    limit: number,
+): MonitoringTelemetry[] {
+    const merged = new Map<string, MonitoringTelemetry>();
+    for (const item of existing) {
+        const key =
+            item.id !== undefined && item.id !== null
+                ? String(item.id)
+                : item.ts;
+        merged.set(key, item);
+    }
+    for (const item of incoming) {
+        const key =
+            item.id !== undefined && item.id !== null
+                ? String(item.id)
+                : item.ts;
+        merged.set(key, item);
+    }
+    return Array.from(merged.values())
+        .sort((a, b) => parseMonitoringTs(b.ts) - parseMonitoringTs(a.ts))
+        .slice(0, limit);
+}
+
 function isFresh(
     value:
         string | null,
     now:
         number,
+    thresholdMs:
+        number = ONLINE_THRESHOLD_MS,
 ) {
-    if (!value) {
-        return false;
-    }
-
-    const time =
-        new Date(
-            value,
-        ).getTime();
-
+    const time = parseMonitoringTs(value);
     return (
-        Number.isFinite(
-            time,
-        ) &&
-        now - time <=
-        ONLINE_THRESHOLD_MS
+        time > 0 &&
+        now - time <= thresholdMs
     );
 }
 

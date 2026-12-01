@@ -837,7 +837,263 @@ export async function PATCH(
 
 /*
  * ============================================================
- * PATCH ONLY
+ * DELETE /api/devices/[deviceId]
+ *
+ * - Primary Owner (or sole remaining Owner):
+ *     Removes ownership from this device and releases it for clean
+ *     re-adoption by another user (re-activates is_pairable +
+ *     device_pairing_secrets), while preserving hardware API
+ *     credentials, historical telemetry readings, and any existing
+ *     non-owner Viewer read access.
+ * - Co-Owner (non-primary) or Viewer:
+ *     Removes only the caller's own assignment (leaves device).
+ * ============================================================
+ */
+
+export async function DELETE(
+    _request: Request,
+    context: {
+        params: Promise<{
+            deviceId: string;
+        }>;
+    },
+) {
+    try {
+        const supabase = await createServerClient();
+
+        const {
+            data: { user },
+            error: authError,
+        } = await supabase.auth.getUser();
+
+        if (authError || !user) {
+            return NextResponse.json(
+                { error: "Authentication required." },
+                { status: 401 },
+            );
+        }
+
+        const { deviceId } = await context.params;
+        if (!deviceId || typeof deviceId !== "string") {
+            return NextResponse.json(
+                { error: "Device ID is required." },
+                { status: 400 },
+            );
+        }
+
+        const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL;
+        const serviceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
+        if (!supabaseUrl || !serviceRoleKey) {
+            return NextResponse.json(
+                { error: "Device management is temporarily unavailable." },
+                { status: 500 },
+            );
+        }
+
+        const admin = createAdminClient(supabaseUrl, serviceRoleKey, {
+            auth: {
+                persistSession: false,
+                autoRefreshToken: false,
+                detectSessionInUrl: false,
+            },
+        });
+
+        const [assignRes, allMembersRes, deviceRes] = await Promise.all([
+            admin
+                .from("user_devices")
+                .select("user_id, device_id, access_role, is_primary_owner")
+                .eq("user_id", user.id)
+                .eq("device_id", deviceId)
+                .maybeSingle(),
+            admin
+                .from("user_devices")
+                .select("user_id, access_role, is_primary_owner")
+                .eq("device_id", deviceId),
+            admin
+                .from("devices")
+                .select("id, name, pairing_id, device_code")
+                .eq("id", deviceId)
+                .maybeSingle(),
+        ]);
+
+        if (assignRes.error || allMembersRes.error || deviceRes.error) {
+            console.error("SmartGuard device delete lookup failed:", {
+                assignErr: assignRes.error,
+                membersErr: allMembersRes.error,
+                deviceErr: deviceRes.error,
+                deviceId,
+                userId: user.id,
+            });
+            return NextResponse.json(
+                { error: "Unable to verify device permissions." },
+                { status: 500 },
+            );
+        }
+
+        const caller = assignRes.data;
+        if (!caller) {
+            return NextResponse.json(
+                { error: "You do not have access to this device." },
+                { status: 403 },
+            );
+        }
+
+        const device = deviceRes.data;
+        if (!device) {
+            return NextResponse.json(
+                { error: "SmartGuard device not found." },
+                { status: 404 },
+            );
+        }
+
+        const allMembers = allMembersRes.data ?? [];
+        const owners = allMembers.filter((m) => m.access_role === "owner");
+        const viewers = allMembers.filter((m) => m.access_role !== "owner");
+        const isCallerOwner = caller.access_role === "owner";
+        const isReleasingDevice =
+            Boolean(caller.is_primary_owner) ||
+            (isCallerOwner && owners.length <= 1);
+
+        // Non-primary co-owner or viewer: remove only caller's own membership
+        if (!isReleasingDevice) {
+            const { error: leaveError } = await admin
+                .from("user_devices")
+                .delete()
+                .eq("device_id", deviceId)
+                .eq("user_id", user.id);
+
+            if (leaveError) {
+                console.error("SmartGuard device leave failed:", leaveError);
+                return NextResponse.json(
+                    { error: "Unable to remove this device from your account." },
+                    { status: 500 },
+                );
+            }
+
+            return NextResponse.json(
+                {
+                    success: true,
+                    mode: "left",
+                    releasedForAdoption: false,
+                    message: `${device.name} was removed from your account.`,
+                },
+                { status: 200 },
+            );
+        }
+
+        // Primary Owner (or sole Owner): release ownership so another user can adopt/register it
+        // while preserving telemetry history, hardware credentials, and non-owner Viewer access.
+        const nowIso = new Date().toISOString();
+
+        const { error: removeOwnersError } = await admin
+            .from("user_devices")
+            .delete()
+            .eq("device_id", deviceId)
+            .eq("access_role", "owner");
+
+        if (removeOwnersError) {
+            console.error("SmartGuard owner release failed:", removeOwnersError);
+            return NextResponse.json(
+                { error: "Unable to release device ownership." },
+                { status: 500 },
+            );
+        }
+
+        const [cancelInvRes, resetDevRes, resetSecretRes] = await Promise.all([
+            admin
+                .from("device_invitations")
+                .update({
+                    status: "cancelled",
+                    responded_at: nowIso,
+                })
+                .eq("device_id", deviceId)
+                .eq("status", "pending")
+                .eq("requested_role", "owner"),
+            admin
+                .from("devices")
+                .update({
+                    is_pairable: true,
+                    claimed_at: null,
+                    updated_at: nowIso,
+                })
+                .eq("id", deviceId),
+            admin
+                .from("device_pairing_secrets")
+                .update({
+                    is_active: true,
+                    claimed_at: null,
+                })
+                .eq("device_id", deviceId),
+        ]);
+
+        if (resetDevRes.error || resetSecretRes.error) {
+            console.error("SmartGuard device re-adoption reset failed:", {
+                cancelInvErr: cancelInvRes.error,
+                resetDevErr: resetDevRes.error,
+                resetSecretErr: resetSecretRes.error,
+                deviceId,
+            });
+            return NextResponse.json(
+                { error: "Ownership removed, but failed to re-enable device pairing." },
+                { status: 500 },
+            );
+        }
+
+        // Notify removed co-owners and retained viewers asynchronously (best effort)
+        const inboxRows: Array<Record<string, unknown>> = [];
+        for (const coOwner of owners) {
+            if (coOwner.user_id === user.id) continue;
+            inboxRows.push({
+                recipient_user_id: coOwner.user_id,
+                message_type: "system",
+                title: "Device Released for Adoption",
+                body: `The Primary Owner removed ${device.name} and released it for re-pairing. It can now be registered by a new owner.`,
+                related_device_id: deviceId,
+                metadata: { action: "device_released", released_by: user.id },
+            });
+        }
+        for (const viewer of viewers) {
+            if (viewer.user_id === user.id) continue;
+            inboxRows.push({
+                recipient_user_id: viewer.user_id,
+                message_type: "system",
+                title: "Device Owner Changed / Released",
+                body: `${device.name} was released for a new owner to adopt. Your read-only Viewer access to its readings remains active.`,
+                related_device_id: deviceId,
+                metadata: { action: "device_released_viewer_retained", released_by: user.id },
+            });
+        }
+        if (inboxRows.length > 0) {
+            await admin.from("inbox_messages").insert(inboxRows);
+        }
+
+        const pairingHint = device.pairing_id
+            ? ` Another user can now register it using Device ID ${device.pairing_id} and its Pairing Code to become the new Primary Owner.`
+            : " Another user can now pair it to become the new Primary Owner.";
+
+        return NextResponse.json(
+            {
+                success: true,
+                mode: "released",
+                releasedForAdoption: true,
+                pairingId: device.pairing_id,
+                retainedViewerCount: viewers.length,
+                message: `${device.name} was deleted from your account and released for adoption.${pairingHint}`,
+            },
+            { status: 200 },
+        );
+    } catch (err) {
+        console.error("Unexpected error in DELETE /api/devices/[deviceId]:", err);
+        return NextResponse.json(
+            { error: "Internal server error." },
+            { status: 500 },
+        );
+    }
+}
+
+/*
+ * ============================================================
+ * PATCH / DELETE ONLY
  * ============================================================
  */
 
@@ -853,7 +1109,7 @@ export async function GET() {
 
             headers: {
                 Allow:
-                    "PATCH",
+                    "PATCH, DELETE",
             },
         },
     );

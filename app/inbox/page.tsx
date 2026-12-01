@@ -4,6 +4,7 @@ import {
 
 import {
     createClient,
+    getServerUser,
 } from "@/lib/supabase/server";
 
 import {
@@ -21,11 +22,9 @@ export default async function InboxPage() {
     const supabase = await createClient();
 
     const {
-        data: {
-            user,
-        },
+        user,
         error: authError,
-    } = await supabase.auth.getUser();
+    } = await getServerUser(supabase);
 
     if (authError || !user) {
         redirect("/login");
@@ -34,27 +33,57 @@ export default async function InboxPage() {
     const userEmail = user.email?.trim().toLowerCase() || "";
     const admin = createAdminClient();
 
-    // 1. Fetch pending invitations
-    const { data: rawInvitations } = await admin
-        .from("device_invitations")
-        .select(`
-            id,
-            device_id,
-            invited_email,
-            recipient_user_id,
-            invited_by,
-            requested_role,
-            status,
-            created_at,
-            expires_at
-        `)
-        .or(`recipient_user_id.eq.${user.id},invited_email.ilike.${userEmail}`)
-        .eq("status", "pending")
-        .order("created_at", { ascending: false });
+    const invitationFilter = userEmail
+        ? `recipient_user_id.eq.${user.id},invited_email.ilike.${userEmail}`
+        : `recipient_user_id.eq.${user.id}`;
+
+    // 1. Fetch pending invitations and system messages in parallel
+    const [{ data: rawInvitations }, { data: rawMessages }] = await Promise.all([
+        admin
+            .from("device_invitations")
+            .select(`
+                id,
+                device_id,
+                invited_email,
+                recipient_user_id,
+                invited_by,
+                requested_role,
+                status,
+                created_at,
+                expires_at
+            `)
+            .or(invitationFilter)
+            .eq("status", "pending")
+            .order("created_at", { ascending: false }),
+        admin
+            .from("inbox_messages")
+            .select(`
+                id,
+                message_type,
+                title,
+                body,
+                related_device_id,
+                related_invitation_id,
+                metadata,
+                read_at,
+                created_at
+            `)
+            .eq("recipient_user_id", user.id)
+            .order("created_at", { ascending: false })
+            .limit(100),
+    ]);
 
     const pendingInvites = rawInvitations ?? [];
+    const systemMessagesList = rawMessages ?? [];
 
-    const deviceIds = Array.from(new Set(pendingInvites.map((i) => i.device_id)));
+    const allDeviceIds = Array.from(
+        new Set([
+            ...pendingInvites.map((i) => i.device_id),
+            ...systemMessagesList
+                .map((m) => m.related_device_id)
+                .filter((id): id is string => typeof id === "string"),
+        ]),
+    );
     const inviterIds = Array.from(new Set(pendingInvites.map((i) => i.invited_by)));
 
     type DeviceRecord = {
@@ -68,49 +97,58 @@ export default async function InboxPage() {
         custom_image_path?: string | null;
     };
     const deviceMap = new Map<string, DeviceRecord>();
-    if (deviceIds.length > 0) {
-        const { data: devices } = await admin
-            .from("devices")
-            .select("id, name, device_code, location, appliance_type, image_mode, image_key, custom_image_path")
-            .in("id", deviceIds);
+    const inviterMap = new Map<string, { fullName: string; email: string }>();
 
-        if (devices) {
-            for (const d of devices) {
-                deviceMap.set(d.id, d as DeviceRecord);
-            }
+    const [devicesResult, profilesResult] = await Promise.all([
+        allDeviceIds.length > 0
+            ? admin
+                  .from("devices")
+                  .select(
+                      "id, name, device_code, location, appliance_type, image_mode, image_key, custom_image_path",
+                  )
+                  .in("id", allDeviceIds)
+            : Promise.resolve({ data: null }),
+        inviterIds.length > 0
+            ? admin
+                  .from("profiles")
+                  .select("id, full_name, email")
+                  .in("id", inviterIds)
+            : Promise.resolve({ data: null }),
+    ]);
+
+    if (devicesResult.data) {
+        for (const d of devicesResult.data) {
+            deviceMap.set(d.id, d as DeviceRecord);
         }
     }
 
-    const inviterMap = new Map<string, { fullName: string; email: string }>();
-    if (inviterIds.length > 0) {
-        const { data: profiles } = await admin
-            .from("profiles")
-            .select("id, full_name, email")
-            .in("id", inviterIds);
-
-        if (profiles) {
-            for (const p of profiles) {
-                inviterMap.set(p.id, {
-                    fullName: p.full_name || "SmartGuard User",
-                    email: p.email || "",
-                });
-            }
+    if (profilesResult.data) {
+        for (const p of profilesResult.data) {
+            inviterMap.set(p.id, {
+                fullName: p.full_name || "SmartGuard User",
+                email: p.email || "",
+            });
         }
+    }
 
+    const missingInviterIds = inviterIds.filter((id) => !inviterMap.has(id));
+    if (missingInviterIds.length > 0) {
         try {
-            const { data: authList } = await admin.auth.admin.listUsers();
-            if (authList?.users) {
-                for (const u of authList.users) {
-                    if (!inviterMap.has(u.id)) {
-                        inviterMap.set(u.id, {
-                            fullName: (u.user_metadata?.full_name as string) || "SmartGuard User",
-                            email: u.email || "",
-                        });
-                    }
+            const lookedUpUsers = await Promise.all(
+                missingInviterIds.map((id) => admin.auth.admin.getUserById(id)),
+            );
+            for (const res of lookedUpUsers) {
+                const u = res.data?.user;
+                if (u) {
+                    inviterMap.set(u.id, {
+                        fullName:
+                            (u.user_metadata?.full_name as string) || "SmartGuard User",
+                        email: u.email || "",
+                    });
                 }
             }
         } catch (e) {
-            console.warn("Could not list auth users for initial inbox load:", e);
+            console.warn("Could not look up missing inviter profiles for inbox:", e);
         }
     }
 
@@ -143,50 +181,6 @@ export default async function InboxPage() {
             expiresAt: inv.expires_at,
         };
     });
-
-    // 2. Fetch System messages
-    const { data: rawMessages } = await admin
-        .from("inbox_messages")
-        .select(`
-            id,
-            message_type,
-            title,
-            body,
-            related_device_id,
-            related_invitation_id,
-            metadata,
-            read_at,
-            created_at
-        `)
-        .eq("recipient_user_id", user.id)
-        .order("created_at", { ascending: false })
-        .limit(100);
-
-    const systemMessagesList = rawMessages ?? [];
-
-    const msgDeviceIds = Array.from(
-        new Set(
-            systemMessagesList
-                .map((m) => m.related_device_id)
-                .filter((id): id is string => typeof id === "string"),
-        ),
-    );
-
-    if (msgDeviceIds.length > 0) {
-        const missingIds = msgDeviceIds.filter((id) => !deviceMap.has(id));
-        if (missingIds.length > 0) {
-            const { data: moreDevices } = await admin
-                .from("devices")
-                .select("id, name, device_code")
-                .in("id", missingIds);
-
-            if (moreDevices) {
-                for (const d of moreDevices) {
-                    deviceMap.set(d.id, d);
-                }
-            }
-        }
-    }
 
     const systemMessages: InboxSystemMessage[] = systemMessagesList.map((m) => {
         const dev = m.related_device_id ? deviceMap.get(m.related_device_id) : null;

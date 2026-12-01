@@ -25,8 +25,11 @@ import { createAdminClient } from "@/lib/supabase/admin";
 const DATA_DIR = path.join(process.cwd(), "data");
 const DB_FILE = path.join(DATA_DIR, "smartguard-offline-db.json");
 const MAX_TELEMETRY_ROWS = 50_000;
+const MAX_SYNCED_TELEMETRY_CACHE = 250;
 const MAX_SLEEP_LOG_ROWS = 5_000;
+const MAX_SYNCED_SLEEP_CACHE = 120;
 const MAX_ALERT_ROWS = 5_000;
+const MAX_SYNCED_ALERT_CACHE = 120;
 
 export type OfflineTelemetryRecord = {
     client_record_id: string;
@@ -152,6 +155,10 @@ function createEmptyDb(): OfflineDbSchema {
 }
 
 let writeQueue: Promise<unknown> = Promise.resolve();
+let memoryDb: OfflineDbSchema | null = null;
+let loadPromise: Promise<OfflineDbSchema> | null = null;
+let cachedFileSizeBytes = 0;
+let debouncedFlushTimer: ReturnType<typeof setTimeout> | null = null;
 
 function withLock<T>(fn: () => Promise<T>): Promise<T> {
     const next = writeQueue.then(fn, fn);
@@ -159,38 +166,122 @@ function withLock<T>(fn: () => Promise<T>): Promise<T> {
     return next;
 }
 
-async function readDbUnsafe(): Promise<OfflineDbSchema> {
-    try {
-        const raw = await fs.readFile(DB_FILE, "utf8");
-        const parsed = JSON.parse(raw) as Partial<OfflineDbSchema>;
-        const empty = createEmptyDb();
-        return {
-            version: parsed.version ?? 1,
-            telemetry: Array.isArray(parsed.telemetry) ? parsed.telemetry : [],
-            sleep_logs: Array.isArray(parsed.sleep_logs) ? parsed.sleep_logs : [],
-            alerts: Array.isArray(parsed.alerts) ? parsed.alerts : [],
-            testing_sessions: Array.isArray(parsed.testing_sessions)
-                ? parsed.testing_sessions
-                : [],
-            device_snapshots:
-                parsed.device_snapshots && typeof parsed.device_snapshots === "object"
-                    ? parsed.device_snapshots
-                    : {},
-            meta: {
-                ...empty.meta,
-                ...(parsed.meta ?? {}),
-            },
-        };
-    } catch {
-        return createEmptyDb();
+function pruneSyncedCaches(db: OfflineDbSchema) {
+    const unsyncedTel = db.telemetry.filter((r) => !r.synced);
+    const syncedTel = db.telemetry.filter((r) => r.synced);
+    if (syncedTel.length > MAX_SYNCED_TELEMETRY_CACHE) {
+        db.telemetry = [
+            ...syncedTel.slice(-MAX_SYNCED_TELEMETRY_CACHE),
+            ...unsyncedTel,
+        ].slice(-MAX_TELEMETRY_ROWS);
+    }
+
+    const unsyncedSlp = db.sleep_logs.filter((r) => !r.synced);
+    const syncedSlp = db.sleep_logs.filter((r) => r.synced);
+    if (syncedSlp.length > MAX_SYNCED_SLEEP_CACHE) {
+        db.sleep_logs = [
+            ...syncedSlp.slice(-MAX_SYNCED_SLEEP_CACHE),
+            ...unsyncedSlp,
+        ].slice(-MAX_SLEEP_LOG_ROWS);
+    }
+
+    const unsyncedAlt = db.alerts.filter((r) => !r.synced);
+    const syncedAlt = db.alerts.filter((r) => r.synced);
+    if (syncedAlt.length > MAX_SYNCED_ALERT_CACHE) {
+        db.alerts = [
+            ...syncedAlt.slice(-MAX_SYNCED_ALERT_CACHE),
+            ...unsyncedAlt,
+        ].slice(-MAX_ALERT_ROWS);
     }
 }
 
-async function writeDbUnsafe(db: OfflineDbSchema): Promise<void> {
+async function readDbUnsafe(): Promise<OfflineDbSchema> {
+    if (memoryDb) {
+        return memoryDb;
+    }
+    if (!loadPromise) {
+        loadPromise = (async () => {
+            try {
+                const raw = await fs.readFile(DB_FILE, "utf8");
+                cachedFileSizeBytes = Buffer.byteLength(raw, "utf8");
+                const parsed = JSON.parse(raw) as Partial<OfflineDbSchema>;
+                const empty = createEmptyDb();
+                const loaded: OfflineDbSchema = {
+                    version: parsed.version ?? 1,
+                    telemetry: Array.isArray(parsed.telemetry) ? parsed.telemetry : [],
+                    sleep_logs: Array.isArray(parsed.sleep_logs) ? parsed.sleep_logs : [],
+                    alerts: Array.isArray(parsed.alerts) ? parsed.alerts : [],
+                    testing_sessions: Array.isArray(parsed.testing_sessions)
+                        ? parsed.testing_sessions
+                        : [],
+                    device_snapshots:
+                        parsed.device_snapshots &&
+                        typeof parsed.device_snapshots === "object"
+                            ? parsed.device_snapshots
+                            : {},
+                    meta: {
+                        ...empty.meta,
+                        ...(parsed.meta ?? {}),
+                    },
+                };
+                pruneSyncedCaches(loaded);
+                memoryDb = loaded;
+                return loaded;
+            } catch {
+                const fresh = createEmptyDb();
+                memoryDb = fresh;
+                return fresh;
+            } finally {
+                loadPromise = null;
+            }
+        })();
+    }
+    return loadPromise;
+}
+
+async function flushDbToDisk(db: OfflineDbSchema): Promise<void> {
+    pruneSyncedCaches(db);
     await fs.mkdir(DATA_DIR, { recursive: true });
+    const serialized = JSON.stringify(db);
+    cachedFileSizeBytes = Buffer.byteLength(serialized, "utf8");
     const tmpFile = `${DB_FILE}.${process.pid}.${Date.now()}.tmp`;
-    await fs.writeFile(tmpFile, JSON.stringify(db, null, 2), "utf8");
-    await fs.rename(tmpFile, DB_FILE);
+    try {
+        await fs.writeFile(tmpFile, serialized, "utf8");
+        try {
+            await fs.rename(tmpFile, DB_FILE);
+        } catch {
+            // Windows/OneDrive file lock fallback: write directly and remove temp
+            await fs.writeFile(DB_FILE, serialized, "utf8");
+        }
+    } finally {
+        await fs.unlink(tmpFile).catch(() => undefined);
+    }
+}
+
+async function writeDbUnsafe(
+    db: OfflineDbSchema,
+    immediate = true,
+): Promise<void> {
+    memoryDb = db;
+    pruneSyncedCaches(db);
+    if (!immediate) {
+        if (!debouncedFlushTimer) {
+            debouncedFlushTimer = setTimeout(() => {
+                debouncedFlushTimer = null;
+                void withLock(async () => {
+                    if (memoryDb) {
+                        await flushDbToDisk(memoryDb);
+                    }
+                }).catch(() => undefined);
+            }, 900);
+        }
+        return;
+    }
+    if (debouncedFlushTimer) {
+        clearTimeout(debouncedFlushTimer);
+        debouncedFlushTimer = null;
+    }
+    await flushDbToDisk(db);
 }
 
 export function isConnectivityError(err: unknown): boolean {
@@ -272,7 +363,7 @@ export async function cacheDeviceAuthSnapshot(
             updated_at: now,
         };
 
-        await writeDbUnsafe(db);
+        await writeDbUnsafe(db, false);
     });
 }
 
@@ -331,7 +422,7 @@ export async function saveTelemetryOffline(
             db.meta.online_reachable = false;
         }
 
-        await writeDbUnsafe(db);
+        await writeDbUnsafe(db, !fullRecord.synced);
         return fullRecord;
     });
 }
@@ -365,7 +456,7 @@ export async function saveSleepLogOffline(
             }
         }
 
-        await writeDbUnsafe(db);
+        await writeDbUnsafe(db, !fullRecord.synced);
         return fullRecord;
     });
 }
@@ -476,7 +567,7 @@ export async function deleteTestingSessionOffline(sessionId: string): Promise<vo
         db.testing_sessions = db.testing_sessions.filter(
             (s) => s.id !== sessionId && s.client_record_id !== sessionId,
         );
-        await writeDbUnsafe(db);
+        await writeDbUnsafe(db, false);
     });
 }
 
@@ -504,13 +595,15 @@ export async function getOfflineRecordsForDevice(deviceId: string) {
 
 export async function getOfflineDbStatus() {
     const db = await readDbUnsafe();
-    let fileSizeBytes = 0;
-    try {
-        const stat = await fs.stat(DB_FILE);
-        fileSizeBytes = stat.size;
-    } catch {
-        fileSizeBytes = 0;
+    if (cachedFileSizeBytes === 0) {
+        try {
+            const stat = await fs.stat(DB_FILE);
+            cachedFileSizeBytes = stat.size;
+        } catch {
+            cachedFileSizeBytes = 0;
+        }
     }
+    const fileSizeBytes = cachedFileSizeBytes;
 
     const pendingTelemetry = db.telemetry.filter((r) => !r.synced).length;
     const pendingSleepLogs = db.sleep_logs.filter((r) => !r.synced).length;

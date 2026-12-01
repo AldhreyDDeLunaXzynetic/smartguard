@@ -5,7 +5,7 @@ import CommandsClient, {
     type CommandRow,
 } from "@/components/commands/commands-client";
 
-import { createClient } from "@/lib/supabase/server";
+import { createClient, getServerUser } from "@/lib/supabase/server";
 
 export default async function CommandsPage() {
     const supabase =
@@ -18,10 +18,9 @@ export default async function CommandsPage() {
      */
 
     const {
-        data: { user },
+        user,
         error: userError,
-    } =
-        await supabase.auth.getUser();
+    } = await getServerUser(supabase);
 
     if (
         userError ||

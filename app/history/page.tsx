@@ -4,7 +4,7 @@ import HistoryClient, {
     type HistoryDevice,
 } from "@/components/history/history-client";
 
-import { createClient } from "@/lib/supabase/server";
+import { createClient, getServerUser } from "@/lib/supabase/server";
 
 export default async function HistoryPage() {
     const supabase =
@@ -17,10 +17,9 @@ export default async function HistoryPage() {
      */
 
     const {
-        data: { user },
+        user,
         error: userError,
-    } =
-        await supabase.auth.getUser();
+    } = await getServerUser(supabase);
 
     if (
         userError ||

@@ -3,7 +3,14 @@
 #include <stdlib.h>
 #include <string.h>
 
-static const uint32_t AT_POLL_CMD_INTERVAL_MS = 1500UL;
+static const uint32_t AT_POLL_CMD_INTERVAL_MS = 140UL;
+
+static const char PROGMEM TOK_TRUE[]         = "true";
+static const char PROGMEM TOK_FALSE[]        = "false";
+
+static const char* boolToFlash(bool v) {
+  return v ? TOK_TRUE : TOK_FALSE;
+}
 
 static const char PROGMEM STR_WIFI_SSID[]    = SG_WIFI_SSID;
 static const char PROGMEM STR_WIFI_PASS[]    = SG_WIFI_PASS;
@@ -11,7 +18,7 @@ static const char PROGMEM STR_SERVER_HOST[]  = SG_SERVER_HOST;
 static const char PROGMEM STR_DEVICE_CODE[]  = SG_DEVICE_CODE;
 static const char PROGMEM STR_DEVICE_TOKEN[] = SG_DEVICE_TOKEN;
 
-static const char PROGMEM PATH_POLL_CMD[]    = "/api/device/" SG_DEVICE_CODE "/pending-command";
+static const char PROGMEM PATH_POLL_CMD[]    = "/api/device/" SG_DEVICE_CODE "/pending-command?wait=";
 static const char PROGMEM PATH_TELEMETRY[]   = "/api/device/" SG_DEVICE_CODE "/telemetry";
 static const char PROGMEM PATH_CMD_ACK[]     = "/api/device/" SG_DEVICE_CODE "/command-ack";
 static const char PROGMEM PATH_SLEEP_EVENT[] = "/api/device/" SG_DEVICE_CODE "/sleep-event";
@@ -20,13 +27,18 @@ static const char PROGMEM HDR_HTTP_VER[]     = " HTTP/1.0\r\nHost: " SG_SERVER_H
 static const char PROGMEM HDR_GET_END[]      = "Connection: close\r\n\r\n";
 static const char PROGMEM HDR_POST_CT[]      = "Content-Type: application/json\r\nConnection: close\r\nContent-Length: ";
 static const char PROGMEM HDR_CRLF2[]        = "\r\n\r\n";
+static const char PROGMEM TOK_OK[]           = "OK";
+static const char PROGMEM TOK_ERR[]          = "ERROR";
+static const char PROGMEM TOK_CLOSED[]       = "CLOSED";
 
 SmartGuardComm::SmartGuardComm(uint8_t rxPin, uint8_t txPin)
   : _serial(rxPin, txPin),
     _dbg(NULL),
     _rxPos(0),
     _jsonPos(0),
+    _jsonDepth(0),
     _inHttpBody(false),
+    _gotCompleteBody(false),
     _txBodyLen(0),
     _activeEndpoint(EP_NONE),
     _activeIsPost(false),
@@ -35,9 +47,13 @@ SmartGuardComm::SmartGuardComm(uint8_t rxPin, uint8_t txPin)
     _lastRxByteMs(0),
     _lastPollCmdMs(0),
     _retryWaitMs(2000UL),
+    _pollHoldMs(1200U),
+    _autoPollEnabled(true),
     _espAtAlive(false),
     _cwjapMatched(false),
     _sawClosed(false),
+    _sawSendOk(false),
+    _lastHttpOk(false),
     _httpCode(0),
     _consecFails(0),
     _txRetries(0),
@@ -58,9 +74,6 @@ void SmartGuardComm::begin(uint32_t baud, Stream* debugSerial) {
   _serial.begin(baud);
   _serial.listen();
   _enterState(AT_BOOT_SETTLE);
-  if (_dbg) {
-    _dbg->println(F("[AT] SmartGuard ESP-01 AT client ready (9600 baud)"));
-  }
 }
 
 bool SmartGuardComm::isBusy() const {
@@ -113,13 +126,17 @@ const char* SmartGuardComm::_endpointPathPgm(HttpEndpoint ep) const {
 
 uint16_t SmartGuardComm::_computeHttpRequestLen() const {
   uint16_t len = 0;
+  char numBuf[8];
   len += _activeIsPost ? 5U : 4U; // "POST " or "GET "
   len += strlen_P(_endpointPathPgm(_activeEndpoint));
+  if (_activeEndpoint == EP_POLL_CMD) {
+    utoa(_pollHoldMs, numBuf, 10);
+    len += strlen(numBuf);
+  }
   len += strlen_P(HDR_HTTP_VER);
   if (_activeIsPost) {
     len += strlen_P(HDR_POST_CT);
-    char numBuf[8];
-    itoa((int)_txBodyLen, numBuf, 10);
+    utoa(_txBodyLen, numBuf, 10);
     len += strlen(numBuf);
     len += strlen_P(HDR_CRLF2);
     len += _txBodyLen;
@@ -136,6 +153,9 @@ void SmartGuardComm::_writeHttpRequest() {
     _serial.print(F("GET "));
   }
   _serial.print(reinterpret_cast<const __FlashStringHelper*>(_endpointPathPgm(_activeEndpoint)));
+  if (_activeEndpoint == EP_POLL_CMD) {
+    _serial.print(_pollHoldMs);
+  }
   _serial.print(reinterpret_cast<const __FlashStringHelper*>(HDR_HTTP_VER));
   if (_activeIsPost) {
     _serial.print(reinterpret_cast<const __FlashStringHelper*>(HDR_POST_CT));
@@ -148,59 +168,58 @@ void SmartGuardComm::_writeHttpRequest() {
 }
 
 void SmartGuardComm::_startHttpTransaction(HttpEndpoint ep, bool isPost) {
-  _activeEndpoint = ep;
-  _activeIsPost   = isPost;
-  _httpCode       = 0;
-  _sawClosed      = false;
-  _txRetries      = 0;
-  _jsonPos        = 0;
-  _jsonBuf[0]     = '\0';
-  _inHttpBody     = false;
+  _activeEndpoint  = ep;
+  _activeIsPost    = isPost;
+  _httpCode        = 0;
+  _sawClosed       = false;
+  _sawSendOk       = false;
+  _lastHttpOk      = false;
+  _txRetries       = 0;
+  _jsonPos         = 0;
+  _jsonDepth       = 0;
+  _jsonBuf[0]      = '\0';
+  _inHttpBody      = false;
+  _gotCompleteBody = false;
   _enterState(AT_TCP_START);
 }
 
 void SmartGuardComm::_finishHttpTransaction(bool ok) {
-  // Parse reassembled JSON body (immune to ESP-01 +IPD chunk splits!)
-  if (_activeEndpoint == EP_POLL_CMD && _jsonPos > 0) {
+  // Parse reassembled JSON body from /pending-command OR piggybacked on /telemetry!
+  if ((_activeEndpoint == EP_POLL_CMD || _activeEndpoint == EP_TELEMETRY) && _jsonPos > 0) {
     _jsonBuf[_jsonPos] = '\0';
     _parseCommandJson(_jsonBuf);
   }
-  _jsonPos    = 0;
-  _inHttpBody = false;
+  _jsonPos         = 0;
+  _jsonDepth       = 0;
+  _inHttpBody      = false;
+  _gotCompleteBody = false;
 
   bool httpOk = ok && (_httpCode >= 200 && _httpCode < 300);
+  _lastHttpOk = httpOk;
 
-  // Auto-retry failed command ACKs / sleep events immediately (no 15s wait!)
+  // Auto-retry failed command ACKs, sleep events & scheduled telemetry cleanly
   if (!httpOk && _txBodyLen > 0 && _txRetries < 2 &&
-      (_activeEndpoint == EP_CMD_ACK || _activeEndpoint == EP_SLEEP_EVENT)) {
+      _activeEndpoint != EP_POLL_CMD) {
     _txRetries++;
     _httpCode  = 0;
+    bool wasClosed = _sawClosed;
     _sawClosed = false;
-    _enterState(AT_TCP_START);
+    _enterState(wasClosed ? AT_TCP_START : AT_TCP_CLOSE);
     return;
   }
 
   if (httpOk) {
     _consecFails = 0;
     _markNetworkChanged(true, true, _httpCode);
-    if (_dbg) {
-      _dbg->print(F("[AT] "));
-      _dbg->println(_httpCode);
-    }
   } else {
     if (_consecFails < 255) _consecFails++;
-    if (_dbg) {
-      _dbg->print(F("[AT] err="));
-      _dbg->println(_httpCode);
-    }
-    if (_consecFails >= 3) {
+    if (_consecFails >= 4) {
       _markNetworkChanged(_netStatus.wifiConnected, false, _httpCode);
     }
   }
 
-  // Start the next command-poll cooldown AFTER the poll finishes so slow HTTP
-  // replies never starve sendTelemetry() or pending hardware button syncs!
-  if (_activeEndpoint == EP_POLL_CMD) {
+  // Start the next command-poll cooldown AFTER a poll or piggybacked telemetry finishes!
+  if (_activeEndpoint == EP_POLL_CMD || (_activeEndpoint == EP_TELEMETRY && httpOk)) {
     _lastPollCmdMs = millis();
   }
 
@@ -208,8 +227,8 @@ void SmartGuardComm::_finishHttpTransaction(bool ok) {
   _activeIsPost   = false;
   _txBodyLen      = 0;
 
-  // If 3 consecutive TCP/HTTP requests failed, re-verify Wi-Fi association
-  if (_consecFails >= 3) {
+  // If 5 consecutive TCP/HTTP requests failed, re-verify Wi-Fi association
+  if (_consecFails >= 5) {
     _consecFails = 0;
     _enterState(AT_SEND_CWJAP_Q);
     return;
@@ -330,20 +349,30 @@ void SmartGuardComm::_handleHttpResponseLine(const char* line) {
     _httpCode = 200;
   }
 
-  // Reassemble /pending-command JSON body across arbitrary ESP-01 +IPD splits
-  // (ignore Report-To / Nel headers by requiring blank-line _inHttpBody + leading '{')
-  if (_activeEndpoint == EP_POLL_CMD) {
+  const char* closedPos = strstr_P(p, TOK_CLOSED);
+
+  // Track balanced JSON braces inside HTTP body (instant exit without 200 ms stall!)
+  if (_inHttpBody) {
+    for (const char* q = p; *q && q != closedPos; q++) {
+      if (*q == '{') {
+        _jsonDepth++;
+      } else if (*q == '}' && _jsonDepth > 0 && --_jsonDepth == 0) {
+        _gotCompleteBody = true;
+      }
+    }
+  }
+
+  // Reassemble JSON body across arbitrary ESP-01 +IPD splits for BOTH
+  // /pending-command AND piggybacked /telemetry responses!
+  if (_activeEndpoint == EP_POLL_CMD || _activeEndpoint == EP_TELEMETRY) {
     if (_jsonPos == 0) {
-      const char* cmdStart = strstr_P(p, PSTR("{\"command\":"));
+      const char* cmdStart = strstr_P(p, PSTR("\"command\":"));
       if (cmdStart != NULL) {
         p = cmdStart;
-      } else if (_inHttpBody && p[0] == '{') {
-        // Starts JSON body cleanly after HTTP \r\n\r\n (even if split inside "command")
-      } else {
+      } else if (!(_inHttpBody && p[0] == '{')) {
         return;
       }
     }
-    const char* closedPos = strstr_P(p, PSTR("CLOSED"));
     while (*p && p != closedPos && _jsonPos < (JSON_BUF_MAX - 1)) {
       _jsonBuf[_jsonPos++] = *p++;
     }
@@ -354,17 +383,9 @@ void SmartGuardComm::_handleHttpResponseLine(const char* line) {
 void SmartGuardComm::_processLine(char* line) {
   if (!line || line[0] == '\0') return;
 
-  // Echo raw AT lines ONLY during init / Wi-Fi setup (never during TCP/HTTP RX
-  // so 9600-baud debug output never overflows SoftwareSerial's 64-byte RX buffer!)
-  if (_dbg && _state < AT_TCP_START) {
-    _dbg->print(F("[ESP<] "));
-    _dbg->println(line);
-  }
-
   // Handle unsolicited Wi-Fi drop anywhere
   if (strstr_P(line, PSTR("WIFI DISCONNECT")) != NULL) {
     _markNetworkChanged(false, false, -10);
-    if (_dbg) _dbg->println(F("[AT] Wi-Fi disconnected"));
     if (_state == AT_IDLE) {
       _enterState(AT_SEND_CWJAP);
     }
@@ -373,26 +394,26 @@ void SmartGuardComm::_processLine(char* line) {
 
   switch (_state) {
     case AT_WAIT_AT:
-      if (strstr_P(line, PSTR("OK")) != NULL) {
+      if (strstr_P(line, TOK_OK) != NULL) {
         _espAtAlive = true;
         _enterState(AT_SEND_ATE0);
       }
       break;
 
     case AT_WAIT_ATE0:
-      if (strstr_P(line, PSTR("OK")) != NULL || strstr_P(line, PSTR("ERROR")) != NULL) {
+      if (strstr_P(line, TOK_OK) != NULL || strstr_P(line, TOK_ERR) != NULL) {
         _enterState(AT_SEND_CWMODE);
       }
       break;
 
     case AT_WAIT_CWMODE:
-      if (strstr_P(line, PSTR("OK")) != NULL || strstr_P(line, PSTR("no change")) != NULL) {
+      if (strstr_P(line, TOK_OK) != NULL || strstr_P(line, PSTR("no change")) != NULL) {
         _enterState(AT_SEND_CIPMUX);
       }
       break;
 
     case AT_WAIT_CIPMUX:
-      if (strstr_P(line, PSTR("OK")) != NULL) {
+      if (strstr_P(line, TOK_OK) != NULL) {
         _enterState(AT_SEND_CWJAP_Q);
       }
       break;
@@ -401,46 +422,45 @@ void SmartGuardComm::_processLine(char* line) {
       if (strstr_P(line, PSTR("+CWJAP:")) != NULL &&
           strstr_P(line, STR_WIFI_SSID) != NULL) {
         _cwjapMatched = true;
-      } else if (strstr_P(line, PSTR("OK")) != NULL) {
+      } else if (strstr_P(line, TOK_OK) != NULL) {
         if (_cwjapMatched) {
           _markNetworkChanged(true, _netStatus.cloudOnline, _netStatus.lastHttpCode);
-          if (_dbg) _dbg->println(F("[AT] Wi-Fi already connected!"));
           _lastPollCmdMs = 0; // Immediately ping website so dashboard flips ONLINE
           _enterState(AT_IDLE);
         } else {
           _markNetworkChanged(false, false, 0);
           _enterState(AT_SEND_CWJAP);
         }
-      } else if (strstr_P(line, PSTR("ERROR")) != NULL) {
+      } else if (strstr_P(line, TOK_ERR) != NULL) {
         _markNetworkChanged(false, false, 0);
         _enterState(AT_SEND_CWJAP);
       }
       break;
 
     case AT_WAIT_CWJAP:
-      if (strstr_P(line, PSTR("OK")) != NULL) {
+      if (strstr_P(line, TOK_OK) != NULL) {
         _markNetworkChanged(true, false, 0);
-        if (_dbg) _dbg->println(F("[AT] Wi-Fi connected!"));
         _lastPollCmdMs = 0; // Immediate ping to website
         _enterState(AT_IDLE);
       } else if (strstr_P(line, PSTR("busy")) != NULL) {
         _retryWaitMs = 2000UL;
         _enterState(AT_RETRY_WAIT);
       } else if (strstr_P(line, PSTR("FAIL")) != NULL ||
-                 strstr_P(line, PSTR("ERROR")) != NULL) {
+                 strstr_P(line, TOK_ERR) != NULL) {
         _markNetworkChanged(false, false, -1);
-        if (_dbg) _dbg->println(F("[AT] WiFi fail"));
         _retryWaitMs = 5000UL;
         _enterState(AT_RETRY_WAIT);
       }
       break;
 
     case AT_WAIT_TCP_START:
-      if (strstr_P(line, PSTR("OK")) != NULL ||
-          strstr_P(line, PSTR("ALREADY CONNECTED")) != NULL) {
-        _enterState(AT_TCP_SEND_LEN);
-      } else if (strstr_P(line, PSTR("ERROR")) != NULL ||
-                 strstr_P(line, PSTR("CLOSED")) != NULL ||
+      if (strstr_P(line, TOK_OK) != NULL) {
+        _enterState(_activeEndpoint == EP_NONE ? AT_TCP_CLOSE : AT_TCP_SEND_LEN);
+      } else if (strstr_P(line, PSTR("ALREADY CONNECTED")) != NULL) {
+        _sawClosed = false;
+        _finishHttpTransaction(false);
+      } else if (strstr_P(line, TOK_ERR) != NULL ||
+                 strstr_P(line, TOK_CLOSED) != NULL ||
                  strstr_P(line, PSTR("busy")) != NULL ||
                  strstr_P(line, PSTR("DNS Fail")) != NULL ||
                  strstr_P(line, PSTR("FAIL")) != NULL) {
@@ -450,8 +470,9 @@ void SmartGuardComm::_processLine(char* line) {
       break;
 
     case AT_WAIT_SEND_PROMPT:
-      if (strstr_P(line, PSTR("ERROR")) != NULL ||
-          strstr_P(line, PSTR("CLOSED")) != NULL ||
+      if (strstr_P(line, TOK_ERR) != NULL ||
+          strstr_P(line, TOK_CLOSED) != NULL ||
+          strstr_P(line, PSTR("busy")) != NULL ||
           strstr_P(line, PSTR("link is not valid")) != NULL) {
         _sawClosed = true;
         _finishHttpTransaction(false);
@@ -459,20 +480,27 @@ void SmartGuardComm::_processLine(char* line) {
       break;
 
     case AT_WAIT_HTTP_RESP:
+      if (!_sawSendOk && strstr_P(line, PSTR("SEND OK")) != NULL) {
+        _sawSendOk = true;
+      }
       _handleHttpResponseLine(line);
-      if (strstr_P(line, PSTR("CLOSED")) != NULL) {
+      if (strstr_P(line, TOK_CLOSED) != NULL) {
         _sawClosed = true;
         _finishHttpTransaction(_httpCode >= 200 && _httpCode < 300);
-      } else if (strstr_P(line, PSTR("SEND FAIL")) != NULL) {
+      } else if (strstr_P(line, PSTR("SEND FAIL")) != NULL ||
+                 strstr_P(line, PSTR("link is not valid")) != NULL) {
         _finishHttpTransaction(false);
       }
       break;
 
     case AT_WAIT_TCP_CLOSE:
-      if (strcmp_P(line, PSTR("OK")) == 0 ||
-          strstr_P(line, PSTR("ERROR")) != NULL ||
-          strstr_P(line, PSTR("CLOSED")) != NULL) {
-        _enterState(AT_IDLE);
+      if (strstr_P(line, TOK_CLOSED) != NULL) {
+        _sawClosed = true; // Wait for trailing OK/ERROR from AT+CIPCLOSE before next CIPSTART
+      }
+      if (strcmp_P(line, TOK_OK) == 0 ||
+          strstr_P(line, TOK_ERR) != NULL) {
+        _sawClosed = false;
+        _enterState((_activeEndpoint != EP_NONE && _txBodyLen > 0) ? AT_TCP_START : AT_IDLE);
       }
       break;
 
@@ -485,7 +513,7 @@ void SmartGuardComm::poll() {
   uint32_t now = millis();
 
   // 1. Drain incoming SoftwareSerial bytes continuously (non-blocking)
-  uint8_t budget = (_state == AT_WAIT_HTTP_RESP) ? 128 : 64;
+  uint8_t budget = 250;
   while (_serial.available() > 0 && budget > 0) {
     char c = (char)_serial.read();
     budget--;
@@ -532,7 +560,6 @@ void SmartGuardComm::poll() {
 
     case AT_SEND_AT:
       _flushSerialRx();
-      if (_dbg) _dbg->println(F("[ESP>] AT"));
       _serial.println(F("AT"));
       _enterState(AT_WAIT_AT);
       break;
@@ -597,10 +624,6 @@ void SmartGuardComm::poll() {
 
     case AT_SEND_CWJAP:
       _flushSerialRx();
-      if (_dbg) {
-        _dbg->print(F("[AT] Joining Wi-Fi: "));
-        _dbg->println(reinterpret_cast<const __FlashStringHelper*>(STR_WIFI_SSID));
-      }
       _serial.print(F("AT+CWJAP=\""));
       _serial.print(reinterpret_cast<const __FlashStringHelper*>(STR_WIFI_SSID));
       _serial.print(F("\",\""));
@@ -624,8 +647,12 @@ void SmartGuardComm::poll() {
       break;
 
     case AT_IDLE:
-      // Periodically poll /pending-command (wait if a command is already buffered for loop())
-      if (!_cmdReady && _netStatus.wifiConnected &&
+      if (!_netStatus.wifiConnected) {
+        _enterState(AT_SEND_CWJAP_Q);
+        break;
+      }
+      // Periodically poll /pending-command (disabled in SLEEP mode via _autoPollEnabled = false)
+      if (!_cmdReady && _autoPollEnabled && _pollHoldMs > 0 && _netStatus.wifiConnected &&
           (_lastPollCmdMs == 0 || (now - _lastPollCmdMs >= AT_POLL_CMD_INTERVAL_MS))) {
         _lastPollCmdMs = now;
         _txBody[0]     = '\0';
@@ -634,9 +661,10 @@ void SmartGuardComm::poll() {
       }
       break;
 
-    case AT_TCP_START:
-      // Wait 250 ms after previous socket CLOSED so ESP8266 LWIP never replies "busy p..."
-      if (elapsed < 250UL) {
+    case AT_TCP_START: {
+      // Wait 180 ms (or 500 ms on retry) after socket close so ESP8266 LWIP clears busy state
+      uint32_t tcpGapMs = (_txRetries > 0) ? 500UL : 180UL;
+      if (elapsed < tcpGapMs) {
         break;
       }
       _flushSerialRx();
@@ -646,9 +674,10 @@ void SmartGuardComm::poll() {
       _serial.println(SG_SERVER_PORT);
       _enterState(AT_WAIT_TCP_START);
       break;
+    }
 
     case AT_WAIT_TCP_START:
-      if (elapsed >= 6500UL) {
+      if (elapsed >= 3500UL) {
         _sawClosed = false;
         _finishHttpTransaction(false);
       }
@@ -664,21 +693,19 @@ void SmartGuardComm::poll() {
     }
 
     case AT_WAIT_SEND_PROMPT:
-      if (elapsed >= 3000UL) {
+      if (elapsed >= 2200UL) {
         _finishHttpTransaction(false);
       }
       break;
 
-    case AT_WAIT_HTTP_RESP:
-      // If we already got a valid HTTP status and stream went quiet for 550 ms, flush & finish
-      if (_httpCode > 0 && (now - _lastRxByteMs >= 550UL)) {
-        if (_rxPos > 0) {
-          _rxBuf[_rxPos] = '\0';
-          _handleHttpResponseLine(_rxBuf);
-          _rxPos = 0;
-        }
-        _finishHttpTransaction(_httpCode >= 200 && _httpCode < 300);
-      } else if (elapsed >= 8000UL) {
+    case AT_WAIT_HTTP_RESP: {
+      // Allow 220 ms after closing brace '}' for natural Connection: close FIN/CLOSED before AT+CIPCLOSE
+      uint32_t quietLimit = _gotCompleteBody ? 220UL : 1400UL;
+      uint32_t respTimeoutMs = (_activeEndpoint == EP_POLL_CMD)
+                                 ? ((uint32_t)_pollHoldMs + 5000UL)
+                                 : 10000UL;
+      if ((_httpCode > 0 && (now - _lastRxByteMs >= quietLimit)) ||
+          (elapsed >= respTimeoutMs)) {
         if (_rxPos > 0) {
           _rxBuf[_rxPos] = '\0';
           _handleHttpResponseLine(_rxBuf);
@@ -687,6 +714,7 @@ void SmartGuardComm::poll() {
         _finishHttpTransaction(_httpCode >= 200 && _httpCode < 300);
       }
       break;
+    }
 
     case AT_TCP_CLOSE:
       _flushSerialRx();
@@ -695,8 +723,9 @@ void SmartGuardComm::poll() {
       break;
 
     case AT_WAIT_TCP_CLOSE:
-      if (elapsed >= 1000UL) {
-        _enterState(AT_IDLE);
+      if (elapsed >= 250UL) {
+        _sawClosed = false;
+        _enterState((_activeEndpoint != EP_NONE && _txBodyLen > 0) ? AT_TCP_START : AT_IDLE);
       }
       break;
   }
@@ -710,8 +739,9 @@ bool SmartGuardComm::hasCommand() const {
 
 bool SmartGuardComm::readCommand(IncomingCommand& outCmd) {
   if (!_cmdReady) return false;
-  outCmd    = _pendingCmd;
-  _cmdReady = false;
+  outCmd      = _pendingCmd;
+  _cmdReady   = false;
+  _lastHttpOk = false; // Never let prior poll HTTP 200 satisfy a command's ACK check
   return true;
 }
 
@@ -728,6 +758,49 @@ bool SmartGuardComm::readNetworkStatus(NetworkStatus& outNet) {
 
 const NetworkStatus& SmartGuardComm::getNetworkStatus() const {
   return _netStatus;
+}
+
+bool SmartGuardComm::startSleepLongPoll(uint16_t holdMs) {
+  if (_state != AT_IDLE || _cmdReady || !_netStatus.wifiConnected) {
+    return false;
+  }
+  _pollHoldMs      = (holdMs > 30000U) ? 30000U : holdMs;
+  _autoPollEnabled = false; // Never let AT_IDLE auto-rearm a 24s poll during Case C or 3-min wake!
+  _txBody[0]       = '\0';
+  _txBodyLen       = 0;
+  _startHttpTransaction(EP_POLL_CMD, false);
+  return true;
+}
+
+bool SmartGuardComm::isSleepPollArmed() const {
+  return (_state == AT_WAIT_HTTP_RESP &&
+          _activeEndpoint == EP_POLL_CMD &&
+          _sawSendOk &&
+          _httpCode == 0 &&
+          _rxPos == 0 &&
+          ((millis() - _lastRxByteMs) >= 80UL));
+}
+
+void SmartGuardComm::cancelIdlePoll() {
+  if (_activeEndpoint == EP_POLL_CMD) {
+    abortPendingTransaction();
+  }
+}
+
+void SmartGuardComm::abortPendingTransaction() {
+  if (_state <= AT_IDLE || _state == AT_WAIT_SEND_PROMPT || _state >= AT_TCP_CLOSE) {
+    // Never disturb idle/Wi-Fi bringup or cut off AT+CIPSEND before '>' / active AT_TCP_CLOSE
+    return;
+  }
+  _activeEndpoint = EP_NONE;
+  _activeIsPost   = false;
+  _txBodyLen      = 0;
+  if (_state == AT_TCP_START || _state == AT_TCP_SEND_LEN) {
+    _enterState(AT_IDLE);
+  } else {
+    // AT_WAIT_TCP_START or AT_WAIT_HTTP_RESP
+    _enterState(_sawClosed ? AT_IDLE : AT_TCP_CLOSE);
+  }
 }
 
 bool SmartGuardComm::sendTelemetry(
@@ -764,14 +837,14 @@ bool SmartGuardComm::sendTelemetry(
     pStr,
     tStr,
     eStr,
-    relayOn ? PSTR("true") : PSTR("false"),
-    buzzerOn ? PSTR("true") : PSTR("false"),
+    relayOn ? TOK_TRUE : TOK_FALSE,
+    buzzerOn ? TOK_TRUE : TOK_FALSE,
     ledToFlash(ledColor),
     ledBrightness,
-    (mode != MODE_SLEEP) ? PSTR("true") : PSTR("false"),
+    boolToFlash(mode != MODE_SLEEP),
     modeToFlash(mode),
     safetyToFlash(safety),
-    isScheduledLog ? PSTR("true") : PSTR("false"),
+    boolToFlash(isScheduledLog),
     (unsigned long)uptimeSec
   );
 
@@ -783,7 +856,7 @@ bool SmartGuardComm::sendTelemetry(
   return false;
 }
 
-void SmartGuardComm::sendCommandAck(
+bool SmartGuardComm::sendCommandAck(
   const char* cmdId,
   bool accepted,
   SystemMode mode,
@@ -795,8 +868,9 @@ void SmartGuardComm::sendCommandAck(
   SafetyState safety,
   const __FlashStringHelper* message
 ) {
+  _lastHttpOk = false;
   if (_state != AT_IDLE || !_netStatus.wifiConnected || !cmdId || !cmdId[0]) {
-    return;
+    return false;
   }
 
   int n = snprintf_P(
@@ -808,12 +882,12 @@ void SmartGuardComm::sendCommandAck(
     cmdId,
     accepted ? PSTR("ACKNOWLEDGED") : PSTR("REJECTED"),
     modeToFlash(mode),
-    relayOn ? PSTR("true") : PSTR("false"),
-    buzzerOn ? PSTR("true") : PSTR("false"),
+    boolToFlash(relayOn),
+    boolToFlash(buzzerOn),
     ledToFlash(ledColor),
     ledBrightness,
-    isSleeping ? PSTR("true") : PSTR("false"),
-    isSleeping ? PSTR("false") : PSTR("true"),
+    boolToFlash(isSleeping),
+    boolToFlash(!isSleeping),
     safetyToFlash(safety),
     message ? reinterpret_cast<const char*>(message) : PSTR("OK")
   );
@@ -821,7 +895,9 @@ void SmartGuardComm::sendCommandAck(
   if (n > 0 && n < (int)sizeof(_txBody)) {
     _txBodyLen = (uint16_t)n;
     _startHttpTransaction(EP_CMD_ACK, true);
+    return true;
   }
+  return false;
 }
 
 void SmartGuardComm::sendSensorCheckAck(
@@ -853,11 +929,11 @@ void SmartGuardComm::sendSensorCheckAck(
          "\"sensorSnapshot\":{\"voltage_v\":%s,\"current_a\":%s,\"power_w\":%s,\"temp_c\":%s}}"),
     cmdId,
     modeToFlash(mode),
-    relayOn ? PSTR("true") : PSTR("false"),
-    buzzerOn ? PSTR("true") : PSTR("false"),
+    boolToFlash(relayOn),
+    boolToFlash(buzzerOn),
     ledToFlash(ledColor),
     ledBrightness,
-    readings.sensorsPowered ? PSTR("true") : PSTR("false"),
+    boolToFlash(readings.sensorsPowered),
     safetyToFlash(safety),
     vStr,
     iStr,
@@ -871,7 +947,7 @@ void SmartGuardComm::sendSensorCheckAck(
   }
 }
 
-bool SmartGuardComm::sendSleepEvent(bool enteringSleep, bool relayOn, const char* source) {
+bool SmartGuardComm::sendSleepEvent(bool enteringSleep, bool relayOn, const __FlashStringHelper* source) {
   if (_state != AT_IDLE || !_netStatus.wifiConnected) {
     return false;
   }
@@ -880,10 +956,10 @@ bool SmartGuardComm::sendSleepEvent(bool enteringSleep, bool relayOn, const char
     _txBody,
     sizeof(_txBody),
     enteringSleep
-      ? PSTR("{\"event\":\"SLEEP_START\",\"triggerSource\":\"%s\",\"relayOn\":%S}")
-      : PSTR("{\"event\":\"WAKE\",\"wakeSource\":\"%s\",\"relayOn\":%S}"),
-    source ? source : "HARDWARE",
-    relayOn ? PSTR("true") : PSTR("false")
+      ? PSTR("{\"event\":\"SLEEP_START\",\"triggerSource\":\"%S\",\"relayOn\":%S}")
+      : PSTR("{\"event\":\"WAKE\",\"wakeSource\":\"%S\",\"relayOn\":%S}"),
+    source ? reinterpret_cast<const char*>(source) : PSTR("HARDWARE"),
+    boolToFlash(relayOn)
   );
 
   if (n > 0 && n < (int)sizeof(_txBody)) {
@@ -901,7 +977,7 @@ bool SmartGuardComm::sendModeEvent(
   LedColor ledColor,
   uint8_t ledBrightness,
   SafetyState safety,
-  const char* source
+  const __FlashStringHelper* source
 ) {
   if (_state != AT_IDLE || !_netStatus.wifiConnected) {
     return false;
@@ -912,14 +988,14 @@ bool SmartGuardComm::sendModeEvent(
     sizeof(_txBody),
     PSTR("{\"operatingMode\":\"%S\",\"relayOn\":%S,\"buzzerOn\":%S,"
          "\"ledState\":\"%S\",\"ledBrightness\":%u,\"safetyState\":\"%S\","
-         "\"syncSource\":\"%s\"}"),
+         "\"syncSource\":\"%S\"}"),
     modeToFlash(mode),
-    relayOn ? PSTR("true") : PSTR("false"),
-    buzzerOn ? PSTR("true") : PSTR("false"),
+    boolToFlash(relayOn),
+    boolToFlash(buzzerOn),
     ledToFlash(ledColor),
     ledBrightness,
     safetyToFlash(safety),
-    source ? source : "HARDWARE_BUTTON"
+    source ? reinterpret_cast<const char*>(source) : PSTR("HARDWARE_BUTTON")
   );
 
   if (n > 0 && n < (int)sizeof(_txBody)) {
@@ -952,7 +1028,6 @@ const char* SmartGuardComm::ledToFlash(LedColor color) {
   switch (color) {
     case LED_RED:    return PSTR("RED");
     case LED_GREEN:  return PSTR("GREEN");
-    case LED_BLUE:   return PSTR("BLUE");
     case LED_YELLOW: return PSTR("YELLOW");
     case LED_OFF:
     default:         return PSTR("OFF");

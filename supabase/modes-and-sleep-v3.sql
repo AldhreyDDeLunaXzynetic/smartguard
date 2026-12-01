@@ -275,8 +275,44 @@ grant select on public.testing_sessions to authenticated;
 grant all on public.testing_sessions to postgres, service_role;
 
 -- ============================================================
--- 8. ENABLE REALTIME FOR SLEEP LOGS & TESTING SESSIONS
+-- 8. ENABLE REALTIME FOR TELEMETRY, DEVICES, COMMANDS, ALERTS & SLEEP LOGS
 -- ============================================================
+
+do $$
+begin
+  alter publication supabase_realtime add table public.devices;
+exception
+  when duplicate_object then null;
+  when undefined_object then null;
+end
+$$;
+
+do $$
+begin
+  alter publication supabase_realtime add table public.telemetry;
+exception
+  when duplicate_object then null;
+  when undefined_object then null;
+end
+$$;
+
+do $$
+begin
+  alter publication supabase_realtime add table public.commands;
+exception
+  when duplicate_object then null;
+  when undefined_object then null;
+end
+$$;
+
+do $$
+begin
+  alter publication supabase_realtime add table public.alerts;
+exception
+  when duplicate_object then null;
+  when undefined_object then null;
+end
+$$;
 
 do $$
 begin

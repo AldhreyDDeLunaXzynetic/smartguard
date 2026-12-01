@@ -8,6 +8,7 @@ import {
     useCallback,
     useEffect,
     useMemo,
+    useRef,
     useState,
 } from "react";
 
@@ -113,352 +114,11 @@ const AVATAR_BUCKET =
 const AVATAR_SIGNED_URL_SECONDS =
     60 * 60 * 24 * 7;
 
-const DARK_THEME_CSS = `
-html[data-smartguard-theme="dark"] {
-    color-scheme: dark;
-    background: #070908;
-}
-
-/* ============================================================
-   DARK MODE DESIGN DIRECTION
-
-   Base surfaces are neutral black / charcoal.
-   Emerald is reserved for:
-   - active navigation
-   - status dots
-   - icons
-   - chart data
-   - focused controls
-   - selected / emphasized states
-
-   This prevents the entire interface from looking green.
-============================================================ */
-
-/* ============================================================
-   PROTECTED APPLICATION CANVAS
-============================================================ */
-
-html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] {
-    background:
-        radial-gradient(
-            circle at 82% 5%,
-            rgba(33, 226, 159, 0.035),
-            transparent 28%
-        ),
-        radial-gradient(
-            circle at 16% 92%,
-            rgba(16, 185, 129, 0.020),
-            transparent 32%
-        ),
-        #070908 !important;
-    color: #f5f7f6 !important;
-}
-
-html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] main {
-    background:
-        linear-gradient(
-            180deg,
-            rgba(12, 15, 14, 0.38),
-            rgba(7, 9, 8, 0.16)
-        ) !important;
-}
-
-/* ============================================================
-   PRIMARY GLASS SURFACES
-============================================================ */
-
-html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] .bg-white,
-html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] [class~="bg-[#F7F9F8]"],
-html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] [class~="bg-[#F9FBFA]"],
-html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] [class~="bg-[#F7FBF9]"] {
-    background:
-        linear-gradient(
-            180deg,
-            rgba(18, 21, 20, 0.84),
-            rgba(12, 15, 14, 0.80)
-        ) !important;
-    border-color: rgba(255, 255, 255, 0.075) !important;
-    box-shadow:
-        inset 0 1px 0 rgba(255, 255, 255, 0.025),
-        0 16px 46px rgba(0, 0, 0, 0.18) !important;
-    backdrop-filter: blur(18px);
-    -webkit-backdrop-filter: blur(18px);
-}
-
-/* Do not give form controls card-like shadows. */
-html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] input.bg-white,
-html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] select.bg-white,
-html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] button.bg-white,
-html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] input[class~="bg-[#F7F9F8]"],
-html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] select[class~="bg-[#F7F9F8]"] {
-    box-shadow: none !important;
-}
-
-/* ============================================================
-   SOFT / SECONDARY SURFACES
-============================================================ */
-
-html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] [class~="bg-[#F2F5F4]"] {
-    background: rgba(255, 255, 255, 0.045) !important;
-    border-color: rgba(255, 255, 255, 0.065) !important;
-}
-
-/*
- * Light-mode green-tint surfaces become neutral dark glass.
- * Their icons/text may remain emerald, so green is an accent,
- * not the whole card background.
- */
-html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] [class~="bg-[#ECFDF7]"] {
-    background: rgba(255, 255, 255, 0.045) !important;
-    border-color: rgba(255, 255, 255, 0.065) !important;
-}
-
-html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] [class~="bg-[#CBD5D1]"] {
-    background: rgba(255, 255, 255, 0.14) !important;
-}
-
-/* ============================================================
-   WARNING / CRITICAL SURFACES
-============================================================ */
-
-html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] [class~="bg-[#FFF8E8]"] {
-    background: rgba(78, 53, 18, 0.44) !important;
-}
-
-html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] [class~="bg-[#FFF1F1]"],
-html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] [class~="bg-[#FFF6F6]"] {
-    background: rgba(75, 27, 25, 0.44) !important;
-}
-
-/* ============================================================
-   EMPHASIZED POWER MEASUREMENT CARD
-============================================================ */
-
-html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] [class~="bg-[#FBFFFD]"] {
-    background:
-        linear-gradient(
-            180deg,
-            rgba(19, 24, 22, 0.92),
-            rgba(13, 17, 15, 0.90)
-        ) !important;
-    border-color: rgba(46, 226, 162, 0.18) !important;
-    box-shadow:
-        inset 0 -1px 0 rgba(46, 226, 162, 0.10),
-        0 16px 44px rgba(0, 0, 0, 0.20) !important;
-}
-
-/* ============================================================
-   BORDERS / DIVIDERS
-============================================================ */
-
-html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] [class~="border-[#D9E1DE]"],
-html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] [class~="border-[#E6ECE9]"],
-html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] [class~="border-[#E3E9E6]"],
-html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] [class~="border-[#E0E7E4]"],
-html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] [class~="border-[#EDF1EF]"],
-html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] [class~="border-[#C7D2CE]"] {
-    border-color: rgba(255, 255, 255, 0.075) !important;
-}
-
-html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] [class~="border-[#A7E4CF]"] {
-    border-color: rgba(46, 226, 162, 0.18) !important;
-}
-
-html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] [class~="divide-[#E6ECE9]"],
-html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] [class~="divide-[#EDF1EF]"] {
-    border-color: rgba(255, 255, 255, 0.065) !important;
-}
-
-/* ============================================================
-   TYPOGRAPHY
-============================================================ */
-
-html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] [class~="text-[#17211D]"] {
-    color: rgba(255, 255, 255, 0.94) !important;
-}
-
-html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] [class~="text-[#33413C]"],
-html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] [class~="text-[#43504B]"],
-html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] [class~="text-[#53615C]"] {
-    color: rgba(255, 255, 255, 0.72) !important;
-}
-
-html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] [class~="text-[#66736E]"] {
-    color: rgba(255, 255, 255, 0.48) !important;
-}
-
-html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] [class~="text-[#82938C]"],
-html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] [class~="text-[#8B9692]"],
-html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] [class~="text-[#9AA5A0]"] {
-    color: rgba(255, 255, 255, 0.34) !important;
-}
-
-/* Emerald remains an accent color. */
-html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] [class~="text-[#007A58]"] {
-    color: #56dfad !important;
-}
-
-/* ============================================================
-   GREEN ACTIONS / ACTIVE STATES
-============================================================ */
-
-html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] [class~="bg-[#007A58]"] {
-    background: #087a59 !important;
-    box-shadow:
-        0 0 0 1px rgba(71, 227, 170, 0.06),
-        0 8px 22px rgba(0, 0, 0, 0.16);
-}
-
-html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] [class~="hover:bg-[#00664A]"]:hover {
-    background: #096b51 !important;
-}
-
-/*
- * Only the ACTIVE navigation item gets a visible green surface.
- * Previously the substring selector also matched hover:bg classes,
- * which made every sidebar row look green.
- */
-html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] nav a[class~="bg-[#ECFDF7]"] {
-    color: #6fe7b8 !important;
-    background:
-        linear-gradient(
-            90deg,
-            rgba(20, 113, 80, 0.30),
-            rgba(20, 113, 80, 0.12)
-        ) !important;
-    box-shadow:
-        inset 2px 0 0 rgba(65, 231, 171, 0.70) !important;
-}
-
-/* ============================================================
-   INPUTS / SELECTS / TEXTAREAS
-============================================================ */
-
-html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] input,
-html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] select,
-html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] textarea {
-    background: rgba(11, 14, 13, 0.92) !important;
-    border-color: rgba(255, 255, 255, 0.085) !important;
-    color: rgba(255, 255, 255, 0.84) !important;
-}
-
-html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] input:focus,
-html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] select:focus,
-html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] textarea:focus {
-    border-color: rgba(49, 219, 158, 0.42) !important;
-}
-
-html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] input:disabled,
-html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] textarea:disabled {
-    background: rgba(255, 255, 255, 0.035) !important;
-    color: rgba(255, 255, 255, 0.38) !important;
-}
-
-html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] input::placeholder,
-html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] textarea::placeholder {
-    color: rgba(255, 255, 255, 0.28) !important;
-}
-
-html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] option {
-    background: #0d100f;
-    color: #f2f5f4;
-}
-
-/* ============================================================
-   SIDEBAR / MOBILE NAV
-============================================================ */
-
-html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] aside {
-    background:
-        linear-gradient(
-            180deg,
-            rgba(12, 15, 14, 0.98),
-            rgba(8, 10, 9, 0.98)
-        ) !important;
-    border-color: rgba(255, 255, 255, 0.07) !important;
-    box-shadow: 14px 0 46px rgba(0, 0, 0, 0.20);
-    backdrop-filter: blur(22px);
-    -webkit-backdrop-filter: blur(22px);
-}
-
-html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] > header {
-    background: rgba(12, 15, 14, 0.96) !important;
-    border-color: rgba(255, 255, 255, 0.07) !important;
-    backdrop-filter: blur(22px);
-    -webkit-backdrop-filter: blur(22px);
-}
-
-/*
- * Inactive navigation stays charcoal/transparent.
- * Green appears only when active.
- */
-html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] nav a:not([class~="bg-[#ECFDF7]"]) {
-    color: rgba(255, 255, 255, 0.56) !important;
-    background: transparent !important;
-}
-
-html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] nav a:not([class~="bg-[#ECFDF7]"]):hover {
-    color: rgba(255, 255, 255, 0.88) !important;
-    background: rgba(255, 255, 255, 0.045) !important;
-}
-
-/* ============================================================
-   STATUS DOTS / ACCENT ICONS
-============================================================ */
-
-html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] [class~="bg-[#10B981]"] {
-    box-shadow: 0 0 10px rgba(16, 185, 129, 0.34);
-}
-
-/* ============================================================
-   DASHBOARD / CHART DARK MODE
-============================================================ */
-
-html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] .recharts-cartesian-grid line {
-    stroke: rgba(255, 255, 255, 0.055) !important;
-}
-
-html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] .recharts-cartesian-axis-tick-value {
-    fill: rgba(255, 255, 255, 0.34) !important;
-}
-
-html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] .recharts-area-curve {
-    stroke: #29df9e !important;
-    filter: drop-shadow(
-        0 0 5px rgba(41, 223, 158, 0.22)
-    );
-}
-
-html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] .recharts-area-area {
-    fill: rgba(41, 223, 158, 0.13) !important;
-}
-
-/* ============================================================
-   SCROLLBAR
-============================================================ */
-
-html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] * {
-    scrollbar-color: rgba(255, 255, 255, 0.14) transparent;
-}
-
-html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] *::-webkit-scrollbar {
-    width: 10px;
-    height: 10px;
-}
-
-html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] *::-webkit-scrollbar-track {
-    background: transparent;
-}
-
-html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] *::-webkit-scrollbar-thumb {
-    background: rgba(255, 255, 255, 0.13);
-    border: 3px solid transparent;
-    border-radius: 999px;
-    background-clip: padding-box;
-}
-`;
-
 let memoryCachedAccount: SidebarAccount | null = null;
+let memoryCachedUnreadCounts: { inbox: number; alerts: number } = {
+    inbox: 0,
+    alerts: 0,
+};
 
 export default function BasicAppShell({
     children,
@@ -488,10 +148,27 @@ export default function BasicAppShell({
     const [unreadCounts, setUnreadCounts] = useState<{
         inbox: number;
         alerts: number;
-    }>({
-        inbox: 0,
-        alerts: 0,
-    });
+    }>(() => memoryCachedUnreadCounts);
+
+    const [pendingNav, setPendingNav] = useState<{
+        href: string;
+        fromPathname: string;
+    } | null>(null);
+    const hasWarmedRoutesRef = useRef(false);
+
+    const pendingHref =
+        pendingNav && pendingNav.fromPathname === pathname
+            ? pendingNav.href
+            : null;
+
+    const startPendingNavigation = useCallback(
+        (href: string) => {
+            if (href !== pathname) {
+                setPendingNav({ href, fromPathname: pathname });
+            }
+        },
+        [pathname],
+    );
 
     const isProtectedPage =
         protectedRoutes.some(
@@ -680,25 +357,27 @@ export default function BasicAppShell({
                 if (!isProtectedPage) return;
 
                 try {
-                    // Fetch inbox unread count in fast count-only mode
-                    const inboxRes = await fetch("/api/inbox?countOnly=true");
-                    let inboxCount = 0;
+                    const [inboxRes, alertsRes] = await Promise.all([
+                        fetch("/api/inbox?countOnly=true"),
+                        supabase
+                            .from("alerts")
+                            .select("id", { count: "exact", head: true })
+                            .is("acknowledged_at", null)
+                            .in("severity", ["WARNING", "CRITICAL"]),
+                    ]);
+
+                    let inboxCount = memoryCachedUnreadCounts.inbox;
                     if (inboxRes.ok) {
                         const inboxData = await inboxRes.json();
                         inboxCount = inboxData.unreadCounts?.total ?? 0;
                     }
 
-                    // Fetch unacknowledged alerts count
-                    const { count: alertsCount } = await supabase
-                        .from("alerts")
-                        .select("id", { count: "exact", head: true })
-                        .is("acknowledged_at", null)
-                        .in("severity", ["WARNING", "CRITICAL"]);
-
-                    setUnreadCounts({
+                    const nextCounts = {
                         inbox: inboxCount,
-                        alerts: alertsCount ?? 0,
-                    });
+                        alerts: alertsRes.count ?? 0,
+                    };
+                    memoryCachedUnreadCounts = nextCounts;
+                    setUnreadCounts(nextCounts);
                 } catch {
                     // silent fallback
                 }
@@ -787,25 +466,39 @@ export default function BasicAppShell({
 
     /* =========================================================
        IDLE ROUTE PREFETCHING & CLIENT CACHE WARMING
-       Prefetches primary routes into Next.js router cache during
-       idle time so navigating between pages feels instant.
+       Stagger primary route warm-up once per authenticated mount
+       without firing a 10-route request storm on every page switch.
     ========================================================= */
     useEffect(() => {
-        if (!isProtectedPage) {
+        if (!isProtectedPage || hasWarmedRoutesRef.current) {
             return;
         }
+        hasWarmedRoutesRef.current = true;
 
-        const prefetchTimer = window.setTimeout(() => {
-            for (const item of navigationItems) {
-                if (item.href !== pathname) {
-                    router.prefetch(item.href);
-                }
+        const targets = [
+            ...navigationItems.map((item) => item.href),
+            "/profile",
+        ].filter((href) => href !== pathname);
+
+        let index = 0;
+        let stepTimer: number | undefined;
+
+        const warmNext = () => {
+            if (index >= targets.length) {
+                return;
             }
-            router.prefetch("/profile");
-        }, 1200);
+            const nextHref = targets[index++];
+            router.prefetch(nextHref);
+            stepTimer = window.setTimeout(warmNext, 220);
+        };
+
+        const initialTimer = window.setTimeout(warmNext, 1400);
 
         return () => {
-            window.clearTimeout(prefetchTimer);
+            window.clearTimeout(initialTimer);
+            if (stepTimer !== undefined) {
+                window.clearTimeout(stepTimer);
+            }
         };
     }, [isProtectedPage, pathname, router]);
 
@@ -826,6 +519,8 @@ export default function BasicAppShell({
 
         try {
             memoryCachedAccount = null;
+            memoryCachedUnreadCounts = { inbox: 0, alerts: 0 };
+            hasWarmedRoutesRef.current = false;
             await supabase.auth.signOut();
 
             router.replace("/login");
@@ -838,9 +533,10 @@ export default function BasicAppShell({
     function isActiveRoute(
         href: string,
     ) {
+        const current = pendingHref ?? pathname;
         return (
-            pathname === href ||
-            pathname.startsWith(
+            current === href ||
+            current.startsWith(
                 `${href}/`,
             )
         );
@@ -848,10 +544,6 @@ export default function BasicAppShell({
 
     return (
         <>
-            <style>
-                {DARK_THEME_CSS}
-            </style>
-
             <div
                 data-smartguard-protected-shell="true"
                 className="min-h-screen bg-[#F7F9F8] text-[#17211D]"
@@ -885,6 +577,7 @@ export default function BasicAppShell({
                             <Link
                                 href="/profile"
                                 prefetch={true}
+                                onClick={() => startPendingNavigation("/profile")}
                                 aria-label="Open profile"
                                 title={account.name}
                                 className="flex size-9 items-center justify-center overflow-hidden rounded-full border border-[#D9E1DE] bg-[#ECFDF7] text-[10px] font-bold text-[#007A58]"
@@ -934,6 +627,7 @@ export default function BasicAppShell({
                             isActiveRoute={
                                 isActiveRoute
                             }
+                            onNavigate={startPendingNavigation}
                             onLogout={
                                 handleLogout
                             }
@@ -993,11 +687,12 @@ export default function BasicAppShell({
                                     isActiveRoute={
                                         isActiveRoute
                                     }
-                                    onNavigate={() =>
+                                    onNavigate={(href) => {
+                                        startPendingNavigation(href);
                                         setMobileOpen(
                                             false,
-                                        )
-                                    }
+                                        );
+                                    }}
                                     onLogout={
                                         handleLogout
                                     }
@@ -1038,7 +733,7 @@ type SidebarContentProps = {
     isActiveRoute: (
         href: string,
     ) => boolean;
-    onNavigate?: () => void;
+    onNavigate?: (href: string) => void;
     onLogout: () => Promise<void>;
     loggingOut: boolean;
 };
@@ -1079,9 +774,10 @@ function SidebarContent({
                     <Link
                         href="/profile"
                         prefetch={true}
-                        onClick={
-                            onNavigate
-                        }
+                        onMouseEnter={() => {
+                            router.prefetch("/profile");
+                        }}
+                        onClick={() => onNavigate?.("/profile")}
                         aria-label="Open profile"
                         title={account.name}
                         className="flex size-10 shrink-0 items-center justify-center overflow-hidden rounded-full border border-[#D9E1DE] bg-[#ECFDF7] text-[10px] font-bold text-[#007A58] shadow-sm transition hover:scale-[1.03]"
@@ -1137,9 +833,10 @@ function SidebarContent({
                                     onMouseEnter={() => {
                                         router.prefetch(item.href);
                                     }}
-                                    onClick={
-                                        onNavigate
-                                    }
+                                    onFocus={() => {
+                                        router.prefetch(item.href);
+                                    }}
+                                    onClick={() => onNavigate?.(item.href)}
                                     className={`
                                         flex
                                         items-center
@@ -1197,9 +894,11 @@ function SidebarContent({
                 {account ? (
                     <Link
                         href="/profile"
-                        onClick={
-                            onNavigate
-                        }
+                        prefetch={true}
+                        onMouseEnter={() => {
+                            router.prefetch("/profile");
+                        }}
+                        onClick={() => onNavigate?.("/profile")}
                         className="mb-2 flex items-center gap-3 rounded-[10px] border border-[#D9E1DE] bg-[#F7F9F8] p-2.5 transition hover:bg-[#F2F5F4]"
                     >
                         <div className="flex size-9 shrink-0 items-center justify-center overflow-hidden rounded-full bg-[#ECFDF7] text-[10px] font-bold text-[#007A58]">

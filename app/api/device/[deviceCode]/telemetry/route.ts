@@ -1,7 +1,11 @@
 import { randomUUID } from "node:crypto";
 import { NextResponse } from "next/server";
 
-import { authenticateDeviceRequest } from "@/lib/device-auth";
+import {
+    peekPendingCommandFromBus,
+    setPendingCommandFromDb,
+} from "@/lib/command-bus";
+import { authenticateDeviceRequest, patchCachedDevice } from "@/lib/device-auth";
 import {
     cacheDeviceAuthSnapshot,
     isConnectivityError,
@@ -248,6 +252,8 @@ export async function POST(request: Request, context: RouteContext) {
         const isModeOnlyHeartbeat = sensorRows.length === 0;
         const modeChanged =
             latest.operating_mode !== (device.operating_mode ?? "AUTO");
+        const sleepChanged =
+            (latest.operating_mode === "SLEEP") !== Boolean(device.is_sleeping);
 
         const evaluation = evaluateRecommendations({
             voltageV: latest.voltage_v,
@@ -274,10 +280,7 @@ export async function POST(request: Request, context: RouteContext) {
             operating_mode: latest.operating_mode,
             mode_changed_at: modeChanged ? latest.ts : undefined,
             is_sleeping: latest.operating_mode === "SLEEP",
-            sleep_state_changed_at:
-                modeChanged && latest.operating_mode === "SLEEP"
-                    ? latest.ts
-                    : undefined,
+            sleep_state_changed_at: sleepChanged ? latest.ts : undefined,
             safety_state: latest.safety_state,
             trip_reason: latest.trip_reason,
             last_seen: latest.ts,
@@ -333,64 +336,9 @@ export async function POST(request: Request, context: RouteContext) {
             );
         }
 
-        // ONLINE PATH: push to Supabase, fail over cleanly to offline DB on network outage
+        // ONLINE PATH: parallelize telemetry insert + device update + pending command check
+        // so ESP-01 gets a compact HTTP 200 OK (~40-100 B) in ONE single Supabase RTT!
         try {
-            if (sensorRows.length > 0) {
-                const extendedInsert = sensorRows.map((row) => ({
-                    device_id: device.id,
-                    ts: row.ts,
-                    voltage_v: row.voltage_v,
-                    current_a: row.current_a,
-                    temp_c: row.temp_c,
-                    power_w: row.power_w,
-                    energy_wh: row.energy_wh,
-                    relay_on: row.relay_on,
-                    buzzer_on: row.buzzer_on,
-                    led_state: row.led_state,
-                    operating_mode: row.operating_mode,
-                    safety_state: row.safety_state,
-                    uptime_s: row.uptime_s,
-                    is_scheduled_log: row.is_scheduled_log,
-                    sync_source: row.sync_source,
-                    client_record_id: row.client_record_id,
-                }));
-
-                let { error: insertError } = await admin
-                    .from("telemetry")
-                    .insert(extendedInsert);
-
-                if (insertError && isConnectivityError(insertError)) {
-                    throw insertError;
-                }
-
-                // Graceful compatibility if modes-and-sleep-v3.sql hasn't been executed yet
-                if (
-                    insertError &&
-                    (insertError.code === "42703" ||
-                        String(insertError.message).includes("column"))
-                ) {
-                    const legacyInsert = sensorRows.map((row) => ({
-                        device_id: device.id,
-                        ts: row.ts,
-                        voltage_v: row.voltage_v,
-                        current_a: row.current_a,
-                        temp_c: row.temp_c,
-                        power_w: row.power_w,
-                        energy_wh: row.energy_wh,
-                        relay_on: row.relay_on,
-                        safety_state: row.safety_state,
-                        uptime_s: row.uptime_s,
-                    }));
-                    const legacyRes = await admin.from("telemetry").insert(legacyInsert);
-                    insertError = legacyRes.error;
-                }
-
-                if (insertError && insertError.code !== "23505") {
-                    throw insertError;
-                }
-            }
-
-            // Update device state with v3 columns (graceful fallback to legacy)
             const nowIso = new Date().toISOString();
             const deviceUpdatePayload: Record<string, unknown> = {
                 last_seen: nowIso,
@@ -407,15 +355,84 @@ export async function POST(request: Request, context: RouteContext) {
             };
             if (modeChanged) {
                 deviceUpdatePayload.mode_changed_at = nowIso;
-                if (latest.operating_mode === "SLEEP") {
-                    deviceUpdatePayload.sleep_state_changed_at = nowIso;
-                }
+            }
+            if (sleepChanged) {
+                deviceUpdatePayload.sleep_state_changed_at = nowIso;
             }
 
-            const devExtended = await admin
+            const insertTelemetryPromise =
+                sensorRows.length > 0
+                    ? admin.from("telemetry").insert(
+                          sensorRows.map((row) => ({
+                              device_id: device.id,
+                              ts: row.ts,
+                              voltage_v: row.voltage_v,
+                              current_a: row.current_a,
+                              temp_c: row.temp_c,
+                              power_w: row.power_w,
+                              energy_wh: row.energy_wh,
+                              relay_on: row.relay_on,
+                              buzzer_on: row.buzzer_on,
+                              led_state: row.led_state,
+                              operating_mode: row.operating_mode,
+                              safety_state: row.safety_state,
+                              uptime_s: row.uptime_s,
+                              is_scheduled_log: row.is_scheduled_log,
+                              sync_source: row.sync_source,
+                              client_record_id: row.client_record_id,
+                          })),
+                      )
+                    : Promise.resolve({ error: null });
+
+            const updateDevicePromise = admin
                 .from("devices")
                 .update(deviceUpdatePayload)
                 .eq("id", device.id);
+
+            // Piggyback oldest PENDING command right on the telemetry HTTP 200 reply!
+            const pendingCmdPromise = admin
+                .from("commands")
+                .select("id, command, value, delivered_at, delivery_count")
+                .eq("device_id", device.id)
+                .eq("status", "PENDING")
+                .order("created_at", { ascending: true })
+                .limit(1)
+                .maybeSingle();
+
+            const [insRes, devExtended, pendingRes] = await Promise.all([
+                insertTelemetryPromise,
+                updateDevicePromise,
+                pendingCmdPromise,
+            ]);
+
+            let insertError = insRes.error;
+            if (insertError && isConnectivityError(insertError)) {
+                throw insertError;
+            }
+            if (
+                sensorRows.length > 0 &&
+                insertError &&
+                (insertError.code === "42703" ||
+                    String(insertError.message).includes("column"))
+            ) {
+                const legacyInsert = sensorRows.map((row) => ({
+                    device_id: device.id,
+                    ts: row.ts,
+                    voltage_v: row.voltage_v,
+                    current_a: row.current_a,
+                    temp_c: row.temp_c,
+                    power_w: row.power_w,
+                    energy_wh: row.energy_wh,
+                    relay_on: row.relay_on,
+                    safety_state: row.safety_state,
+                    uptime_s: row.uptime_s,
+                }));
+                const legacyRes = await admin.from("telemetry").insert(legacyInsert);
+                insertError = legacyRes.error;
+            }
+            if (insertError && insertError.code !== "23505") {
+                throw insertError;
+            }
 
             if (
                 devExtended.error &&
@@ -434,68 +451,129 @@ export async function POST(request: Request, context: RouteContext) {
                     .eq("id", device.id);
             }
 
-            // If device is reporting awake (AUTO/MAINTENANCE), auto-close any orphaned SLEEPING logs
-            if (latest.operating_mode !== "SLEEP") {
-                const { data: openSleepRows } = await admin
-                    .from("sleep_logs")
-                    .select("id, started_at")
-                    .eq("device_id", device.id)
-                    .eq("status", "SLEEPING");
+            // Keep in-memory auth cache synced with live hardware state
+            patchCachedDevice(device.id, {
+                relay_on: latest.relay_on,
+                buzzer_on: latest.buzzer_on,
+                led_state: latest.led_state,
+                led_brightness: latest.led_brightness,
+                sensors_powered: latest.sensors_powered,
+                operating_mode: latest.operating_mode,
+                is_sleeping: latest.operating_mode === "SLEEP",
+                safety_state: latest.safety_state,
+                trip_reason: latest.trip_reason,
+                last_seen: nowIso,
+            });
 
-                if (Array.isArray(openSleepRows) && openSleepRows.length > 0) {
-                    const nowMs = new Date(nowIso).getTime();
-                    for (const row of openSleepRows) {
-                        const dur = Math.max(
-                            1,
-                            Math.round((nowMs - new Date(row.started_at).getTime()) / 1000),
-                        );
-                        await admin
-                            .from("sleep_logs")
-                            .update({
-                                woke_at: nowIso,
-                                duration_s: dur,
-                                wake_source: "HARDWARE",
-                                status: "COMPLETED",
-                            })
-                            .eq("id", row.id);
+            const pendingCmd =
+                !pendingRes.error && pendingRes.data
+                    ? (pendingRes.data as {
+                          id: string;
+                          command: string;
+                          value?: string | null;
+                          delivered_at?: string | null;
+                          delivery_count?: number | null;
+                      })
+                    : null;
+
+            const busPeek = peekPendingCommandFromBus(device.id);
+            const resolvedCmd = pendingCmd
+                ? {
+                      id: pendingCmd.id,
+                      type: pendingCmd.command,
+                      value: pendingCmd.value ?? null,
+                  }
+                : busPeek.command;
+
+            if (pendingCmd) {
+                setPendingCommandFromDb(device.id, {
+                    id: pendingCmd.id,
+                    type: pendingCmd.command,
+                    value: pendingCmd.value ?? null,
+                });
+            } else if (!busPeek.command) {
+                setPendingCommandFromDb(device.id, null);
+            }
+
+            // Non-blocking background housekeeping (orphan sleep close, alerts, delivery count, local DB)
+            void (async () => {
+                if (resolvedCmd) {
+                    const deliveryCount =
+                        pendingCmd && typeof pendingCmd.delivery_count === "number"
+                            ? pendingCmd.delivery_count + 1
+                            : 1;
+                    await admin
+                        .from("commands")
+                        .update({
+                            delivered_at: pendingCmd?.delivered_at ?? nowIso,
+                            delivery_count: deliveryCount,
+                            updated_at: nowIso,
+                        })
+                        .eq("id", resolvedCmd.id)
+                        .eq("status", "PENDING");
+                }
+
+                if (latest.operating_mode !== "SLEEP") {
+                    const { data: openSleepRows } = await admin
+                        .from("sleep_logs")
+                        .select("id, started_at")
+                        .eq("device_id", device.id)
+                        .eq("status", "SLEEPING");
+
+                    if (Array.isArray(openSleepRows) && openSleepRows.length > 0) {
+                        const nowMs = new Date(nowIso).getTime();
+                        for (const row of openSleepRows) {
+                            const dur = Math.max(
+                                1,
+                                Math.round(
+                                    (nowMs - new Date(row.started_at).getTime()) /
+                                        1000,
+                                ),
+                            );
+                            await admin
+                                .from("sleep_logs")
+                                .update({
+                                    woke_at: nowIso,
+                                    duration_s: dur,
+                                    wake_source: "HARDWARE",
+                                    status: "COMPLETED",
+                                })
+                                .eq("id", row.id);
+                        }
                     }
                 }
-            }
 
-            // Record alerts in AUTO mode if thresholds breached (avoid flooding same alert within 60s)
-            if (
-                !isModeOnlyHeartbeat &&
-                latest.operating_mode === "AUTO" &&
-                evaluation.alertCandidates.length > 0
-            ) {
-                const oneMinAgo = new Date(Date.now() - 60_000).toISOString();
-                const { data: recentAlerts } = await admin
-                    .from("alerts")
-                    .select("alert_type")
-                    .eq("device_id", device.id)
-                    .gte("ts", oneMinAgo);
+                if (
+                    !isModeOnlyHeartbeat &&
+                    latest.operating_mode === "AUTO" &&
+                    evaluation.alertCandidates.length > 0
+                ) {
+                    const oneMinAgo = new Date(Date.now() - 60_000).toISOString();
+                    const { data: recentAlerts } = await admin
+                        .from("alerts")
+                        .select("alert_type")
+                        .eq("device_id", device.id)
+                        .gte("ts", oneMinAgo);
 
-                const recentTypes = new Set(
-                    (recentAlerts ?? []).map((a) => String(a.alert_type)),
-                );
+                    const recentTypes = new Set(
+                        (recentAlerts ?? []).map((a) => String(a.alert_type)),
+                    );
 
-                const toInsert = evaluation.alertCandidates
-                    .filter((c) => !recentTypes.has(c.alert_type))
-                    .map((c) => ({
-                        device_id: device.id,
-                        ts: latest.ts,
-                        severity: c.severity,
-                        alert_type: c.alert_type,
-                        message: c.message,
-                    }));
+                    const toInsert = evaluation.alertCandidates
+                        .filter((c) => !recentTypes.has(c.alert_type))
+                        .map((c) => ({
+                            device_id: device.id,
+                            ts: latest.ts,
+                            severity: c.severity,
+                            alert_type: c.alert_type,
+                            message: c.message,
+                        }));
 
-                if (toInsert.length > 0) {
-                    await admin.from("alerts").insert(toInsert);
+                    if (toInsert.length > 0) {
+                        await admin.from("alerts").insert(toInsert);
+                    }
                 }
-            }
 
-            // Mirror to local offline DB and trigger background sync without delaying ESP-01 HTTP 200
-            void (async () => {
                 for (const row of sensorRows) {
                     await saveTelemetryOffline({
                         device_id: device.id,
@@ -521,12 +599,22 @@ export async function POST(request: Request, context: RouteContext) {
                 await syncOfflineDatabaseToSupabase();
             })().catch(() => undefined);
 
-            return NextResponse.json({
-                success: true,
-                storedOffline: false,
-                ingested: sensorRows.length,
-                modeUpdated: isModeOnlyHeartbeat,
-                recommendations: evaluation.recommendations,
+            // Compact ~30-100 B response (eliminates ~1,200 B of unused prose over 9600 baud!)
+            const compactBody = resolvedCmd
+                ? {
+                      success: true,
+                      command: resolvedCmd,
+                  }
+                : { success: true, command: null };
+
+            const compactText = JSON.stringify(compactBody) + "\n";
+
+            return new NextResponse(compactText, {
+                status: 200,
+                headers: {
+                    "Content-Type": "application/json",
+                    "Content-Length": String(Buffer.byteLength(compactText)),
+                },
             });
         } catch (dbErr) {
             if (isConnectivityError(dbErr)) {

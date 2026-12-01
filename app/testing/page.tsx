@@ -3,14 +3,14 @@ import { redirect } from "next/navigation";
 import TestingClient, {
     type TestingDevice,
 } from "@/components/testing/testing-client";
-import { createClient } from "@/lib/supabase/server";
+import { createClient, getServerUser } from "@/lib/supabase/server";
 
 export default async function TestingPage() {
     const supabase = await createClient();
     const {
-        data: { user },
+        user,
         error: userError,
-    } = await supabase.auth.getUser();
+    } = await getServerUser(supabase);
 
     if (userError || !user) {
         redirect("/login");

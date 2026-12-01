@@ -1,7 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { NextResponse } from "next/server";
 
-import { authenticateDeviceRequest } from "@/lib/device-auth";
+import { removeCommandFromBus } from "@/lib/command-bus";
+import { authenticateDeviceRequest, patchCachedDevice } from "@/lib/device-auth";
 import {
     cacheDeviceAuthSnapshot,
     closeOpenSleepLogOffline,
@@ -168,6 +169,18 @@ export async function POST(request: Request, context: RouteContext) {
 
         const now = new Date().toISOString();
 
+        const resolvedIsSleeping =
+            typeof body.isSleeping === "boolean"
+                ? body.isSleeping
+                : operatingMode
+                  ? operatingMode === "SLEEP"
+                  : undefined;
+        const modeChanged =
+            Boolean(operatingMode) && operatingMode !== device.operating_mode;
+        const sleepStateChanged =
+            typeof resolvedIsSleeping === "boolean" &&
+            resolvedIsSleeping !== Boolean(device.is_sleeping);
+
         // Update local snapshot asynchronously (don't block ESP-01 HTTP ACK reply)
         void cacheDeviceAuthSnapshot({
             id: device.id,
@@ -184,17 +197,9 @@ export async function POST(request: Request, context: RouteContext) {
                     ? body.sensorsPowered
                     : undefined,
             operating_mode: operatingMode,
-            mode_changed_at: operatingMode ? now : undefined,
-            is_sleeping:
-                typeof body.isSleeping === "boolean"
-                    ? body.isSleeping
-                    : operatingMode
-                        ? operatingMode === "SLEEP"
-                        : undefined,
-            sleep_state_changed_at:
-                typeof body.isSleeping === "boolean" || operatingMode === "SLEEP"
-                    ? now
-                    : undefined,
+            mode_changed_at: modeChanged ? now : undefined,
+            is_sleeping: resolvedIsSleeping,
+            sleep_state_changed_at: sleepStateChanged ? now : undefined,
             log_interval_s: logIntervalS,
             safety_state: safetyState,
             trip_reason: tripReason,
@@ -211,76 +216,6 @@ export async function POST(request: Request, context: RouteContext) {
                     executedAt: now,
                 },
                 { status: 202 },
-            );
-        }
-
-        let command: {
-            id: string;
-            device_id: string;
-            command: string;
-            value?: string | null;
-            status: string;
-            rejection_reason: string | null;
-            executed_at: string | null;
-        } | null = null;
-
-        const cmdExt = await admin
-            .from("commands")
-            .select("id, device_id, command, value, status, rejection_reason, executed_at")
-            .eq("id", commandId)
-            .eq("device_id", device.id)
-            .maybeSingle();
-
-        let commandError = cmdExt.error;
-        if (
-            commandError &&
-            (commandError.code === "42703" ||
-                String(commandError.message).includes("column"))
-        ) {
-            const cmdLeg = await admin
-                .from("commands")
-                .select("id, device_id, command, status, rejection_reason, executed_at")
-                .eq("id", commandId)
-                .eq("device_id", device.id)
-                .maybeSingle();
-            commandError = cmdLeg.error;
-            command = cmdLeg.data;
-        } else {
-            command = cmdExt.data;
-        }
-
-        if (commandError) {
-            console.error("Device command acknowledgement lookup failed:", commandError);
-            return NextResponse.json(
-                { error: "Unable to load this command." },
-                { status: 500 },
-            );
-        }
-
-        if (!command) {
-            return NextResponse.json(
-                { error: "Command not found for this SmartGuard device." },
-                { status: 404 },
-            );
-        }
-
-        const existingStatus = String(command.status).trim().toUpperCase();
-
-        if (existingStatus === "ACKNOWLEDGED" || existingStatus === "REJECTED") {
-            return NextResponse.json({
-                success: true,
-                alreadyProcessed: true,
-                status: existingStatus,
-                executedAt: command.executed_at ?? null,
-            });
-        }
-
-        if (existingStatus !== "PENDING") {
-            return NextResponse.json(
-                {
-                    error: `Command cannot be acknowledged from status ${existingStatus}.`,
-                },
-                { status: 409 },
             );
         }
 
@@ -309,43 +244,7 @@ export async function POST(request: Request, context: RouteContext) {
             sensorSnapshot,
         };
 
-        const { error: updateError } = await admin
-            .from("commands")
-            .update({
-                status,
-                rejection_reason: rejectionReason,
-                hardware_message: hardwareMessage,
-                ack_payload: ackPayload,
-                executed_at: now,
-                acknowledged_at: now,
-                updated_at: now,
-            })
-            .eq("id", command.id)
-            .eq("status", "PENDING");
-
-        if (updateError) {
-            // Fallback for older schema without some optional columns
-            const { error: fallbackErr } = await admin
-                .from("commands")
-                .update({
-                    status,
-                    rejection_reason: rejectionReason,
-                    executed_at: now,
-                    acknowledged_at: now,
-                })
-                .eq("id", command.id)
-                .eq("status", "PENDING");
-
-            if (fallbackErr) {
-                console.error("Command acknowledgement update failed:", fallbackErr);
-                return NextResponse.json(
-                    { error: "SmartGuard could not save the hardware acknowledgement." },
-                    { status: 500 },
-                );
-            }
-        }
-
-        // Update device state from hardware-reported values
+        // Build device state patch from hardware-reported values
         const extendedDevicePatch: Record<string, unknown> = {
             last_seen: now,
             updated_at: now,
@@ -381,106 +280,233 @@ export async function POST(request: Request, context: RouteContext) {
         }
         if (operatingMode) {
             extendedDevicePatch.operating_mode = operatingMode;
-            extendedDevicePatch.mode_changed_at = now;
+            if (modeChanged) {
+                extendedDevicePatch.mode_changed_at = now;
+            }
         }
-        if (typeof body.isSleeping === "boolean") {
-            extendedDevicePatch.is_sleeping = body.isSleeping;
-            extendedDevicePatch.sleep_state_changed_at = now;
+        if (typeof resolvedIsSleeping === "boolean") {
+            extendedDevicePatch.is_sleeping = resolvedIsSleeping;
+            if (sleepStateChanged) {
+                extendedDevicePatch.sleep_state_changed_at = now;
+            }
         }
-        const cmdName = String(command.command).toUpperCase();
+        if (logIntervalS !== undefined) {
+            extendedDevicePatch.log_interval_s = logIntervalS;
+        }
+
+        // Fast-path: execute command ACK + device update in ONE single parallel Supabase RTT
+        // (eliminates redundant pre-SELECT RTT!)
+        const [cmdUpdRes, devUpdRes] = await Promise.all([
+            admin
+                .from("commands")
+                .update({
+                    status,
+                    rejection_reason: rejectionReason,
+                    hardware_message: hardwareMessage,
+                    ack_payload: ackPayload,
+                    executed_at: now,
+                    acknowledged_at: now,
+                    updated_at: now,
+                })
+                .eq("id", commandId)
+                .eq("device_id", device.id)
+                .eq("status", "PENDING")
+                .select("id, device_id, command, value, status, executed_at")
+                .maybeSingle(),
+            admin
+                .from("devices")
+                .update(extendedDevicePatch)
+                .eq("id", device.id),
+        ]);
+
+        let updatedCmd = cmdUpdRes.data as {
+            id: string;
+            device_id: string;
+            command: string;
+            value?: string | null;
+            status: string;
+            executed_at: string | null;
+        } | null;
+
+        if (cmdUpdRes.error) {
+            const { data: fbData, error: fallbackErr } = await admin
+                .from("commands")
+                .update({
+                    status,
+                    rejection_reason: rejectionReason,
+                    executed_at: now,
+                    acknowledged_at: now,
+                })
+                .eq("id", commandId)
+                .eq("device_id", device.id)
+                .eq("status", "PENDING")
+                .select("id, device_id, command, status, executed_at")
+                .maybeSingle();
+
+            if (fallbackErr) {
+                console.error("Command acknowledgement update failed:", fallbackErr);
+                return NextResponse.json(
+                    { error: "SmartGuard could not save the hardware acknowledgement." },
+                    { status: 500 },
+                );
+            }
+            updatedCmd = fbData as typeof updatedCmd;
+        }
+
+        // Only if zero rows matched PENDING, inspect whether already processed or missing
+        if (!updatedCmd) {
+            const { data: existing, error: existErr } = await admin
+                .from("commands")
+                .select("id, status, executed_at")
+                .eq("id", commandId)
+                .eq("device_id", device.id)
+                .maybeSingle();
+
+            if (existErr) {
+                console.error("Command acknowledgement lookup failed:", existErr);
+                return NextResponse.json(
+                    { error: "Unable to load this command." },
+                    { status: 500 },
+                );
+            }
+
+            if (!existing) {
+                return NextResponse.json(
+                    { error: "Command not found for this SmartGuard device." },
+                    { status: 404 },
+                );
+            }
+
+            const existingStatus = String(existing.status).trim().toUpperCase();
+            if (existingStatus === "ACKNOWLEDGED" || existingStatus === "REJECTED") {
+                removeCommandFromBus(device.id, commandId);
+                return NextResponse.json({
+                    success: true,
+                    alreadyProcessed: true,
+                    status: existingStatus,
+                    executedAt: existing.executed_at ?? null,
+                });
+            }
+
+            return NextResponse.json(
+                {
+                    error: `Command cannot be acknowledged from status ${existingStatus}.`,
+                },
+                { status: 409 },
+            );
+        }
+
+        // Remove acknowledged command from RAM bus immediately
+        removeCommandFromBus(device.id, commandId);
+
+        if (
+            devUpdRes.error &&
+            (devUpdRes.error.code === "42703" ||
+                String(devUpdRes.error.message).includes("column"))
+        ) {
+            await admin
+                .from("devices")
+                .update(legacyDevicePatch)
+                .eq("id", device.id);
+        }
+
+        const cmdName = String(updatedCmd.command).toUpperCase();
         let resolvedLogIntervalS = logIntervalS;
         if (
             resolvedLogIntervalS === undefined &&
             status === "ACKNOWLEDGED" &&
             cmdName === "SET_LOG_INTERVAL" &&
-            command.value != null
+            updatedCmd.value != null
         ) {
-            const parsed = Number(command.value);
+            const parsed = Number(updatedCmd.value);
             if (Number.isFinite(parsed) && parsed >= 180 && parsed <= 300) {
                 resolvedLogIntervalS = Math.round(parsed);
+                void admin
+                    .from("devices")
+                    .update({ log_interval_s: resolvedLogIntervalS })
+                    .eq("id", device.id)
+                    .then(() => undefined, () => undefined);
             }
         }
-        if (resolvedLogIntervalS !== undefined) {
-            extendedDevicePatch.log_interval_s = resolvedLogIntervalS;
-            await cacheDeviceAuthSnapshot({
-                id: device.id,
-                device_code: device.device_code,
-                log_interval_s: resolvedLogIntervalS,
-            });
-        }
 
-        let { error: deviceUpdateError } = await admin
-            .from("devices")
-            .update(extendedDevicePatch)
-            .eq("id", device.id);
+        // Sync in-memory auth cache immediately with the acknowledged state
+        patchCachedDevice(device.id, {
+            ...(typeof body.relayOn === "boolean" ? { relay_on: body.relayOn } : {}),
+            ...(typeof body.buzzerOn === "boolean" ? { buzzer_on: body.buzzerOn } : {}),
+            ...(ledState ? { led_state: ledState } : {}),
+            ...(ledBrightness !== undefined ? { led_brightness: ledBrightness } : {}),
+            ...(typeof body.sensorsPowered === "boolean"
+                ? { sensors_powered: body.sensorsPowered }
+                : {}),
+            ...(operatingMode ? { operating_mode: operatingMode } : {}),
+            ...(typeof body.isSleeping === "boolean" ? { is_sleeping: body.isSleeping } : {}),
+            ...(resolvedLogIntervalS !== undefined
+                ? { log_interval_s: resolvedLogIntervalS }
+                : {}),
+            ...(safetyState ? { safety_state: safetyState } : {}),
+            ...(tripReason !== undefined ? { trip_reason: tripReason } : {}),
+            last_seen: now,
+        });
 
-        if (
-            deviceUpdateError &&
-            (deviceUpdateError.code === "42703" ||
-                String(deviceUpdateError.message).includes("column"))
-        ) {
-            const legacyRes = await admin
-                .from("devices")
-                .update(legacyDevicePatch)
-                .eq("id", device.id);
-            deviceUpdateError = legacyRes.error;
-        }
-
-        // Automatically create/close sleep_logs when SLEEP_CMD or wake/mode commands are acknowledged!
-        if (status === "ACKNOWLEDGED" && cmdName === "SLEEP_CMD") {
-            const clientRecordId = `slp_${randomUUID()}`;
-            try {
-                // Close any previously open SLEEPING rows so only ONE active sleep session exists
-                const { data: staleOpen } = await admin
-                    .from("sleep_logs")
-                    .select("id, started_at")
-                    .eq("device_id", device.id)
-                    .eq("status", "SLEEPING");
-
-                if (Array.isArray(staleOpen) && staleOpen.length > 0) {
-                    const nowMs = new Date(now).getTime();
-                    for (const row of staleOpen) {
-                        const dur = Math.max(
-                            1,
-                            Math.round((nowMs - new Date(row.started_at).getTime()) / 1000),
-                        );
-                        await admin
-                            .from("sleep_logs")
-                            .update({
-                                woke_at: now,
-                                duration_s: dur,
-                                wake_source: "HARDWARE",
-                                status: "COMPLETED",
-                            })
-                            .eq("id", row.id);
-                    }
-                }
-                await closeOpenSleepLogOffline(device.id, now, "HARDWARE", true);
-
-                const { error: slpErr } = await admin.from("sleep_logs").insert({
-                    device_id: device.id,
-                    started_at: now,
-                    trigger_source: "WEB",
-                    status: "SLEEPING",
-                    sync_source: "ONLINE",
-                    client_record_id: clientRecordId,
-                });
-
-                await saveSleepLogOffline({
-                    client_record_id: clientRecordId,
-                    device_id: device.id,
+        // Update sleep_logs and sync offline DB asynchronously so ESP-01 receives
+        // HTTP 200 OK immediately (~200 ms total origin time!)
+        void (async () => {
+            if (resolvedLogIntervalS !== undefined) {
+                await cacheDeviceAuthSnapshot({
+                    id: device.id,
                     device_code: device.device_code,
-                    started_at: now,
-                    woke_at: null,
-                    duration_s: null,
-                    trigger_source: "WEB",
-                    wake_source: null,
-                    status: "SLEEPING",
-                    sync_source: slpErr ? "OFFLINE_LOCAL" : "ONLINE",
-                    synced: !slpErr,
+                    log_interval_s: resolvedLogIntervalS,
                 });
-            } catch (err) {
-                if (isConnectivityError(err)) {
+            }
+
+            if (status === "ACKNOWLEDGED" && cmdName === "SLEEP_CMD") {
+                const clientRecordId = `slp_${randomUUID()}`;
+                try {
+                    const { data: staleOpen } = await admin
+                        .from("sleep_logs")
+                        .select("id, started_at")
+                        .eq("device_id", device.id)
+                        .eq("status", "SLEEPING");
+
+                    if (Array.isArray(staleOpen) && staleOpen.length > 0) {
+                        const nowMs = new Date(now).getTime();
+                        for (const row of staleOpen) {
+                            const dur = Math.max(
+                                1,
+                                Math.round(
+                                    (nowMs - new Date(row.started_at).getTime()) /
+                                        1000,
+                                ),
+                            );
+                            await admin
+                                .from("sleep_logs")
+                                .update({
+                                    woke_at: now,
+                                    duration_s: dur,
+                                    wake_source: "HARDWARE",
+                                    status: "COMPLETED",
+                                })
+                                .eq("id", row.id);
+                        }
+                    }
+                    await closeOpenSleepLogOffline(
+                        device.id,
+                        now,
+                        "HARDWARE",
+                        true,
+                    );
+
+                    const { error: slpErr } = await admin
+                        .from("sleep_logs")
+                        .insert({
+                            device_id: device.id,
+                            started_at: now,
+                            trigger_source: "WEB",
+                            status: "SLEEPING",
+                            sync_source: "ONLINE",
+                            client_record_id: clientRecordId,
+                        });
+
                     await saveSleepLogOffline({
                         client_record_id: clientRecordId,
                         device_id: device.id,
@@ -491,62 +517,98 @@ export async function POST(request: Request, context: RouteContext) {
                         trigger_source: "WEB",
                         wake_source: null,
                         status: "SLEEPING",
-                        sync_source: "OFFLINE_LOCAL",
-                        synced: false,
+                        sync_source: slpErr ? "OFFLINE_LOCAL" : "ONLINE",
+                        synced: !slpErr,
                     });
-                }
-            }
-        } else if (
-            status === "ACKNOWLEDGED" &&
-            (cmdName === "WAKE_CMD" ||
-                cmdName === "SET_MODE_AUTO" ||
-                cmdName === "SET_MODE_MAINTENANCE")
-        ) {
-            try {
-                const { data: openLogs } = await admin
-                    .from("sleep_logs")
-                    .select("id, started_at")
-                    .eq("device_id", device.id)
-                    .eq("status", "SLEEPING")
-                    .order("started_at", { ascending: false });
-
-                if (Array.isArray(openLogs) && openLogs.length > 0) {
-                    const nowMs = new Date(now).getTime();
-                    for (const openLog of openLogs) {
-                        const durationS = Math.max(
-                            1,
-                            Math.round(
-                                (nowMs - new Date(openLog.started_at).getTime()) / 1000,
-                            ),
-                        );
-                        await admin
-                            .from("sleep_logs")
-                            .update({
-                                woke_at: now,
-                                duration_s: durationS,
-                                wake_source: "WEB_INTERRUPT",
-                                status: "COMPLETED",
-                            })
-                            .eq("id", openLog.id);
+                } catch (err) {
+                    if (isConnectivityError(err)) {
+                        await saveSleepLogOffline({
+                            client_record_id: clientRecordId,
+                            device_id: device.id,
+                            device_code: device.device_code,
+                            started_at: now,
+                            woke_at: null,
+                            duration_s: null,
+                            trigger_source: "WEB",
+                            wake_source: null,
+                            status: "SLEEPING",
+                            sync_source: "OFFLINE_LOCAL",
+                            synced: false,
+                        });
                     }
                 }
+            } else if (
+                status === "ACKNOWLEDGED" &&
+                (cmdName === "WAKE_CMD" ||
+                    cmdName === "SET_MODE_AUTO" ||
+                    cmdName === "SET_MODE_MAINTENANCE")
+            ) {
+                try {
+                    const { data: openLogs } = await admin
+                        .from("sleep_logs")
+                        .select("id, started_at")
+                        .eq("device_id", device.id)
+                        .eq("status", "SLEEPING")
+                        .order("started_at", { ascending: false });
 
-                await closeOpenSleepLogOffline(device.id, now, "WEB_INTERRUPT", true);
-            } catch {
-                await closeOpenSleepLogOffline(device.id, now, "WEB_INTERRUPT", false);
+                    if (Array.isArray(openLogs) && openLogs.length > 0) {
+                        await admin
+                            .from("devices")
+                            .update({
+                                is_sleeping: false,
+                                sleep_state_changed_at: now,
+                                updated_at: now,
+                            })
+                            .eq("id", device.id);
+
+                        const nowMs = new Date(now).getTime();
+                        for (const openLog of openLogs) {
+                            const durationS = Math.max(
+                                1,
+                                Math.round(
+                                    (nowMs -
+                                        new Date(openLog.started_at).getTime()) /
+                                        1000,
+                                ),
+                            );
+                            await admin
+                                .from("sleep_logs")
+                                .update({
+                                    woke_at: now,
+                                    duration_s: durationS,
+                                    wake_source: "WEB_INTERRUPT",
+                                    status: "COMPLETED",
+                                })
+                                .eq("id", openLog.id);
+                        }
+                    }
+
+                    await closeOpenSleepLogOffline(
+                        device.id,
+                        now,
+                        "WEB_INTERRUPT",
+                        true,
+                    );
+                } catch {
+                    await closeOpenSleepLogOffline(
+                        device.id,
+                        now,
+                        "WEB_INTERRUPT",
+                        false,
+                    );
+                }
             }
-        }
 
-        // Trigger background offline sync without delaying HTTP 200 OK to ESP-01
-        void syncOfflineDatabaseToSupabase().catch(() => undefined);
+            await syncOfflineDatabaseToSupabase();
+        })().catch(() => undefined);
 
-        return NextResponse.json({
-            success: true,
-            commandId: command.id,
-            command: command.command,
-            status,
-            executedAt: now,
-            deviceStateUpdated: !deviceUpdateError,
+        // Return tiny 17-byte JSON with explicit Content-Length so ESP-01 skips chunked framing
+        return new NextResponse('{"success":true}\n', {
+            status: 200,
+            headers: {
+                "Content-Type": "application/json",
+                "Content-Length": "17",
+            },
         });
     } catch (error) {
         console.error("Unexpected hardware acknowledgement error:", error);

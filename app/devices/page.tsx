@@ -14,6 +14,7 @@ import DeviceManagementClient, {
 
 import {
     createClient,
+    getServerUser,
 } from "@/lib/supabase/server";
 
 
@@ -34,15 +35,11 @@ export default async function DevicesPage() {
 
 
     const {
-        data: {
-            user,
-        },
+        user,
         error:
         authError,
     } =
-        await supabase
-            .auth
-            .getUser();
+        await getServerUser(supabase);
 
 
     if (
@@ -175,108 +172,78 @@ export default async function DevicesPage() {
 
         /*
          * ====================================================
-         * CONSTRUCT DEVICE MODELS
+         * CONSTRUCT DEVICE MODELS (BATCHED IMAGE URL SIGNING)
          * ====================================================
          */
 
-        devices =
-            await Promise.all(
-                safeAssignments.map(
-                    async (
-                        assignment,
-                    ) => {
-                        const device = Array.isArray(assignment.devices)
-                            ? assignment.devices[0]
-                            : assignment.devices;
+        const resolvedDevices = safeAssignments
+            .map((assignment) => {
+                const device = Array.isArray(assignment.devices)
+                    ? assignment.devices[0]
+                    : assignment.devices;
+                return device ? { assignment, device } : null;
+            })
+            .filter(
+                (entry): entry is NonNullable<typeof entry> => entry !== null,
+            );
 
-                        if (!device) {
-                            return null;
-                        }
+        const signedImageUrlByPath = new Map<string, string>();
+        const customImagePaths = Array.from(
+            new Set(
+                resolvedDevices
+                    .map(({ device }) => device.custom_image_path)
+                    .filter((path): path is string => typeof path === "string" && path.length > 0),
+            ),
+        );
 
-                        let customImageUrl:
-                            string |
-                            null =
-                            null;
+        if (admin && customImagePaths.length > 0) {
+            const { data: signedBatch, error: signedError } =
+                await admin.storage
+                    .from(DEVICE_IMAGE_BUCKET)
+                    .createSignedUrls(customImagePaths, 60 * 60);
 
-                        if (
-                            admin &&
-                            device
-                                .custom_image_path
-                        ) {
-                            const {
-                                data:
-                                signedData,
-                                error:
-                                signedError,
-                            } =
-                                await admin
-                                    .storage
-                                    .from(
-                                        DEVICE_IMAGE_BUCKET,
-                                    )
-                                    .createSignedUrl(
-                                        device
-                                            .custom_image_path,
-                                        60 * 60,
-                                    );
+            if (signedError) {
+                console.warn(
+                    "SmartGuard device image signed URL:",
+                    signedError,
+                );
+            } else if (signedBatch) {
+                for (const item of signedBatch) {
+                    if (item.path && item.signedUrl && !item.error) {
+                        signedImageUrlByPath.set(item.path, item.signedUrl);
+                    }
+                }
+            }
+        }
 
-                            if (
-                                signedError
-                            ) {
-                                console.warn(
-                                    "SmartGuard device image signed URL:",
-                                    signedError,
-                                );
-                            } else {
-                                customImageUrl =
-                                    signedData
-                                        ?.signedUrl ??
-                                    null;
-                            }
-                        }
+        devices = resolvedDevices.map(({ assignment, device }) => {
+            const customImageUrl =
+                device.custom_image_path
+                    ? (signedImageUrlByPath.get(device.custom_image_path) ?? null)
+                    : null;
 
-                        return {
-                            id:
-                                device.id,
-                            pairing_id:
-                                device.pairing_id,
-                            device_code:
-                                device.device_code,
-                            name:
-                                device.name,
-                            location:
-                                device.location,
-                            appliance_type:
-                                device.appliance_type,
-                            image_mode:
-                                device.image_mode ??
-                                "auto",
-                            image_key:
-                                device.image_key,
-                            custom_image_path:
-                                device.custom_image_path,
-                            custom_image_url:
-                                customImageUrl,
-                            safety_state:
-                                device.safety_state,
-                            relay_on:
-                                device.relay_on,
-                            last_seen:
-                                device.last_seen,
-                            access_role:
-                                assignment
-                                    .access_role ===
-                                    "viewer"
-                                    ? "viewer"
-                                    : "owner",
-                            is_primary_owner:
-                                assignment
-                                    .is_primary_owner ??
-                                false,
-                        } satisfies ManagedDevice;
-                    },
-                ),
-            ).then((items) => items.filter((d): d is ManagedDevice => d !== null));
+            return {
+                id: device.id,
+                pairing_id: device.pairing_id,
+                device_code: device.device_code,
+                name: device.name,
+                location: device.location,
+                appliance_type: device.appliance_type,
+                image_mode: device.image_mode ?? "auto",
+                image_key: device.image_key,
+                custom_image_path: device.custom_image_path,
+                custom_image_url: customImageUrl,
+                safety_state: device.safety_state,
+                relay_on: device.relay_on,
+                last_seen: device.last_seen,
+                access_role:
+                    assignment.access_role === "viewer"
+                        ? "viewer"
+                        : "owner",
+                is_primary_owner:
+                    assignment.is_primary_owner ?? false,
+            } satisfies ManagedDevice;
+        });
     }
 
 

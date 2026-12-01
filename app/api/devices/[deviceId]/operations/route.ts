@@ -18,9 +18,10 @@ type RouteContext = {
     }>;
 };
 
-export async function GET(_request: Request, context: RouteContext) {
+export async function GET(request: Request, context: RouteContext) {
     try {
         const { deviceId } = await context.params;
+        const lite = new URL(request.url).searchParams.get("lite") === "1";
 
         const supabase = await createClient();
         const {
@@ -35,13 +36,17 @@ export async function GET(_request: Request, context: RouteContext) {
             );
         }
 
-        const offlineBundle = await getOfflineRecordsForDevice(deviceId);
-        const simulatedOffline = await isSimulatedOfflineEnabled();
+        const [offlineBundle, simulatedOffline, preStatus] = await Promise.all([
+            getOfflineRecordsForDevice(deviceId),
+            isSimulatedOfflineEnabled(),
+            getOfflineDbStatus(),
+        ]);
 
         let accessRole = "viewer";
         let onlineDevice: Record<string, unknown> | null = null;
         let onlineSleepLogs: Record<string, unknown>[] = [];
         let onlineLogs: Record<string, unknown>[] = [];
+        let onlineScheduledLogs: Record<string, unknown>[] = [];
         let latestSensorCheck: Record<string, unknown> | null = null;
         let recentCommands: Record<string, unknown>[] = [];
         let onlineReachable = !simulatedOffline;
@@ -50,57 +55,70 @@ export async function GET(_request: Request, context: RouteContext) {
             try {
                 const admin = createAdminClient();
 
-                // Verify access
-                const { data: assignment, error: assignErr } = await admin
-                    .from("user_devices")
-                    .select("access_role")
-                    .eq("user_id", user.id)
-                    .eq("device_id", deviceId)
-                    .maybeSingle();
+                // Background-trigger auto-sync instead of blocking UI load
+                if (preStatus.pendingTotal > 0) {
+                    void syncOfflineDatabaseToSupabase().catch(() => undefined);
+                }
 
-                if (assignErr) {
-                    if (isConnectivityError(assignErr)) throw assignErr;
-                } else if (!assignment) {
+                // Verify access & fetch device, commands, (and optional logs) in ONE parallel RTT!
+                const [assignRes, devRes, sleepRes, telRes, schedRes, cmdRes] =
+                    await Promise.all([
+                        admin
+                            .from("user_devices")
+                            .select("access_role")
+                            .eq("user_id", user.id)
+                            .eq("device_id", deviceId)
+                            .maybeSingle(),
+                        admin
+                            .from("devices")
+                            .select("*")
+                            .eq("id", deviceId)
+                            .maybeSingle(),
+                        lite
+                            ? Promise.resolve({ error: null, data: null })
+                            : admin
+                                  .from("sleep_logs")
+                                  .select("*")
+                                  .eq("device_id", deviceId)
+                                  .order("started_at", { ascending: false })
+                                  .limit(30),
+                        lite
+                            ? Promise.resolve({ error: null, data: null })
+                            : admin
+                                  .from("telemetry")
+                                  .select("*")
+                                  .eq("device_id", deviceId)
+                                  .order("ts", { ascending: false })
+                                  .limit(40),
+                        lite
+                            ? Promise.resolve({ error: null, data: null })
+                            : admin
+                                  .from("telemetry")
+                                  .select("*")
+                                  .eq("device_id", deviceId)
+                                  .or("is_scheduled_log.eq.true,operating_mode.eq.SLEEP")
+                                  .order("ts", { ascending: false })
+                                  .limit(25),
+                        admin
+                            .from("commands")
+                            .select("*")
+                            .eq("device_id", deviceId)
+                            .order("created_at", { ascending: false })
+                            .limit(15),
+                    ]);
+
+                if (assignRes.error) {
+                    if (isConnectivityError(assignRes.error)) {
+                        throw assignRes.error;
+                    }
+                } else if (!assignRes.data) {
                     return NextResponse.json(
                         { error: "You do not have access to this device." },
                         { status: 403 },
                     );
                 } else {
-                    accessRole = assignment.access_role ?? "viewer";
+                    accessRole = assignRes.data.access_role ?? "viewer";
                 }
-
-                // Auto-sync any pending offline records when online!
-                const preStatus = await getOfflineDbStatus();
-                if (preStatus.pendingTotal > 0) {
-                    await syncOfflineDatabaseToSupabase();
-                }
-
-                // Fetch device, sleep_logs, recent telemetry logs, and commands in parallel
-                const [devRes, sleepRes, telRes, cmdRes] = await Promise.all([
-                    admin
-                        .from("devices")
-                        .select("*")
-                        .eq("id", deviceId)
-                        .maybeSingle(),
-                    admin
-                        .from("sleep_logs")
-                        .select("*")
-                        .eq("device_id", deviceId)
-                        .order("started_at", { ascending: false })
-                        .limit(50),
-                    admin
-                        .from("telemetry")
-                        .select("*")
-                        .eq("device_id", deviceId)
-                        .order("ts", { ascending: false })
-                        .limit(100),
-                    admin
-                        .from("commands")
-                        .select("*")
-                        .eq("device_id", deviceId)
-                        .order("created_at", { ascending: false })
-                        .limit(20),
-                ]);
 
                 if (devRes.error && isConnectivityError(devRes.error)) {
                     throw devRes.error;
@@ -114,6 +132,10 @@ export async function GET(_request: Request, context: RouteContext) {
 
                 if (!telRes.error && Array.isArray(telRes.data)) {
                     onlineLogs = telRes.data as Record<string, unknown>[];
+                }
+
+                if (!schedRes.error && Array.isArray(schedRes.data)) {
+                    onlineScheduledLogs = schedRes.data as Record<string, unknown>[];
                 }
 
                 if (!cmdRes.error && Array.isArray(cmdRes.data)) {
@@ -134,59 +156,86 @@ export async function GET(_request: Request, context: RouteContext) {
             }
         }
 
-        // Merge online + unsynced local offline telemetry logs (deduped by client_record_id)
-        const seenTelIds = new Set(
-            onlineLogs
-                .map((r) => r.client_record_id)
-                .filter((id): id is string => typeof id === "string"),
-        );
-
-        const mergedLogs: Array<Record<string, unknown>> = [
-            ...offlineBundle.telemetry
-                .filter((r) => !r.synced && !seenTelIds.has(r.client_record_id))
-                .map((r): Record<string, unknown> => ({
+        // Merge online + scheduled + unsynced local offline telemetry logs
+        const mergeTelemetryLists = (onlineRows: Record<string, unknown>[], filterScheduled: boolean) => {
+            const seenClientIds = new Set(
+                onlineRows
+                    .map((r) => r.client_record_id)
+                    .filter((id): id is string => typeof id === "string"),
+            );
+            const seenKeys = new Set<string>();
+            const merged = [
+                ...offlineBundle.telemetry
+                    .filter(
+                        (r) =>
+                            !r.synced &&
+                            !seenClientIds.has(r.client_record_id) &&
+                            (!filterScheduled ||
+                                Boolean(r.is_scheduled_log) ||
+                                String(r.operating_mode ?? "").toUpperCase() === "SLEEP"),
+                    )
+                    .map((r): Record<string, unknown> => ({
+                        ...r,
+                        id: r.client_record_id,
+                        _offlinePending: true,
+                    })),
+                ...onlineRows.map((r): Record<string, unknown> => ({
                     ...r,
-                    id: r.client_record_id,
-                    _offlinePending: true,
+                    _offlinePending: false,
                 })),
-            ...onlineLogs.map((r): Record<string, unknown> => ({
-                ...r,
-                _offlinePending: false,
-            })),
-        ]
-            .sort(
+            ].sort(
                 (a, b) =>
                     new Date(String(b.ts ?? 0)).getTime() -
                     new Date(String(a.ts ?? 0)).getTime(),
-            )
-            .slice(0, 120);
+            );
+
+            return merged
+                .filter((row) => {
+                    const key = String(row.id ?? row.client_record_id ?? row.ts ?? "");
+                    if (!key || seenKeys.has(key)) return false;
+                    seenKeys.add(key);
+                    return true;
+                })
+                .slice(0, filterScheduled ? 30 : 60);
+        };
+
+        const mergedLogs: Array<Record<string, unknown>> | undefined = lite
+            ? undefined
+            : mergeTelemetryLists([...onlineLogs, ...onlineScheduledLogs], false);
+
+        const mergedScheduledLogs: Array<Record<string, unknown>> | undefined = lite
+            ? undefined
+            : mergeTelemetryLists(onlineScheduledLogs, true);
 
         // Merge online + unsynced local offline sleep logs
-        const seenSleepIds = new Set(
-            onlineSleepLogs
-                .map((r) => r.client_record_id)
-                .filter((id): id is string => typeof id === "string"),
-        );
-
-        const mergedSleepLogs: Array<Record<string, unknown>> = [
-            ...offlineBundle.sleepLogs
-                .filter((r) => !r.synced && !seenSleepIds.has(r.client_record_id))
-                .map((r): Record<string, unknown> => ({
-                    ...r,
-                    id: r.client_record_id,
-                    _offlinePending: true,
-                })),
-            ...onlineSleepLogs.map((r): Record<string, unknown> => ({
-                ...r,
-                _offlinePending: false,
-            })),
-        ]
-            .sort(
-                (a, b) =>
-                    new Date(String(b.started_at ?? 0)).getTime() -
-                    new Date(String(a.started_at ?? 0)).getTime(),
-            )
-            .slice(0, 60);
+        const mergedSleepLogs: Array<Record<string, unknown>> | undefined = lite
+            ? undefined
+            : (() => {
+                  const seenSleepIds = new Set(
+                      onlineSleepLogs
+                          .map((r) => r.client_record_id)
+                          .filter((id): id is string => typeof id === "string"),
+                  );
+                  return [
+                      ...offlineBundle.sleepLogs
+                          .filter((r) => !r.synced && !seenSleepIds.has(r.client_record_id))
+                          .map((r): Record<string, unknown> => ({
+                              ...r,
+                              id: r.client_record_id,
+                              _offlinePending: true,
+                          })),
+                      ...onlineSleepLogs.map((r): Record<string, unknown> => ({
+                          ...r,
+                          _offlinePending: false,
+                      })),
+                  ]
+                      .sort(
+                          (a, b) =>
+                              new Date(String(b.started_at ?? 0)).getTime() -
+                              new Date(String(a.started_at ?? 0)).getTime(),
+                      )
+                      .slice(0, 40);
+              })();
 
         const snap = offlineBundle.snapshot;
         const deviceState = {
@@ -244,6 +293,7 @@ export async function GET(_request: Request, context: RouteContext) {
             onlineReachable,
             deviceState,
             telemetryLogs: mergedLogs,
+            scheduledTelemetryLogs: mergedScheduledLogs,
             sleepLogs: mergedSleepLogs,
             latestSensorCheck,
             recentCommands,

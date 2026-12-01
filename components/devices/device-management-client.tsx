@@ -136,6 +136,12 @@ export default function DeviceManagementClient({
     }, [devices]);
 
 
+    const [
+        statusBanner,
+        setStatusBanner,
+    ] = useState("");
+
+
     function updateDevice(
         updated:
             ManagedDevice,
@@ -158,9 +164,38 @@ export default function DeviceManagementClient({
 
     }
 
+    function removeDevice(
+        deviceId: string,
+        message: string,
+    ) {
+        setDevices((current) => {
+            const next = current.filter((item) => item.id !== deviceId);
+            memoryCachedManagedDevices = next;
+            return next;
+        });
+        setStatusBanner(message);
+    }
+
 
     return (
         <div className="space-y-4">
+
+            {statusBanner ? (
+                <div className="flex items-start justify-between gap-3 rounded-[12px] border border-[#A7E4CF] bg-[#ECFDF7] px-4 py-3 text-[12px] text-[#00664A]">
+                    <div className="flex items-start gap-2">
+                        <CheckCircle2 className="mt-0.5 size-4 shrink-0" />
+                        <span>{statusBanner}</span>
+                    </div>
+                    <button
+                        type="button"
+                        onClick={() => setStatusBanner("")}
+                        className="text-[#00664A]/70 hover:text-[#00664A]"
+                        aria-label="Dismiss message"
+                    >
+                        <X className="size-4" />
+                    </button>
+                </div>
+            ) : null}
 
             {devices.map(
                 (
@@ -176,6 +211,9 @@ export default function DeviceManagementClient({
                         }
                         onUpdated={
                             updateDevice
+                        }
+                        onDeleted={
+                            removeDevice
                         }
                     />
 
@@ -200,12 +238,20 @@ type DeviceCardProps = {
     ) =>
         void;
 
+    onDeleted:
+    (
+        deviceId: string,
+        message: string,
+    ) =>
+        void;
+
 };
 
 
 function DeviceCard({
     device,
     onUpdated,
+    onDeleted,
 }: DeviceCardProps) {
 
     const router =
@@ -340,6 +386,48 @@ function DeviceCard({
         useState(
             "",
         );
+
+    const [
+        confirmingDelete,
+        setConfirmingDelete,
+    ] = useState(false);
+
+    const [
+        deletingDevice,
+        setDeletingDevice,
+    ] = useState(false);
+
+    async function handleDeleteDevice() {
+        setDeletingDevice(true);
+        setErrorMessage("");
+        setSuccessMessage("");
+
+        try {
+            const res = await fetch(`/api/devices/${device.id}`, {
+                method: "DELETE",
+            });
+            const data = await res.json().catch(() => null);
+
+            if (!res.ok) {
+                setErrorMessage(
+                    data?.error ?? "Unable to delete this SmartGuard device.",
+                );
+                return;
+            }
+
+            setConfirmingDelete(false);
+            onDeleted(
+                device.id,
+                data?.message ?? `${device.name} removed from your account.`,
+            );
+            router.refresh();
+        } catch (err) {
+            console.error("SmartGuard delete device failed:", err);
+            setErrorMessage("Network error while deleting device.");
+        } finally {
+            setDeletingDevice(false);
+        }
+    }
 
 
     const [prevDevice, setPrevDevice] = useState(device);
@@ -1066,11 +1154,12 @@ function DeviceCard({
 
 
                 {!editing ? (
-                    <div className="flex items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
                         <button
                             type="button"
                             onClick={() => {
                                 setShowAccessManager((prev) => !prev);
+                                setConfirmingDelete(false);
                             }}
                             className={`inline-flex h-9 items-center justify-center gap-2 rounded-[9px] border px-3 text-[12px] font-semibold transition ${
                                 showAccessManager
@@ -1115,6 +1204,7 @@ function DeviceCard({
                                         true,
                                     );
                                     setShowAccessManager(false);
+                                    setConfirmingDelete(false);
                                     setSuccessMessage(
                                         "",
                                     );
@@ -1128,6 +1218,27 @@ function DeviceCard({
                                 <span>Edit Device</span>
                             </button>
                         ) : null}
+
+                        <button
+                            type="button"
+                            onClick={() => {
+                                setConfirmingDelete((prev) => !prev);
+                                setShowAccessManager(false);
+                                setErrorMessage("");
+                            }}
+                            className={`inline-flex h-9 items-center justify-center gap-2 rounded-[9px] border px-3 text-[12px] font-semibold transition ${
+                                confirmingDelete
+                                    ? "border-[#D9534F] bg-[#FFF1F1] text-[#8B2020]"
+                                    : "border-[#F1C6C6] bg-white text-[#8B2020] hover:bg-[#FFF6F6]"
+                            }`}
+                        >
+                            <Trash2 className="size-4" />
+                            <span>
+                                {device.is_primary_owner
+                                    ? "Delete Device"
+                                    : "Leave Device"}
+                            </span>
+                        </button>
                     </div>
                 ) : null}
 
@@ -1180,6 +1291,62 @@ function DeviceCard({
                             />
 
                         </div>
+
+                        {confirmingDelete && (
+                            <div className="mt-4 rounded-[12px] border border-[#F1C6C6] bg-[#FFF7F7] p-4">
+                                <p className="text-[13px] font-semibold text-[#8B2020]">
+                                    {device.is_primary_owner
+                                        ? `Delete & release "${device.name}" for adoption?`
+                                        : `Remove "${device.name}" from your account?`}
+                                </p>
+                                <p className="mt-1.5 text-[12px] leading-5 text-[#664141]">
+                                    {device.is_primary_owner
+                                        ? `This removes ownership from your account and re-enables pairing so another user can register this SmartGuard using Device ID ${device.pairing_id ?? device.device_code} and its Pairing Code to become the new Primary Owner. Historical readings, hardware API credentials, and any existing non-owner Viewers' read access remain intact.`
+                                        : "Only your account's access to this device will be removed. The device owner and other viewers will not be affected."}
+                                </p>
+
+                                {errorMessage ? (
+                                    <p className="mt-2 text-[12px] font-medium text-[#A12A2A]">
+                                        {errorMessage}
+                                    </p>
+                                ) : null}
+
+                                <div className="mt-3 flex flex-wrap items-center gap-2">
+                                    <button
+                                        type="button"
+                                        disabled={deletingDevice}
+                                        onClick={() => void handleDeleteDevice()}
+                                        className="inline-flex h-9 items-center justify-center gap-2 rounded-[9px] bg-[#C53030] px-4 text-[12px] font-semibold text-white transition hover:bg-[#9B2C2C] disabled:opacity-60"
+                                    >
+                                        {deletingDevice ? (
+                                            <Loader2 className="size-4 animate-spin" />
+                                        ) : (
+                                            <Trash2 className="size-4" />
+                                        )}
+                                        <span>
+                                            {deletingDevice
+                                                ? "Removing..."
+                                                : device.is_primary_owner
+                                                    ? "Confirm Delete & Release"
+                                                    : "Confirm Leave Device"}
+                                        </span>
+                                    </button>
+
+                                    <button
+                                        type="button"
+                                        disabled={deletingDevice}
+                                        onClick={() => {
+                                            setConfirmingDelete(false);
+                                            setErrorMessage("");
+                                        }}
+                                        className="inline-flex h-9 items-center justify-center gap-2 rounded-[9px] border border-[#D9E1DE] bg-white px-4 text-[12px] font-semibold text-[#33413C] hover:bg-[#F7F9F8] disabled:opacity-60"
+                                    >
+                                        <X className="size-4" />
+                                        <span>Cancel</span>
+                                    </button>
+                                </div>
+                            </div>
+                        )}
 
                         {showAccessManager && (
                             <DeviceAccessManager

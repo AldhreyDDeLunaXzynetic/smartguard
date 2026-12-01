@@ -339,18 +339,35 @@ export default function CommandsClient({
 
     /*
      * =========================================================
-     * PERMISSIONS / SAFETY
+     * PERMISSIONS / SAFETY (STATE-AWARE)
      * =========================================================
      */
+
+    const selectedPendingTypes = useMemo(
+        () =>
+            new Set(
+                commands
+                    .filter(
+                        (c) =>
+                            c.device_id === selectedDeviceId &&
+                            normalizeStatus(c.status) === "PENDING",
+                    )
+                    .map((c) => c.command.trim().toUpperCase()),
+            ),
+        [commands, selectedDeviceId],
+    );
 
     const canTurnOff =
         Boolean(
             selectedDevice &&
-            isOwner,
+            isOwner &&
+            selectedDevice.relay_on &&
+            !selectedPendingTypes.has("TURN_OFF"),
         );
 
     /*
      * TURN ON is intentionally more restrictive.
+     * Also disabled whenever the relay is already ON.
      *
      * Browser-side checks are UX only.
      * The API repeats every security/safety check.
@@ -359,6 +376,8 @@ export default function CommandsClient({
         Boolean(
             selectedDevice &&
             isOwner &&
+            !selectedDevice.relay_on &&
+            !selectedPendingTypes.has("TURN_ON") &&
             selectedDevice
                 .remote_on_allowed &&
             online &&
@@ -371,6 +390,7 @@ export default function CommandsClient({
             selectedDevice &&
             isOwner &&
             online &&
+            !selectedPendingTypes.has("RESET_TRIP") &&
             (
                 safetyState ===
                 "TRIPPED" ||
@@ -385,16 +405,17 @@ export default function CommandsClient({
      * =========================================================
      */
 
+    const deviceIdsKey = useMemo(
+        () => devices.map((d) => d.id).join(","),
+        [devices],
+    );
+
     const loadCommands =
         useCallback(
             async () => {
-                const ids =
-                    devices.map(
-                        (
-                            device,
-                        ) =>
-                            device.id,
-                    );
+                const ids = deviceIdsKey
+                    ? deviceIdsKey.split(",")
+                    : [];
 
                 if (
                     ids.length ===
@@ -452,7 +473,7 @@ export default function CommandsClient({
                 );
             },
             [
-                devices,
+                deviceIdsKey,
                 supabase,
             ],
         );
@@ -466,13 +487,9 @@ export default function CommandsClient({
     const loadDevices =
         useCallback(
             async () => {
-                const ids =
-                    devices.map(
-                        (
-                            device,
-                        ) =>
-                            device.id,
-                    );
+                const ids = deviceIdsKey
+                    ? deviceIdsKey.split(",")
+                    : [];
 
                 if (
                     ids.length ===
@@ -527,7 +544,7 @@ export default function CommandsClient({
                 );
             },
             [
-                devices,
+                deviceIdsKey,
                 supabase,
             ],
         );
@@ -572,11 +589,11 @@ export default function CommandsClient({
 
     useEffect(() => {
         if (
-            devices.length ===
-            0
+            !deviceIdsKey
         ) {
             return;
         }
+        const activeIds = new Set(deviceIdsKey.split(","));
 
         const channel =
             supabase
@@ -596,8 +613,31 @@ export default function CommandsClient({
                         table:
                             "commands",
                     },
-                    () => {
-                        void loadCommands();
+                    (payload) => {
+                        if (payload.eventType === "DELETE") {
+                            const deletedId = (payload.old as { id?: string } | undefined)?.id;
+                            if (deletedId) {
+                                setCommands((current) =>
+                                    current.filter((item) => item.id !== deletedId),
+                                );
+                            }
+                            return;
+                        }
+                        const row = payload.new as CommandRow | undefined;
+                        if (!row || !row.id) return;
+                        if (!activeIds.has(row.device_id)) return;
+                        setCommands((current) => {
+                            const next = [
+                                row,
+                                ...current.filter((item) => item.id !== row.id),
+                            ];
+                            next.sort(
+                                (a, b) =>
+                                    new Date(b.created_at).getTime() -
+                                    new Date(a.created_at).getTime(),
+                            );
+                            return next.slice(0, 100);
+                        });
                     },
                 )
 
@@ -657,8 +697,7 @@ export default function CommandsClient({
         };
     }, [
         supabase,
-        devices.length,
-        loadCommands,
+        deviceIdsKey,
     ]);
 
     /*
@@ -673,7 +712,7 @@ export default function CommandsClient({
                 () => {
                     void refresh();
                 },
-                10_000,
+                8_000,
             );
 
         return () => {
@@ -744,6 +783,14 @@ export default function CommandsClient({
                 );
             }
 
+            const createdCmd = result.command as CommandRow | undefined;
+            if (createdCmd?.id) {
+                setCommands((current) => [
+                    createdCmd,
+                    ...current.filter((item) => item.id !== createdCmd.id),
+                ]);
+            }
+
             setNotice(
                 `${commandLabel(
                     command,
@@ -753,8 +800,6 @@ export default function CommandsClient({
             setConfirmation(
                 null,
             );
-
-            await loadCommands();
         } catch (
         error
         ) {
@@ -819,8 +864,6 @@ export default function CommandsClient({
             setNotice(
                 result.message ?? "Pending command deleted.",
             );
-
-            await loadCommands();
         } catch (error) {
             setNotice(
                 error instanceof Error
@@ -1296,12 +1339,22 @@ export default function CommandsClient({
                         enabled={
                             canTurnOff
                         }
-                        buttonLabel="Request OFF"
+                        buttonLabel={
+                            !selectedDevice.relay_on
+                                ? "Relay Already OFF"
+                                : selectedPendingTypes.has("TURN_OFF")
+                                    ? "OFF Pending..."
+                                    : "Request OFF"
+                        }
                         buttonTone="danger"
                         reason={
                             !isOwner
                                 ? "Owner access required."
-                                : null
+                                : !selectedDevice.relay_on
+                                    ? "Relay is already OFF."
+                                    : selectedPendingTypes.has("TURN_OFF")
+                                        ? "A Turn Off request is already pending."
+                                        : null
                         }
                         onClick={() =>
                             setConfirmation(
@@ -1321,17 +1374,23 @@ export default function CommandsClient({
                         enabled={
                             canTurnOn
                         }
-                        buttonLabel="Request ON"
+                        buttonLabel={
+                            selectedDevice.relay_on
+                                ? "Relay Already ON"
+                                : selectedPendingTypes.has("TURN_ON")
+                                    ? "ON Pending..."
+                                    : "Request ON"
+                        }
                         buttonTone="green"
                         reason={
-                            getTurnOnBlockReason(
-                                selectedDevice,
-                                isOwner,
-                                Boolean(
-                                    online,
-                                ),
-                                safetyState,
-                            )
+                            selectedPendingTypes.has("TURN_ON")
+                                ? "A Turn On request is already pending."
+                                : getTurnOnBlockReason(
+                                      selectedDevice,
+                                      isOwner,
+                                      Boolean(online),
+                                      safetyState,
+                                  )
                         }
                         onClick={() =>
                             setConfirmation(
@@ -2204,12 +2263,11 @@ function commandLabel(
         TEST_BUZZER_ON: "Buzzer ON Test",
         TEST_BUZZER_OFF: "Buzzer OFF Test",
         TEST_BUZZER_BEEP: "Buzzer 3x Beep Test",
-        TEST_LED_OFF: "RGB LED OFF",
-        TEST_LED_RED: "RGB LED Red Test",
-        TEST_LED_GREEN: "RGB LED Green Test",
-        TEST_LED_BLUE: "RGB LED Blue Test",
-        TEST_LED_YELLOW: "RGB LED Yellow Test",
-        TEST_LED_PWM: "RGB LED PWM Brightness",
+        TEST_LED_OFF: "Status LED OFF",
+        TEST_LED_RED: "Status LED Red Test",
+        TEST_LED_GREEN: "Status LED Green Test",
+        TEST_LED_YELLOW: "Status LED Yellow Test",
+        TEST_LED_PWM: "Status LED PWM Brightness",
         SET_LOG_INTERVAL: "Set Data Log Interval",
     };
 
@@ -2317,6 +2375,10 @@ function getTurnOnBlockReason(
 ) {
     if (!owner) {
         return "Owner access is required to request TURN ON.";
+    }
+
+    if (device.relay_on) {
+        return "Relay is already ON.";
     }
 
     if (

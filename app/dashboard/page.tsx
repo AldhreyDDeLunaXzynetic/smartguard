@@ -6,7 +6,7 @@ import LiveDashboard, {
   type TelemetryRow,
 } from "@/components/dashboard/live-dashboard";
 
-import { createClient } from "@/lib/supabase/server";
+import { createClient, getServerUser } from "@/lib/supabase/server";
 
 export default async function DashboardPage() {
   const supabase =
@@ -19,10 +19,9 @@ export default async function DashboardPage() {
    */
 
   const {
-    data: { user },
+    user,
     error: userError,
-  } =
-    await supabase.auth.getUser();
+  } = await getServerUser(supabase);
 
   if (
     userError ||
@@ -37,11 +36,51 @@ export default async function DashboardPage() {
    * =========================================================
    */
 
-  const {
+  let {
     data: assignmentData,
     error: assignmentError,
   } =
     await supabase
+      .from("user_devices")
+      .select(
+        `
+        access_role,
+        devices (
+          id,
+          device_code,
+          name,
+          location,
+          remote_on_allowed,
+          rated_current,
+          relay_on,
+          operating_mode,
+          is_sleeping,
+          sleep_state_changed_at,
+          led_state,
+          led_brightness,
+          buzzer_on,
+          sensors_powered,
+          log_interval_s,
+          safety_state,
+          trip_reason,
+          last_seen,
+          firmware_version,
+          created_at,
+          updated_at
+        )
+        `,
+      )
+      .eq(
+        "user_id",
+        user.id,
+      );
+
+  if (
+    assignmentError &&
+    (assignmentError.code === "42703" ||
+      String(assignmentError.message).includes("column"))
+  ) {
+    const legacyRes = await supabase
       .from("user_devices")
       .select(
         `
@@ -65,10 +104,11 @@ export default async function DashboardPage() {
         )
         `,
       )
-      .eq(
-        "user_id",
-        user.id,
-      );
+      .eq("user_id", user.id);
+
+    assignmentData = legacyRes.data as typeof assignmentData;
+    assignmentError = legacyRes.error;
+  }
 
   if (assignmentError) {
     console.warn(

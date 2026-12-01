@@ -6,6 +6,7 @@ import ProfileClient from "@/components/profile/profile-client";
 
 import {
     createClient,
+    getServerUser,
 } from "@/lib/supabase/server";
 
 export default async function ProfilePage() {
@@ -13,14 +14,9 @@ export default async function ProfilePage() {
         await createClient();
 
     const {
-        data: {
-            user,
-        },
+        user,
         error,
-    } =
-        await supabase
-            .auth
-            .getUser();
+    } = await getServerUser(supabase);
 
     if (
         error ||

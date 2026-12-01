@@ -621,16 +621,35 @@ export async function POST(
 
     /*
      * ========================================================
-     * 11. DEVICE MUST STILL BE UNCLAIMED
+     * 11. DEVICE MUST HAVE NO ACTIVE OWNER & ACTIVE SECRET
      * ========================================================
      */
 
+    const {
+        data: existingOwners,
+        error: existingOwnersError,
+    } = await admin
+        .from("user_devices")
+        .select("user_id, access_role, is_primary_owner")
+        .eq("device_id", device.id)
+        .or("access_role.eq.owner,is_primary_owner.eq.true")
+        .limit(1);
+
+    if (existingOwnersError) {
+        console.error("SmartGuard owner lookup failed:", existingOwnersError);
+        return NextResponse.json(
+            {
+                error: "Unable to verify this SmartGuard device.",
+            },
+            { status: 500 },
+        );
+    }
+
     if (
-        secret.is_active !==
-        true ||
+        (existingOwners && existingOwners.length > 0) ||
+        secret.is_active !== true ||
         secret.claimed_at
     ) {
-
         return NextResponse.json(
             {
                 error:
@@ -640,7 +659,6 @@ export async function POST(
                 status: 409,
             },
         );
-
     }
 
 
@@ -759,133 +777,135 @@ export async function POST(
 
     /*
      * ========================================================
-     * 14. ATOMIC CLAIM
+     * 14. ATOMIC CLAIM / RE-ADOPTION
      *
-     * RPC NAME MUST MATCH SQL:
-     *
-     * finalize_smartguard_device_claim
+     * Uses a conditional UPDATE on device_pairing_secrets so
+     * concurrent claims cannot both succeed, assigns the
+     * registering user as Primary Owner (promoting them if they
+     * were previously a Viewer), and preserves any existing
+     * non-owner Viewers so they continue seeing readings.
      * ========================================================
      */
 
+    const claimedAt = new Date().toISOString();
+
     const {
-        data:
-        claimedDeviceId,
-        error:
-        claimError,
-    } =
-        await admin
-            .rpc(
-                "finalize_smartguard_device_claim",
-                {
-                    p_device_id:
-                        device.id,
+        data: lockedSecret,
+        error: lockSecretError,
+    } = await admin
+        .from("device_pairing_secrets")
+        .update({
+            is_active: false,
+            claimed_at: claimedAt,
+        })
+        .eq("device_id", device.id)
+        .eq("is_active", true)
+        .is("claimed_at", null)
+        .select("device_id")
+        .maybeSingle();
 
-                    p_user_id:
-                        user.id,
-                },
-            );
-
-
-    if (claimError) {
-
-        const message =
-            claimError
-                .message ??
-            "";
-
-
-        console.error(
-            "SmartGuard device claim failed:",
-            {
-                message:
-                    claimError.message,
-
-                code:
-                    claimError.code,
-
-                details:
-                    claimError.details,
-
-                hint:
-                    claimError.hint,
-
-                userId:
-                    user.id,
-
-                deviceId:
-                    device.id,
-            },
+    if (lockSecretError) {
+        console.error("SmartGuard pairing secret lock failed:", lockSecretError);
+        return NextResponse.json(
+            { error: "Unable to pair this SmartGuard device." },
+            { status: 500 },
         );
+    }
 
+    if (!lockedSecret) {
+        return NextResponse.json(
+            {
+                error:
+                    "This SmartGuard device has already been claimed. Ask an owner to share it with you.",
+            },
+            { status: 409 },
+        );
+    }
 
-        if (
-            message.includes(
-                "PROFILE_NOT_READY",
-            )
-        ) {
+    const {
+        data: existingCallerRow,
+        error: callerRowErr,
+    } = await admin
+        .from("user_devices")
+        .select("user_id")
+        .eq("device_id", device.id)
+        .eq("user_id", user.id)
+        .maybeSingle();
 
-            return NextResponse.json(
-                {
-                    error:
-                        "Your SmartGuard account profile could not be initialized.",
-                },
-                {
-                    status: 409,
-                },
-            );
+    if (callerRowErr) {
+        await admin
+            .from("device_pairing_secrets")
+            .update({ is_active: true, claimed_at: null })
+            .eq("device_id", device.id);
+        console.error("SmartGuard caller assignment check failed:", callerRowErr);
+        return NextResponse.json(
+            { error: "Unable to pair this SmartGuard device." },
+            { status: 500 },
+        );
+    }
 
-        }
+    const ownerWriteRes = existingCallerRow
+        ? await admin
+              .from("user_devices")
+              .update({
+                  access_role: "owner",
+                  is_primary_owner: true,
+                  granted_by: user.id,
+              })
+              .eq("device_id", device.id)
+              .eq("user_id", user.id)
+        : await admin.from("user_devices").insert({
+              user_id: user.id,
+              device_id: device.id,
+              access_role: "owner",
+              is_primary_owner: true,
+              granted_by: user.id,
+          });
 
+    if (ownerWriteRes.error) {
+        // Roll back the secret lock cleanly if owner creation failed
+        await admin
+            .from("device_pairing_secrets")
+            .update({ is_active: true, claimed_at: null })
+            .eq("device_id", device.id);
 
-        if (
-            message.includes(
-                "DEVICE_ALREADY_CLAIMED",
-            )
-        ) {
+        console.error("SmartGuard device claim owner write failed:", {
+            error: ownerWriteRes.error,
+            userId: user.id,
+            deviceId: device.id,
+        });
 
+        const msg = ownerWriteRes.error.message ?? "";
+        if (ownerWriteRes.error.code === "23505" || msg.includes("primary_owner")) {
             return NextResponse.json(
                 {
                     error:
                         "This SmartGuard device has already been claimed. Ask an owner to share it with you.",
                 },
-                {
-                    status: 409,
-                },
+                { status: 409 },
             );
-
         }
-
-
-        if (
-            message.includes(
-                "PAIRING_NOT_AVAILABLE",
-            )
-        ) {
-
-            return NextResponse.json(
-                {
-                    error:
-                        "This SmartGuard device is not available for pairing.",
-                },
-                {
-                    status: 409,
-                },
-            );
-
-        }
-
 
         return NextResponse.json(
-            {
-                error:
-                    "Unable to pair this SmartGuard device.",
-            },
-            {
-                status: 500,
-            },
+            { error: "Unable to pair this SmartGuard device." },
+            { status: 500 },
         );
-
     }
+
+    const { error: updateDeviceErr } = await admin
+        .from("devices")
+        .update({
+            is_pairable: false,
+            claimed_at: claimedAt,
+            updated_at: claimedAt,
+        })
+        .eq("id", device.id);
+
+    if (updateDeviceErr) {
+        console.error("SmartGuard device claimed_at update warning:", updateDeviceErr);
+    }
+
+    const claimedDeviceId = device.id;
 
 
     /*

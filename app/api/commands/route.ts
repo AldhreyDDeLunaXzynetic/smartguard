@@ -1,5 +1,10 @@
 import { NextResponse } from "next/server";
 
+import {
+    enqueueCommandInBus,
+    removeCommandFromBus,
+    supersedeModeCommandsInBus,
+} from "@/lib/command-bus";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { createClient } from "@/lib/supabase/server";
 
@@ -20,7 +25,6 @@ type SmartGuardCommand =
     | "TEST_LED_OFF"
     | "TEST_LED_RED"
     | "TEST_LED_GREEN"
-    | "TEST_LED_BLUE"
     | "TEST_LED_YELLOW"
     | "TEST_LED_PWM"
     | "SET_LOG_INTERVAL";
@@ -46,7 +50,6 @@ const ALLOWED_COMMANDS: SmartGuardCommand[] = [
     "TEST_LED_OFF",
     "TEST_LED_RED",
     "TEST_LED_GREEN",
-    "TEST_LED_BLUE",
     "TEST_LED_YELLOW",
     "TEST_LED_PWM",
     "SET_LOG_INTERVAL",
@@ -173,31 +176,8 @@ export async function POST(request: Request) {
         /* 5. ADMIN CLIENT */
         const admin = createAdminClient();
 
-        /* 6. OWNER CHECK */
-        const { data: assignment, error: assignmentError } = await admin
-            .from("user_devices")
-            .select("access_role")
-            .eq("user_id", user.id)
-            .eq("device_id", deviceId)
-            .maybeSingle();
-
-        if (assignmentError) {
-            console.error("Command ownership lookup failed:", assignmentError);
-            return NextResponse.json(
-                { error: "SmartGuard could not verify device ownership." },
-                { status: 500 },
-            );
-        }
-
-        if (!assignment || assignment.access_role !== "owner") {
-            return NextResponse.json(
-                { error: "Only the device owner can issue remote commands." },
-                { status: 403 },
-            );
-        }
-
-        /* 7. LOAD DEVICE (with safe v3 column fallback) */
-        let device: {
+        /* 6 & 7 & 10. PARALLEL OWNER + DEVICE + EXISTING PENDING LOOKUP (1 RTT!) */
+        type DeviceSnapshotRow = {
             id: string;
             device_code: string;
             relay_on: boolean;
@@ -207,27 +187,61 @@ export async function POST(request: Request) {
             last_seen: string | null;
             operating_mode?: string;
             is_sleeping?: boolean;
-        } | null = null;
+            buzzer_on?: boolean;
+            led_state?: string;
+        };
 
-        const extDev = await admin
-            .from("devices")
-            .select(
-                `
-                id,
-                device_code,
-                relay_on,
-                remote_on_allowed,
-                safety_state,
-                trip_reason,
-                last_seen,
-                operating_mode,
-                is_sleeping
-                `,
-            )
-            .eq("id", deviceId)
-            .maybeSingle();
+        const [assignRes, extDevRes, pendingRes] = await Promise.all([
+            admin
+                .from("user_devices")
+                .select("access_role")
+                .eq("user_id", user.id)
+                .eq("device_id", deviceId)
+                .maybeSingle(),
+            admin
+                .from("devices")
+                .select(
+                    `
+                    id,
+                    device_code,
+                    relay_on,
+                    remote_on_allowed,
+                    safety_state,
+                    trip_reason,
+                    last_seen,
+                    operating_mode,
+                    is_sleeping,
+                    buzzer_on,
+                    led_state
+                    `,
+                )
+                .eq("id", deviceId)
+                .maybeSingle(),
+            admin
+                .from("commands")
+                .select("id, command, status")
+                .eq("device_id", deviceId)
+                .eq("status", "PENDING")
+                .limit(20),
+        ]);
 
-        if (extDev.error) {
+        if (assignRes.error) {
+            console.error("Command ownership lookup failed:", assignRes.error);
+            return NextResponse.json(
+                { error: "SmartGuard could not verify device ownership." },
+                { status: 500 },
+            );
+        }
+
+        if (!assignRes.data || assignRes.data.access_role !== "owner") {
+            return NextResponse.json(
+                { error: "Only the device owner can issue remote commands." },
+                { status: 403 },
+            );
+        }
+
+        let device: DeviceSnapshotRow | null = null;
+        if (extDevRes.error) {
             const legacyDev = await admin
                 .from("devices")
                 .select(
@@ -253,7 +267,7 @@ export async function POST(request: Request) {
             }
             device = legacyDev.data;
         } else {
-            device = extDev.data;
+            device = extDevRes.data;
         }
 
         if (!device) {
@@ -263,6 +277,16 @@ export async function POST(request: Request) {
             );
         }
 
+        if (pendingRes.error) {
+            console.error("Pending command lookup failed:", pendingRes.error);
+            return NextResponse.json(
+                { error: "SmartGuard could not check existing command requests." },
+                { status: 500 },
+            );
+        }
+
+        const pendingRows = pendingRes.data ?? [];
+
         const safetyState = (device.safety_state ?? "UNKNOWN")
             .toString()
             .trim()
@@ -271,7 +295,78 @@ export async function POST(request: Request) {
             .toString()
             .trim()
             .toUpperCase();
+        const isSleeping = Boolean(device.is_sleeping) || operatingMode === "SLEEP";
+        const currentLed = (device.led_state ?? "GREEN")
+            .toString()
+            .trim()
+            .toUpperCase();
         const online = isFresh(device.last_seen);
+
+        /* 7B. STATE-AWARE REDUNDANT COMMAND GUARDS (synchronized with hardware state) */
+        if (command === "TURN_ON" && device.relay_on) {
+            return NextResponse.json(
+                { error: "Relay is already ON." },
+                { status: 409 },
+            );
+        }
+        if (command === "TURN_OFF" && !device.relay_on) {
+            return NextResponse.json(
+                { error: "Relay is already OFF." },
+                { status: 409 },
+            );
+        }
+        if (command === "SLEEP_CMD" && isSleeping) {
+            return NextResponse.json(
+                { error: "Controller is already in SLEEP mode." },
+                { status: 409 },
+            );
+        }
+        if (command === "WAKE_CMD" && !isSleeping) {
+            return NextResponse.json(
+                { error: "Controller is already awake." },
+                { status: 409 },
+            );
+        }
+        if (command === "SET_MODE_AUTO" && operatingMode === "AUTO" && !isSleeping) {
+            return NextResponse.json(
+                { error: "Controller is already in AUTO mode." },
+                { status: 409 },
+            );
+        }
+        if (
+            command === "SET_MODE_MAINTENANCE" &&
+            operatingMode === "MAINTENANCE" &&
+            !isSleeping
+        ) {
+            return NextResponse.json(
+                { error: "Controller is already in MAINTENANCE mode." },
+                { status: 409 },
+            );
+        }
+        if (command === "TEST_BUZZER_ON" && Boolean(device.buzzer_on)) {
+            return NextResponse.json(
+                { error: "Buzzer is already ON." },
+                { status: 409 },
+            );
+        }
+        if (command === "TEST_BUZZER_OFF" && !Boolean(device.buzzer_on)) {
+            return NextResponse.json(
+                { error: "Buzzer is already OFF." },
+                { status: 409 },
+            );
+        }
+        const ledCmdTarget: Partial<Record<SmartGuardCommand, string>> = {
+            TEST_LED_RED: "RED",
+            TEST_LED_YELLOW: "YELLOW",
+            TEST_LED_GREEN: "GREEN",
+            TEST_LED_OFF: "OFF",
+        };
+        if (ledCmdTarget[command] && currentLed === ledCmdTarget[command]) {
+            return NextResponse.json(
+                { error: `Status LED is already ${currentLed}.` },
+                { status: 409 },
+            );
+        }
 
         /* 8. TURN ON SAFETY POLICY (relaxed only when explicitly in MAINTENANCE test mode) */
         if (command === "TURN_ON" && operatingMode !== "MAINTENANCE") {
@@ -328,45 +423,8 @@ export async function POST(request: Request) {
             }
         }
 
-        /* 10. AUTO-EXPIRE OLDER CONTRADICTORY PENDING MODE/SLEEP COMMANDS */
-        const MODE_GROUP: SmartGuardCommand[] = [
-            "SET_MODE_AUTO",
-            "SET_MODE_MAINTENANCE",
-            "SLEEP_CMD",
-            "WAKE_CMD",
-        ];
-        if (MODE_GROUP.includes(command)) {
-            await admin
-                .from("commands")
-                .update({
-                    status: "EXPIRED",
-                    hardware_message: `Superseded by ${command}`,
-                    updated_at: new Date().toISOString(),
-                })
-                .eq("device_id", deviceId)
-                .eq("status", "PENDING")
-                .in("command", MODE_GROUP)
-                .neq("command", command);
-        }
-
-        /* 10B. DUPLICATE PENDING COMMAND CHECK */
-        const { data: pending, error: pendingError } = await admin
-            .from("commands")
-            .select("id, command, status")
-            .eq("device_id", deviceId)
-            .eq("command", command)
-            .eq("status", "PENDING")
-            .limit(1);
-
-        if (pendingError) {
-            console.error("Pending command lookup failed:", pendingError);
-            return NextResponse.json(
-                { error: "SmartGuard could not check existing command requests." },
-                { status: 500 },
-            );
-        }
-
-        if (pending && pending.length > 0) {
+        /* 10. CHECK DUPLICATE & EXPIRE CONTRADICTORY PENDING MODE COMMANDS */
+        if (pendingRows.some((p) => p.command === command)) {
             return NextResponse.json(
                 {
                     error: `${commandLabel(command)} already has a pending request for this device.`,
@@ -375,8 +433,26 @@ export async function POST(request: Request) {
             );
         }
 
-        /* 11. CREATE PENDING COMMAND */
-        const { data: created, error: createError } = await admin
+        const MODE_GROUP: SmartGuardCommand[] = [
+            "SET_MODE_AUTO",
+            "SET_MODE_MAINTENANCE",
+            "SLEEP_CMD",
+            "WAKE_CMD",
+        ];
+        const hasConflictingMode =
+            MODE_GROUP.includes(command) &&
+            pendingRows.some(
+                (p) =>
+                    MODE_GROUP.includes(p.command as SmartGuardCommand) &&
+                    p.command !== command,
+            );
+
+        if (hasConflictingMode) {
+            supersedeModeCommandsInBus(deviceId, command, MODE_GROUP);
+        }
+
+        /* 11. CREATE PENDING COMMAND (expire conflicting mode commands in parallel if needed) */
+        const createPromise = admin
             .from("commands")
             .insert({
                 user_id: user.id,
@@ -390,6 +466,23 @@ export async function POST(request: Request) {
             })
             .select("*")
             .single();
+
+        const [{ data: created, error: createError }] = await Promise.all([
+            createPromise,
+            hasConflictingMode
+                ? admin
+                      .from("commands")
+                      .update({
+                          status: "EXPIRED",
+                          hardware_message: `Superseded by ${command}`,
+                          updated_at: new Date().toISOString(),
+                      })
+                      .eq("device_id", deviceId)
+                      .eq("status", "PENDING")
+                      .in("command", MODE_GROUP)
+                      .neq("command", command)
+                : Promise.resolve({ error: null }),
+        ]);
 
         if (createError) {
             console.error("Command creation failed:", createError);
@@ -408,6 +501,15 @@ export async function POST(request: Request) {
                 },
                 { status: 500 },
             );
+        }
+
+        // Wake any connected ESP-01 long-poll socket in < 1 ms!
+        if (created?.id) {
+            enqueueCommandInBus(deviceId, {
+                id: String(created.id),
+                type: command,
+                value: commandValue,
+            });
         }
 
         return NextResponse.json(
@@ -532,6 +634,7 @@ export async function DELETE(request: Request) {
         }
 
         const deletedCount = Array.isArray(deletedRows) ? deletedRows.length : 0;
+        removeCommandFromBus(deviceId, commandId || undefined);
 
         return NextResponse.json({
             success: true,
@@ -601,12 +704,11 @@ function commandLabel(command: string) {
         TEST_BUZZER_ON: "Buzzer ON Test",
         TEST_BUZZER_OFF: "Buzzer OFF Test",
         TEST_BUZZER_BEEP: "Buzzer 3x Beep Test",
-        TEST_LED_OFF: "RGB LED OFF",
-        TEST_LED_RED: "RGB LED Red Test",
-        TEST_LED_GREEN: "RGB LED Green Test",
-        TEST_LED_BLUE: "RGB LED Blue Test",
-        TEST_LED_YELLOW: "RGB LED Yellow Test",
-        TEST_LED_PWM: "RGB LED PWM Brightness",
+        TEST_LED_OFF: "Status LED OFF",
+        TEST_LED_RED: "Status LED Red Test",
+        TEST_LED_GREEN: "Status LED Green Test",
+        TEST_LED_YELLOW: "Status LED Yellow Test",
+        TEST_LED_PWM: "Status LED PWM Brightness",
         SET_LOG_INTERVAL: "Set Data Log Interval",
     };
     return map[command] ?? command;

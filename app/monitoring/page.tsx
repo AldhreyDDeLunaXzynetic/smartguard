@@ -5,17 +5,16 @@ import LiveMonitoringClient, {
     type MonitoringTelemetry,
 } from "@/components/monitoring/live-monitoring-client";
 
-import { createClient } from "@/lib/supabase/server";
+import { createClient, getServerUser } from "@/lib/supabase/server";
 
 export default async function MonitoringPage() {
     const supabase =
         await createClient();
 
     const {
-        data: { user },
+        user,
         error: userError,
-    } =
-        await supabase.auth.getUser();
+    } = await getServerUser(supabase);
 
     if (
         userError ||
@@ -24,11 +23,49 @@ export default async function MonitoringPage() {
         redirect("/login");
     }
 
-    const {
+    let {
         data: assignmentData,
         error: assignmentError,
     } =
         await supabase
+            .from("user_devices")
+            .select(
+                `
+                access_role,
+                devices (
+                    id,
+                    device_code,
+                    name,
+                    location,
+                    relay_on,
+                    operating_mode,
+                    mode_changed_at,
+                    is_sleeping,
+                    sleep_state_changed_at,
+                    led_state,
+                    led_brightness,
+                    buzzer_on,
+                    sensors_powered,
+                    log_interval_s,
+                    safety_state,
+                    trip_reason,
+                    last_seen,
+                    remote_on_allowed,
+                    created_at
+                )
+                `,
+            )
+            .eq(
+                "user_id",
+                user.id,
+            );
+
+    if (
+        assignmentError &&
+        (assignmentError.code === "42703" ||
+            String(assignmentError.message).includes("column"))
+    ) {
+        const legacyRes = await supabase
             .from("user_devices")
             .select(
                 `
@@ -47,10 +84,11 @@ export default async function MonitoringPage() {
                 )
                 `,
             )
-            .eq(
-                "user_id",
-                user.id,
-            );
+            .eq("user_id", user.id);
+
+        assignmentData = legacyRes.data as typeof assignmentData;
+        assignmentError = legacyRes.error;
+    }
 
     if (assignmentError) {
         return (
@@ -78,6 +116,7 @@ export default async function MonitoringPage() {
             <LiveMonitoringClient
                 initialDevices={[]}
                 initialTelemetry={[]}
+                initialScheduledTelemetry={[]}
             />
         );
     }
@@ -93,32 +132,42 @@ export default async function MonitoringPage() {
     let telemetry:
         MonitoringTelemetry[] =
         [];
+    let scheduledTelemetry:
+        MonitoringTelemetry[] =
+        [];
 
     if (firstDeviceId) {
-        const {
-            data,
-        } =
-            await supabase
-                .from(
-                    "telemetry",
-                )
+        const [recentRes, scheduledRes] = await Promise.all([
+            supabase
+                .from("telemetry")
                 .select("*")
-                .eq(
-                    "device_id",
-                    firstDeviceId,
-                )
-                .order(
-                    "ts",
-                    {
-                        ascending:
-                            false,
-                    },
-                )
-                .limit(60);
+                .eq("device_id", firstDeviceId)
+                .order("ts", { ascending: false })
+                .limit(60),
+            supabase
+                .from("telemetry")
+                .select("*")
+                .eq("device_id", firstDeviceId)
+                .or("is_scheduled_log.eq.true,operating_mode.eq.SLEEP")
+                .order("ts", { ascending: false })
+                .limit(25),
+        ]);
 
         telemetry =
-            (data ??
+            (recentRes.data ??
                 []) as MonitoringTelemetry[];
+
+        if (
+            scheduledRes.error &&
+            (scheduledRes.error.code === "42703" ||
+                String(scheduledRes.error.message).includes("column"))
+        ) {
+            scheduledTelemetry = [];
+        } else {
+            scheduledTelemetry =
+                (scheduledRes.data ??
+                    []) as MonitoringTelemetry[];
+        }
     }
 
     return (
@@ -129,6 +178,9 @@ export default async function MonitoringPage() {
             }
             initialTelemetry={
                 telemetry
+            }
+            initialScheduledTelemetry={
+                scheduledTelemetry
             }
         />
     );

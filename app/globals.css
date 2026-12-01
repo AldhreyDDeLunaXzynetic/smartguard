@@ -400,3 +400,263 @@ input:-webkit-autofill:focus {
     animation-iteration-count: 1 !important;
   }
 }
+
+/* =========================================================
+   PROTECTED SHELL DARK THEME (STATIC CSS)
+   ========================================================= */
+
+html[data-smartguard-theme="dark"] {
+  color-scheme: dark;
+  background: #070908;
+}
+
+html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] {
+  background:
+    radial-gradient(
+      circle at 82% 5%,
+      rgba(33, 226, 159, 0.035),
+      transparent 28%
+    ),
+    radial-gradient(
+      circle at 16% 92%,
+      rgba(16, 185, 129, 0.02),
+      transparent 32%
+    ),
+    #070908 !important;
+  color: #f5f7f6 !important;
+}
+
+html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] main {
+  background:
+    linear-gradient(
+      180deg,
+      rgba(12, 15, 14, 0.38),
+      rgba(7, 9, 8, 0.16)
+    ) !important;
+}
+
+html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] .bg-white,
+html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] [class~="bg-[#F7F9F8]"],
+html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] [class~="bg-[#F9FBFA]"],
+html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] [class~="bg-[#F7FBF9]"] {
+  background:
+    linear-gradient(
+      180deg,
+      rgba(18, 21, 20, 0.94),
+      rgba(12, 15, 14, 0.92)
+    ) !important;
+  border-color: rgba(255, 255, 255, 0.075) !important;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.025),
+    0 12px 32px rgba(0, 0, 0, 0.16) !important;
+}
+
+html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] input.bg-white,
+html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] select.bg-white,
+html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] button.bg-white,
+html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] input[class~="bg-[#F7F9F8]"],
+html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] select[class~="bg-[#F7F9F8]"] {
+  box-shadow: none !important;
+}
+
+html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] [class~="bg-[#F2F5F4]"] {
+  background: rgba(255, 255, 255, 0.045) !important;
+  border-color: rgba(255, 255, 255, 0.065) !important;
+}
+
+html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] [class~="bg-[#ECFDF7]"] {
+  background: rgba(255, 255, 255, 0.045) !important;
+  border-color: rgba(255, 255, 255, 0.065) !important;
+}
+
+html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] [class~="bg-[#CBD5D1]"] {
+  background: rgba(255, 255, 255, 0.14) !important;
+}
+
+html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] [class~="bg-[#FFF8E8]"] {
+  background: rgba(78, 53, 18, 0.44) !important;
+}
+
+html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] [class~="bg-[#FFF1F1]"],
+html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] [class~="bg-[#FFF6F6]"] {
+  background: rgba(75, 27, 25, 0.44) !important;
+}
+
+html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] [class~="bg-[#FBFFFD]"] {
+  background:
+    linear-gradient(
+      180deg,
+      rgba(19, 24, 22, 0.94),
+      rgba(13, 17, 15, 0.92)
+    ) !important;
+  border-color: rgba(46, 226, 162, 0.18) !important;
+  box-shadow:
+    inset 0 -1px 0 rgba(46, 226, 162, 0.1),
+    0 12px 32px rgba(0, 0, 0, 0.18) !important;
+}
+
+html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] [class~="border-[#D9E1DE]"],
+html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] [class~="border-[#E6ECE9]"],
+html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] [class~="border-[#E3E9E6]"],
+html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] [class~="border-[#E0E7E4]"],
+html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] [class~="border-[#EDF1EF]"],
+html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] [class~="border-[#C7D2CE]"] {
+  border-color: rgba(255, 255, 255, 0.075) !important;
+}
+
+html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] [class~="border-[#A7E4CF]"] {
+  border-color: rgba(46, 226, 162, 0.18) !important;
+}
+
+html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] [class~="divide-[#E6ECE9]"],
+html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] [class~="divide-[#EDF1EF]"] {
+  border-color: rgba(255, 255, 255, 0.065) !important;
+}
+
+html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] [class~="text-[#17211D]"] {
+  color: rgba(255, 255, 255, 0.94) !important;
+}
+
+html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] [class~="text-[#33413C]"],
+html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] [class~="text-[#43504B]"],
+html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] [class~="text-[#53615C]"] {
+  color: rgba(255, 255, 255, 0.72) !important;
+}
+
+html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] [class~="text-[#66736E]"] {
+  color: rgba(255, 255, 255, 0.48) !important;
+}
+
+html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] [class~="text-[#82938C]"],
+html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] [class~="text-[#8B9692]"],
+html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] [class~="text-[#9AA5A0]"] {
+  color: rgba(255, 255, 255, 0.34) !important;
+}
+
+html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] [class~="text-[#007A58]"] {
+  color: #56dfad !important;
+}
+
+html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] [class~="bg-[#007A58]"] {
+  background: #087a59 !important;
+  box-shadow:
+    0 0 0 1px rgba(71, 227, 170, 0.06),
+    0 8px 22px rgba(0, 0, 0, 0.16);
+}
+
+html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] [class~="hover:bg-[#00664A]"]:hover {
+  background: #096b51 !important;
+}
+
+html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] nav a[class~="bg-[#ECFDF7]"] {
+  color: #6fe7b8 !important;
+  background:
+    linear-gradient(
+      90deg,
+      rgba(20, 113, 80, 0.3),
+      rgba(20, 113, 80, 0.12)
+    ) !important;
+  box-shadow:
+    inset 2px 0 0 rgba(65, 231, 171, 0.7) !important;
+}
+
+html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] input,
+html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] select,
+html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] textarea {
+  background: rgba(11, 14, 13, 0.92) !important;
+  border-color: rgba(255, 255, 255, 0.085) !important;
+  color: rgba(255, 255, 255, 0.84) !important;
+}
+
+html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] input:focus,
+html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] select:focus,
+html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] textarea:focus {
+  border-color: rgba(49, 219, 158, 0.42) !important;
+}
+
+html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] input:disabled,
+html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] textarea:disabled {
+  background: rgba(255, 255, 255, 0.035) !important;
+  color: rgba(255, 255, 255, 0.38) !important;
+}
+
+html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] input::placeholder,
+html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] textarea::placeholder {
+  color: rgba(255, 255, 255, 0.28) !important;
+}
+
+html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] option {
+  background: #0d100f;
+  color: #f2f5f4;
+}
+
+html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] aside {
+  background:
+    linear-gradient(
+      180deg,
+      rgba(12, 15, 14, 0.98),
+      rgba(8, 10, 9, 0.98)
+    ) !important;
+  border-color: rgba(255, 255, 255, 0.07) !important;
+  box-shadow: 14px 0 46px rgba(0, 0, 0, 0.2);
+  backdrop-filter: blur(22px);
+  -webkit-backdrop-filter: blur(22px);
+}
+
+html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] > header {
+  background: rgba(12, 15, 14, 0.96) !important;
+  border-color: rgba(255, 255, 255, 0.07) !important;
+  backdrop-filter: blur(22px);
+  -webkit-backdrop-filter: blur(22px);
+}
+
+html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] nav a:not([class~="bg-[#ECFDF7]"]) {
+  color: rgba(255, 255, 255, 0.56) !important;
+  background: transparent !important;
+}
+
+html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] nav a:not([class~="bg-[#ECFDF7]"]):hover {
+  color: rgba(255, 255, 255, 0.88) !important;
+  background: rgba(255, 255, 255, 0.045) !important;
+}
+
+html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] [class~="bg-[#10B981]"] {
+  box-shadow: 0 0 10px rgba(16, 185, 129, 0.34);
+}
+
+html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] .recharts-cartesian-grid line {
+  stroke: rgba(255, 255, 255, 0.055) !important;
+}
+
+html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] .recharts-cartesian-axis-tick-value {
+  fill: rgba(255, 255, 255, 0.34) !important;
+}
+
+html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] .recharts-area-curve {
+  stroke: #29df9e !important;
+  filter: drop-shadow(0 0 5px rgba(41, 223, 158, 0.22));
+}
+
+html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] .recharts-area-area {
+  fill: rgba(41, 223, 158, 0.13) !important;
+}
+
+html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] * {
+  scrollbar-color: rgba(255, 255, 255, 0.14) transparent;
+}
+
+html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] *::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+
+html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] *::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+html[data-smartguard-theme="dark"] [data-smartguard-protected-shell="true"] *::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.13);
+  border: 3px solid transparent;
+  border-radius: 999px;
+  background-clip: padding-box;
+}
