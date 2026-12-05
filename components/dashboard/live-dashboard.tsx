@@ -19,10 +19,12 @@ import {
     Clock3,
     Cpu,
     Gauge,
+    Info,
     MapPin,
     Plug,
     PlugZap,
     RefreshCw,
+    RotateCcw,
     Server,
     ShieldCheck,
     Thermometer,
@@ -44,6 +46,8 @@ import {
 import {
     createClient,
 } from "@/lib/supabase/client";
+
+import { evaluateDeviceSensorHealth } from "@/lib/sensor-health";
 
 import ModeControlHub, {
     type OperationsLiveSyncPayload,
@@ -200,6 +204,18 @@ export type TelemetryRow = {
     | string
     | null;
 
+    operating_mode?:
+    | string
+    | null;
+
+    is_scheduled_log?:
+    | boolean
+    | null;
+
+    client_record_id?:
+    | string
+    | null;
+
     uptime_s?:
     | number
     | string
@@ -328,6 +344,12 @@ export default function LiveDashboard({
         useState(0);
 
     const [
+        mountedAtMs,
+        setMountedAtMs,
+    ] =
+        useState(0);
+
+    const [
         realtimeState,
         setRealtimeState,
     ] =
@@ -350,6 +372,26 @@ export default function LiveDashboard({
         setSyncing,
     ] =
         useState(false);
+
+    const [
+        resettingTrip,
+        setResettingTrip,
+    ] =
+        useState(false);
+
+    const [
+        tripResetNotice,
+        setTripResetNotice,
+    ] =
+        useState<{
+            deviceId: string;
+            tone: "info" | "success" | "error";
+            text: string;
+            expiresAt: number;
+        } | null>(null);
+
+    const [latestSseEvent, setLatestSseEvent] =
+        useState<OperationsLiveSyncPayload | null>(null);
 
     const [
         sensorCheckSnapshot,
@@ -423,9 +465,9 @@ export default function LiveDashboard({
         const initialTimer =
             window.setTimeout(
                 () => {
-                    setNowMs(
-                        Date.now(),
-                    );
+                    const current = Date.now();
+                    setNowMs(current);
+                    setMountedAtMs((prev) => (prev === 0 ? current : prev));
                 },
                 0,
             );
@@ -520,10 +562,12 @@ export default function LiveDashboard({
                                     const merged = new Map<string, TelemetryRow>();
                                     for (const item of current) {
                                         if (item.device_id !== deviceId) continue;
-                                        const key =
-                                            item.id !== undefined && item.id !== null
-                                                ? String(item.id)
-                                                : item.ts;
+                                        const key = String(
+                                            item.client_record_id ??
+                                                (item.id !== undefined && item.id !== null
+                                                    ? item.id
+                                                    : item.ts),
+                                        );
                                         merged.set(key, item);
                                     }
                                     for (const item of fallbackRows) {
@@ -531,10 +575,13 @@ export default function LiveDashboard({
                                             ...item,
                                             device_id: item.device_id ?? deviceId,
                                         };
-                                        const key =
-                                            normalized.id !== undefined && normalized.id !== null
-                                                ? String(normalized.id)
-                                                : normalized.ts;
+                                        const key = String(
+                                            normalized.client_record_id ??
+                                                (normalized.id !== undefined &&
+                                                normalized.id !== null
+                                                    ? normalized.id
+                                                    : normalized.ts),
+                                        );
                                         merged.set(key, normalized);
                                     }
                                     return Array.from(merged.values())
@@ -566,17 +613,21 @@ export default function LiveDashboard({
                     const merged = new Map<string, TelemetryRow>();
                     for (const item of current) {
                         if (item.device_id !== deviceId) continue;
-                        const key =
-                            item.id !== undefined && item.id !== null
-                                ? String(item.id)
-                                : item.ts;
+                        const key = String(
+                            item.client_record_id ??
+                                (item.id !== undefined && item.id !== null
+                                    ? item.id
+                                    : item.ts),
+                        );
                         merged.set(key, item);
                     }
                     for (const item of rows) {
-                        const key =
-                            item.id !== undefined && item.id !== null
-                                ? String(item.id)
-                                : item.ts;
+                        const key = String(
+                            item.client_record_id ??
+                                (item.id !== undefined && item.id !== null
+                                    ? item.id
+                                    : item.ts),
+                        );
                         merged.set(key, item);
                     }
                     return Array.from(merged.values())
@@ -874,10 +925,12 @@ export default function LiveDashboard({
                     const merged = new Map<string, TelemetryRow>();
                     for (const item of current) {
                         if (item.device_id !== payload.deviceId) continue;
-                        const key =
-                            item.id !== undefined && item.id !== null
-                                ? String(item.id)
-                                : item.ts;
+                        const key = String(
+                            item.client_record_id ??
+                                (item.id !== undefined && item.id !== null
+                                    ? item.id
+                                    : item.ts),
+                        );
                         merged.set(key, item);
                     }
                     for (const item of incomingRows) {
@@ -885,10 +938,12 @@ export default function LiveDashboard({
                             ...item,
                             device_id: payload.deviceId,
                         };
-                        const key =
-                            normalized.id !== undefined && normalized.id !== null
-                                ? String(normalized.id)
-                                : normalized.ts;
+                        const key = String(
+                            normalized.client_record_id ??
+                                (normalized.id !== undefined && normalized.id !== null
+                                    ? normalized.id
+                                    : normalized.ts),
+                        );
                         merged.set(key, normalized);
                     }
                     return Array.from(merged.values())
@@ -935,10 +990,17 @@ export default function LiveDashboard({
                                     ? ds.log_interval_s
                                     : device.log_interval_s,
                             safety_state: ds.safety_state || device.safety_state,
-                            trip_reason:
-                                ds.trip_reason !== undefined
+                            trip_reason: (() => {
+                                const nextSafety = String(
+                                    ds.safety_state || device.safety_state || "",
+                                ).toUpperCase();
+                                if (nextSafety !== "TRIPPED" && nextSafety !== "FAULT") {
+                                    return null;
+                                }
+                                return ds.trip_reason !== undefined
                                     ? ds.trip_reason
-                                    : device.trip_reason,
+                                    : device.trip_reason;
+                            })(),
                             last_seen:
                                 nextLastSeenMs >= prevLastSeenMs
                                     ? ds.last_seen
@@ -1050,16 +1112,21 @@ export default function LiveDashboard({
                             (
                                 current,
                             ) => {
-                                const rowKey =
-                                    row.id !== undefined && row.id !== null
-                                        ? String(row.id)
-                                        : row.ts;
+                                const rowKey = String(
+                                    row.client_record_id ??
+                                        (row.id !== undefined && row.id !== null
+                                            ? row.id
+                                            : row.ts),
+                                );
                                 const next = [
                                     ...current.filter(
                                         (item) =>
-                                            (item.id !== undefined && item.id !== null
-                                                ? String(item.id)
-                                                : item.ts) !== rowKey,
+                                            String(
+                                                item.client_record_id ??
+                                                    (item.id !== undefined && item.id !== null
+                                                        ? item.id
+                                                        : item.ts),
+                                            ) !== rowKey,
                                     ),
                                     row,
                                 ].sort(
@@ -1088,8 +1155,10 @@ export default function LiveDashboard({
                                                 ...device,
 
                                                 last_seen:
-                                                    row.ts ??
-                                                    device.last_seen,
+                                                    String(row.operating_mode ?? device.operating_mode ?? "").toUpperCase() !== "SLEEP" ||
+                                                    row.is_scheduled_log === true
+                                                        ? (row.ts ?? device.last_seen)
+                                                        : device.last_seen,
 
                                                 relay_on:
                                                     typeof row.relay_on ===
@@ -1120,6 +1189,13 @@ export default function LiveDashboard({
                                                         "string"
                                                         ? row.safety_state
                                                         : device.safety_state,
+
+                                                trip_reason:
+                                                    typeof row.safety_state === "string" &&
+                                                    row.safety_state.toUpperCase() !== "TRIPPED" &&
+                                                    row.safety_state.toUpperCase() !== "FAULT"
+                                                        ? null
+                                                        : device.trip_reason,
                                             }
                                             : device,
                                 ),
@@ -1263,6 +1339,51 @@ export default function LiveDashboard({
 
     /*
      * =========================================================
+     * INSTANT LIVE SSE STREAM (DISPLAY-FIRST, ZERO DB LAG)
+     * =========================================================
+     */
+
+    useEffect(() => {
+        if (!selectedDeviceId || typeof EventSource === "undefined") {
+            return;
+        }
+
+        const es = new EventSource(`/api/devices/${selectedDeviceId}/stream`);
+
+        es.onmessage = (event) => {
+            if (!event.data || event.data.startsWith(":")) return;
+            try {
+                const parsed = JSON.parse(event.data) as {
+                    type?: string;
+                    deviceId?: string;
+                    telemetryRows?: TelemetryRow[];
+                    deviceState?: OperationsLiveSyncPayload["deviceState"];
+                };
+                if (!parsed.deviceId || parsed.deviceId !== selectedDeviceIdRef.current) {
+                    return;
+                }
+                const syncPayload: OperationsLiveSyncPayload = {
+                    deviceId: parsed.deviceId,
+                    telemetryRows: Array.isArray(parsed.telemetryRows)
+                        ? (parsed.telemetryRows as OperationsLiveSyncPayload["telemetryRows"])
+                        : undefined,
+                    deviceState: parsed.deviceState ?? undefined,
+                };
+                handleOperationsLiveSync(syncPayload);
+                setLatestSseEvent(syncPayload);
+                setRealtimeState((prev) => (prev === "CONNECTING" ? "CONNECTED" : prev));
+            } catch {
+                // Ignore malformed keepalive frames
+            }
+        };
+
+        return () => {
+            es.close();
+        };
+    }, [selectedDeviceId, handleOperationsLiveSync]);
+
+    /*
+     * =========================================================
      * FALLBACK POLLING + VISIBILITY RECOVERY
      * =========================================================
      */
@@ -1324,70 +1445,34 @@ export default function LiveDashboard({
             ? sensorCheckSnapshot.snapshot
             : null;
 
-    const latestTelemetryMs = latestTelemetry?.ts
-        ? Date.parse(latestTelemetry.ts)
-        : 0;
-    const activeSnapshotMs = activeSnapshot?.ts
-        ? Date.parse(activeSnapshot.ts)
-        : 0;
-    const useSnapshotForKpis =
-        activeSnapshot !== null &&
-        Number.isFinite(activeSnapshotMs) &&
-        activeSnapshotMs >
-            (Number.isFinite(latestTelemetryMs) ? latestTelemetryMs : 0);
+    const isSelectedSleeping =
+        String(selectedDevice?.operating_mode ?? "").toUpperCase() === "SLEEP" ||
+        Boolean(selectedDevice?.is_sleeping);
 
-    const voltage =
-        useSnapshotForKpis &&
-        typeof activeSnapshot.voltage_v === "number" &&
-        Number.isFinite(activeSnapshot.voltage_v)
-            ? activeSnapshot.voltage_v
-            : getNumber(
-                latestTelemetry,
-                [
-                    "voltage_v",
-                    "voltage",
-                ],
-            );
+    const sensorHealth = evaluateDeviceSensorHealth({
+        rows: telemetry,
+        nowMs,
+        mountedAtMs,
+        isSleeping: isSelectedSleeping,
+        relayOn: selectedDevice?.relay_on ?? true,
+        snapshot: activeSnapshot,
+    });
 
-    const current =
-        useSnapshotForKpis &&
-        typeof activeSnapshot.current_a === "number" &&
-        Number.isFinite(activeSnapshot.current_a)
-            ? activeSnapshot.current_a
-            : getNumber(
-                latestTelemetry,
-                [
-                    "current_a",
-                    "current",
-                ],
-            );
+    const voltageNoResponse = sensorHealth.voltage.noResponse;
+    const voltage = sensorHealth.voltage.value ?? 0;
+    const hasAnyVoltageReading = sensorHealth.voltage.value !== null;
 
-    const power =
-        useSnapshotForKpis &&
-        typeof activeSnapshot.power_w === "number" &&
-        Number.isFinite(activeSnapshot.power_w)
-            ? activeSnapshot.power_w
-            : getNumber(
-                latestTelemetry,
-                [
-                    "power_w",
-                    "power",
-                ],
-            );
+    const currentNoResponse = sensorHealth.current.noResponse;
+    const current = sensorHealth.current.value ?? 0;
+    const hasAnyCurrentReading = sensorHealth.current.value !== null;
 
-    const temperature =
-        useSnapshotForKpis &&
-        typeof activeSnapshot.temp_c === "number" &&
-        Number.isFinite(activeSnapshot.temp_c)
-            ? activeSnapshot.temp_c
-            : getNumber(
-                latestTelemetry,
-                [
-                    "temp_c",
-                    "temperature_c",
-                    "temperature",
-                ],
-            );
+    const powerNoResponse = sensorHealth.power.noResponse;
+    const power = sensorHealth.power.value ?? 0;
+    const hasAnyPowerReading = sensorHealth.power.value !== null;
+
+    const tempNoResponse = sensorHealth.temperature.noResponse;
+    const temperature = sensorHealth.temperature.value ?? 0;
+    const hasAnyTemperatureReading = sensorHealth.temperature.value !== null;
 
     const energyWh =
         getEnergyWh(
@@ -1406,9 +1491,31 @@ export default function LiveDashboard({
             latestTelemetry,
         );
 
-    const isSelectedSleeping =
-        String(selectedDevice?.operating_mode ?? "").toUpperCase() === "SLEEP" ||
-        Boolean(selectedDevice?.is_sleeping);
+    const latestSleepScheduledTelemetry = (() => {
+        for (let i = telemetry.length - 1; i >= 0; i--) {
+            const row = telemetry[i];
+            if (
+                row.is_scheduled_log === true ||
+                String(row.operating_mode ?? "").toUpperCase() === "SLEEP"
+            ) {
+                return row;
+            }
+        }
+        return null;
+    })();
+
+    const displayedLastSeen = isSelectedSleeping
+        ? (latestSleepScheduledTelemetry?.ts ??
+            selectedDevice?.sleep_state_changed_at ??
+            selectedDevice?.last_seen)
+        : selectedDevice?.last_seen;
+
+    const displayedLastTelemetry = isSelectedSleeping
+        ? (latestSleepScheduledTelemetry?.ts ??
+            selectedDevice?.sleep_state_changed_at ??
+            latestTelemetry?.ts ??
+            null)
+        : (latestTelemetry?.ts ?? null);
 
     const selectedOnline =
         nowMs > 0 &&
@@ -1490,6 +1597,57 @@ export default function LiveDashboard({
         getSafetyTone(
             displaySafetyState,
         );
+
+    const isSelectedTripped =
+        displaySafetyState.toUpperCase() === "TRIPPED" ||
+        displaySafetyState.toUpperCase() === "FAULT";
+
+    const activeTripResetNotice =
+        tripResetNotice &&
+        tripResetNotice.deviceId === selectedDevice.id &&
+        (nowMs === 0 || nowMs < tripResetNotice.expiresAt)
+            ? tripResetNotice
+            : null;
+
+    async function handleQuickResetTrip() {
+        if (!selectedDevice || resettingTrip) {
+            return;
+        }
+        setResettingTrip(true);
+        try {
+            const res = await fetch("/api/commands", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                    deviceId: selectedDevice.id,
+                    command: "RESET_TRIP",
+                }),
+            });
+            const data = await res.json();
+            if (!res.ok) {
+                throw new Error(data.error || "Failed to queue Reset Trip command.");
+            }
+            setTripResetNotice({
+                deviceId: selectedDevice.id,
+                tone: "info",
+                text: "Reset Trip queued — re-closing relay and waiting 5s for readings to stabilize (220–240 V)...",
+                expiresAt: Date.now() + 12_000,
+            });
+            void syncDashboard();
+        } catch (err) {
+            setTripResetNotice({
+                deviceId: selectedDevice.id,
+                tone: "error",
+                text:
+                    err instanceof Error
+                        ? err.message
+                        : "Unable to queue Reset Trip command.",
+                expiresAt: Date.now() + 8_000,
+            });
+        } finally {
+            setResettingTrip(false);
+        }
+    }
 
     /*
      * =========================================================
@@ -1891,31 +2049,58 @@ export default function LiveDashboard({
                         label="Last Seen"
                         value={
                             formatLastSeen(
-                                selectedDevice.last_seen,
+                                displayedLastSeen,
                             )
                         }
                     />
 
                 </div>
 
-                {selectedDevice.trip_reason ? (
+                {isSelectedTripped ? (
                     <div className="border-t border-[#F2CECE] bg-[#FFF6F6] px-5 py-3.5 sm:px-6">
 
-                        <div className="flex items-start gap-2.5 text-[#8B2020]">
+                        <div className="flex flex-wrap items-center justify-between gap-3">
 
-                            <AlertTriangle className="mt-0.5 size-4 shrink-0" />
+                            <div className="flex items-start gap-2.5 text-[#8B2020]">
 
-                            <p className="text-[12px] leading-5">
-                                <span className="font-semibold">
-                                    Protection trip:
-                                </span>{" "}
-                                {
-                                    selectedDevice.trip_reason
-                                }
-                            </p>
+                                <AlertTriangle className="mt-0.5 size-4 shrink-0" />
+
+                                <p className="text-[12px] leading-5">
+                                    <span className="font-semibold">
+                                        Protection trip:
+                                    </span>{" "}
+                                    {selectedDevice.trip_reason ||
+                                        "Automatic cutoff triggered (relay OFF, output cut). Reset Trip to re-close relay and wait 5s for readings to stabilize."}
+                                </p>
+
+                            </div>
+
+                            <button
+                                type="button"
+                                disabled={resettingTrip || !selectedOnline}
+                                onClick={() => void handleQuickResetTrip()}
+                                className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-[8px] bg-[#9D3030] px-3 text-[11px] font-semibold text-white transition hover:bg-[#842626] disabled:cursor-not-allowed disabled:opacity-50"
+                            >
+                                <RotateCcw
+                                    className={`size-3.5 ${resettingTrip ? "animate-spin" : ""}`}
+                                />
+                                {resettingTrip ? "Resetting..." : "Reset Trip"}
+                            </button>
 
                         </div>
 
+                    </div>
+                ) : null}
+
+                {activeTripResetNotice ? (
+                    <div
+                        className={`border-t px-5 py-3 text-[12px] sm:px-6 ${
+                            activeTripResetNotice.tone === "error"
+                                ? "border-[#F2CECE] bg-[#FFF6F6] text-[#8B2020]"
+                                : "border-[#A7E4CF] bg-[#ECFDF7] text-[#00664A]"
+                        }`}
+                    >
+                        {activeTripResetNotice.text}
                     </div>
                 ) : null}
 
@@ -1967,13 +2152,16 @@ export default function LiveDashboard({
                         }
                         label="Voltage"
                         value={
-                            formatNumber(
-                                voltage,
-                                1,
-                            )
+                            hasAnyVoltageReading
+                                ? formatNumber(
+                                      voltage,
+                                      1,
+                                  )
+                                : "—"
                         }
-                        unit="V"
-                        hint="Line voltage"
+                        unit={hasAnyVoltageReading ? "V" : ""}
+                        hint={voltageNoResponse ? "Check the sensor hardware" : "Line voltage"}
+                        noResponse={voltageNoResponse}
                     />
 
                     <MeasurementCard
@@ -1982,13 +2170,16 @@ export default function LiveDashboard({
                         }
                         label="Current"
                         value={
-                            formatNumber(
-                                current,
-                                3,
-                            )
+                            hasAnyCurrentReading
+                                ? formatNumber(
+                                      current,
+                                      3,
+                                  )
+                                : "—"
                         }
-                        unit="A"
-                        hint="Load current"
+                        unit={hasAnyCurrentReading ? "A" : ""}
+                        hint={currentNoResponse ? "Check the sensor hardware" : "Load current"}
+                        noResponse={currentNoResponse}
                     />
 
                     <MeasurementCard
@@ -1997,14 +2188,17 @@ export default function LiveDashboard({
                         }
                         label="Power"
                         value={
-                            formatNumber(
-                                power,
-                                1,
-                            )
+                            hasAnyPowerReading
+                                ? formatNumber(
+                                      power,
+                                      1,
+                                  )
+                                : "—"
                         }
-                        unit="W"
-                        hint="Active power"
+                        unit={hasAnyPowerReading ? "W" : ""}
+                        hint={powerNoResponse ? "Check the sensor hardware" : "Active power"}
                         emphasized
+                        noResponse={powerNoResponse}
                     />
 
                     <MeasurementCard
@@ -2013,13 +2207,16 @@ export default function LiveDashboard({
                         }
                         label="Temperature"
                         value={
-                            formatNumber(
-                                temperature,
-                                1,
-                            )
+                            hasAnyTemperatureReading
+                                ? formatNumber(
+                                      temperature,
+                                      1,
+                                  )
+                                : "—"
                         }
-                        unit="°C"
-                        hint="Device temperature"
+                        unit={hasAnyTemperatureReading ? "°C" : ""}
+                        hint={tempNoResponse ? "Check the sensor hardware" : "Device temperature"}
+                        noResponse={tempNoResponse}
                     />
 
                     <MeasurementCard
@@ -2057,15 +2254,18 @@ export default function LiveDashboard({
                         ? Number(selectedDevice.rated_current)
                         : null
                 }
-                liveVoltage={voltage}
-                liveCurrent={current}
-                livePower={power}
-                liveTemp={temperature}
+                liveVoltage={hasAnyVoltageReading ? voltage : null}
+                liveCurrent={hasAnyCurrentReading ? current : null}
+                livePower={hasAnyPowerReading ? power : null}
+                liveTemp={hasAnyTemperatureReading ? temperature : null}
+                nowMs={nowMs}
+                mountedAtMs={mountedAtMs}
                 liveRelayOn={selectedDevice.relay_on}
                 liveSafetyState={displaySafetyState}
                 onHardwareStateChanged={handleHardwareStateChanged}
                 onSensorCheckSnapshot={handleSensorCheckSnapshot}
                 onLiveDataSync={handleOperationsLiveSync}
+                sseEvent={latestSseEvent}
             />
 
             {/* ==================================================
@@ -2393,9 +2593,9 @@ export default function LiveDashboard({
 
                         [
                             "Last telemetry",
-                            latestTelemetry
+                            displayedLastTelemetry
                                 ? formatLastSeen(
-                                    latestTelemetry.ts,
+                                    displayedLastTelemetry,
                                 )
                                 : "Never",
                         ],
@@ -2415,8 +2615,10 @@ export default function LiveDashboard({
 
                         [
                             "Trip reason",
-                            selectedDevice.trip_reason ||
-                            "None",
+                            isSelectedTripped
+                                ? selectedDevice.trip_reason ||
+                                  "Automatic protection trip triggered (relay disconnected)."
+                                : "None",
                         ],
 
                         [
@@ -2580,6 +2782,7 @@ function MeasurementCard({
     unit,
     hint,
     emphasized = false,
+    noResponse = false,
 }: {
     icon:
     ReactNode;
@@ -2598,28 +2801,69 @@ function MeasurementCard({
 
     emphasized?:
     boolean;
+
+    noResponse?:
+    boolean;
 }) {
+    const [infoOpen, setInfoOpen] = useState(false);
+
     return (
         <div
-            className={`rounded-[14px] border p-5 ${emphasized
-                ? "border-[#A7E4CF] bg-[#FBFFFD]"
-                : "border-[#D9E1DE] bg-white"
+            className={`relative rounded-[14px] border p-5 ${noResponse
+                ? "border-[#FCA5A5] bg-[#FFF6F6]"
+                : emphasized
+                    ? "border-[#A7E4CF] bg-[#FBFFFD]"
+                    : "border-[#D9E1DE] bg-white"
                 }`}
         >
 
-            <div className="flex items-center justify-between">
+            <div className="flex items-center justify-between gap-2">
 
-                <div className="flex size-9 items-center justify-center rounded-[9px] bg-[#ECFDF7] text-[#007A58]">
+                <div
+                    className={`flex size-9 items-center justify-center rounded-[9px] ${noResponse
+                        ? "bg-[#FEE2E2] text-[#DC2626]"
+                        : "bg-[#ECFDF7] text-[#007A58]"
+                        }`}
+                >
                     {
                         icon
                     }
                 </div>
 
-                <span className="text-[10px] font-medium text-[#9AA5A0]">
-                    {
-                        hint
-                    }
-                </span>
+                {noResponse ? (
+                    <div className="flex items-center gap-1">
+                        <span className="rounded-full bg-[#FEE2E2] px-2 py-0.5 text-[9px] font-bold uppercase tracking-[0.05em] text-[#B91C1C]">
+                            No response
+                        </span>
+                        <div className="group/info relative">
+                            <button
+                                type="button"
+                                onClick={() => setInfoOpen((prev) => !prev)}
+                                onBlur={() => setInfoOpen(false)}
+                                aria-label="Check the sensor hardware"
+                                title="Check the sensor hardware — no valid reading or DB update within 30s."
+                                className="flex size-5 items-center justify-center rounded-full border border-[#FCA5A5] bg-[#FEE2E2] text-[#B91C1C] transition hover:bg-[#FECACA]"
+                            >
+                                <Info className="size-3" />
+                            </button>
+                            <div
+                                className={`pointer-events-none absolute right-0 top-6 z-20 w-48 rounded-[8px] border border-[#FCA5A5] bg-[#FFFBFB] px-2.5 py-2 text-[10px] font-medium leading-4 text-[#991B1B] shadow-md transition ${
+                                    infoOpen
+                                        ? "opacity-100"
+                                        : "opacity-0 group-hover/info:opacity-100 group-focus-within/info:opacity-100"
+                                }`}
+                            >
+                                Check the sensor hardware — no reading or DB update in 30s.
+                            </div>
+                        </div>
+                    </div>
+                ) : (
+                    <span className="text-[10px] font-medium text-[#9AA5A0]">
+                        {
+                            hint
+                        }
+                    </span>
+                )}
 
             </div>
 
@@ -2644,6 +2888,12 @@ function MeasurementCard({
                 </span>
 
             </div>
+
+            {noResponse ? (
+                <p className="mt-1 text-[10px] font-medium text-[#B91C1C]">
+                    Check the sensor hardware
+                </p>
+            ) : null}
 
         </div>
     );

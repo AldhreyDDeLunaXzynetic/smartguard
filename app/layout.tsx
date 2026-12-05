@@ -1,6 +1,7 @@
 import type {
   Metadata,
 } from "next";
+import Script from "next/script";
 
 import "./globals.css";
 
@@ -58,16 +59,15 @@ export default function RootLayout({
       data-smartguard-theme="light"
       suppressHydrationWarning
     >
-      <head>
-        <script
+      <body>
+        <Script
+          id="smartguard-theme-bootstrap"
+          strategy="beforeInteractive"
           dangerouslySetInnerHTML={{
             __html:
               THEME_BOOTSTRAP_SCRIPT,
           }}
         />
-      </head>
-
-      <body>
         <ServiceWorkerRegister />
         <BasicAppShell>
           {children}

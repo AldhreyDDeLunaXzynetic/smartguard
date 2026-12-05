@@ -1,8 +1,9 @@
 import { randomUUID } from "node:crypto";
 import { NextResponse } from "next/server";
 
-import { removeCommandFromBus } from "@/lib/command-bus";
+import { enqueueCommandInBus, removeCommandFromBus } from "@/lib/command-bus";
 import { authenticateDeviceRequest, patchCachedDevice } from "@/lib/device-auth";
+import { publishLiveDevicePatch } from "@/lib/live-telemetry-store";
 import {
     cacheDeviceAuthSnapshot,
     closeOpenSleepLogOffline,
@@ -162,10 +163,76 @@ export async function POST(request: Request, context: RouteContext) {
                 ? body.message.trim().slice(0, 500)
                 : null;
 
-        const sensorSnapshot =
-            body.sensorSnapshot && typeof body.sensorSnapshot === "object"
-                ? body.sensorSnapshot
-                : null;
+        let sensorSnapshot: Record<string, unknown> | null = null;
+        if (body.sensorSnapshot && typeof body.sensorSnapshot === "object") {
+            const rawSnap = { ...(body.sensorSnapshot as Record<string, unknown>) };
+            const snapVoltage =
+                typeof rawSnap.voltage_v === "number" && Number.isFinite(rawSnap.voltage_v)
+                    ? rawSnap.voltage_v
+                    : null;
+            if (snapVoltage !== null && snapVoltage < 0) {
+                rawSnap.voltage_v = null;
+                rawSnap.voltage_connected = false;
+            } else if (snapVoltage !== null) {
+                if (body.relayOn === false && snapVoltage < 150) {
+                    rawSnap.voltage_v = 0;
+                }
+                rawSnap.voltage_connected = true;
+            }
+            const effectiveSnapV =
+                typeof rawSnap.voltage_v === "number" ? rawSnap.voltage_v : snapVoltage;
+            const snapCurrent =
+                typeof rawSnap.current_a === "number" && Number.isFinite(rawSnap.current_a)
+                    ? rawSnap.current_a
+                    : null;
+            if (snapCurrent !== null && snapCurrent < 0) {
+                rawSnap.current_a = null;
+                rawSnap.current_connected = false;
+            } else if (snapCurrent !== null) {
+                if (
+                    body.relayOn === false ||
+                    (effectiveSnapV !== null && effectiveSnapV >= 0 && effectiveSnapV < 35) ||
+                    ((effectiveSnapV === null || effectiveSnapV < 0) && snapCurrent < 0.25)
+                ) {
+                    rawSnap.current_a = 0;
+                }
+                rawSnap.current_connected = true;
+            }
+            const snapPower =
+                typeof rawSnap.power_w === "number" && Number.isFinite(rawSnap.power_w)
+                    ? rawSnap.power_w
+                    : null;
+            if (
+                (snapPower !== null && snapPower < 0) ||
+                rawSnap.voltage_connected === false ||
+                rawSnap.current_connected === false
+            ) {
+                rawSnap.power_w = null;
+                rawSnap.power_connected = false;
+            } else if (snapPower !== null) {
+                if (
+                    body.relayOn === false ||
+                    (effectiveSnapV !== null &&
+                        effectiveSnapV >= 0 &&
+                        effectiveSnapV < 35 &&
+                        rawSnap.current_a === 0)
+                ) {
+                    rawSnap.power_w = 0;
+                }
+                rawSnap.power_connected = true;
+            }
+            const snapTemp =
+                typeof rawSnap.temp_c === "number" && Number.isFinite(rawSnap.temp_c)
+                    ? rawSnap.temp_c
+                    : null;
+            if (snapTemp !== null && snapTemp <= -55) {
+                rawSnap.temp_c = null;
+                rawSnap.temp_connected = false;
+            } else if (snapTemp !== null) {
+                rawSnap.temp_connected = true;
+            }
+            sensorSnapshot = rawSnap;
+        }
 
         const now = new Date().toISOString();
 
@@ -180,6 +247,12 @@ export async function POST(request: Request, context: RouteContext) {
         const sleepStateChanged =
             typeof resolvedIsSleeping === "boolean" &&
             resolvedIsSleeping !== Boolean(device.is_sleeping);
+
+        const clearTripReasonOnAck =
+            status === "ACKNOWLEDGED" &&
+            body.tripReason === undefined &&
+            safetyState !== "TRIPPED" &&
+            safetyState !== "FAULT";
 
         // Update local snapshot asynchronously (don't block ESP-01 HTTP ACK reply)
         void cacheDeviceAuthSnapshot({
@@ -202,7 +275,7 @@ export async function POST(request: Request, context: RouteContext) {
             sleep_state_changed_at: sleepStateChanged ? now : undefined,
             log_interval_s: logIntervalS,
             safety_state: safetyState,
-            trip_reason: tripReason,
+            trip_reason: clearTripReasonOnAck ? null : tripReason,
             last_seen: now,
         }).catch(() => undefined);
 
@@ -265,6 +338,9 @@ export async function POST(request: Request, context: RouteContext) {
         if (body.tripReason !== undefined) {
             extendedDevicePatch.trip_reason = tripReason;
             legacyDevicePatch.trip_reason = tripReason;
+        } else if (clearTripReasonOnAck) {
+            extendedDevicePatch.trip_reason = null;
+            legacyDevicePatch.trip_reason = null;
         }
         if (typeof body.buzzerOn === "boolean") {
             extendedDevicePatch.buzzer_on = body.buzzerOn;
@@ -311,7 +387,7 @@ export async function POST(request: Request, context: RouteContext) {
                 .eq("id", commandId)
                 .eq("device_id", device.id)
                 .eq("status", "PENDING")
-                .select("id, device_id, command, value, status, executed_at")
+                .select("id, device_id, user_id, requested_by, command, value, status, executed_at")
                 .maybeSingle(),
             admin
                 .from("devices")
@@ -322,6 +398,8 @@ export async function POST(request: Request, context: RouteContext) {
         let updatedCmd = cmdUpdRes.data as {
             id: string;
             device_id: string;
+            user_id?: string | null;
+            requested_by?: string | null;
             command: string;
             value?: string | null;
             status: string;
@@ -340,7 +418,7 @@ export async function POST(request: Request, context: RouteContext) {
                 .eq("id", commandId)
                 .eq("device_id", device.id)
                 .eq("status", "PENDING")
-                .select("id, device_id, command, status, executed_at")
+                .select("id, device_id, user_id, requested_by, command, status, executed_at")
                 .maybeSingle();
 
             if (fallbackErr) {
@@ -444,8 +522,39 @@ export async function POST(request: Request, context: RouteContext) {
                 ? { log_interval_s: resolvedLogIntervalS }
                 : {}),
             ...(safetyState ? { safety_state: safetyState } : {}),
-            ...(tripReason !== undefined ? { trip_reason: tripReason } : {}),
+            ...(body.tripReason !== undefined
+                ? { trip_reason: tripReason }
+                : clearTripReasonOnAck
+                  ? { trip_reason: null }
+                  : {}),
             last_seen: now,
+        });
+
+        publishLiveDevicePatch(device.id, {
+            ...(typeof body.relayOn === "boolean" ? { relay_on: body.relayOn } : {}),
+            ...(typeof body.buzzerOn === "boolean" ? { buzzer_on: body.buzzerOn } : {}),
+            ...(ledState ? { led_state: ledState } : {}),
+            ...(ledBrightness !== undefined ? { led_brightness: ledBrightness } : {}),
+            ...(typeof body.sensorsPowered === "boolean"
+                ? { sensors_powered: body.sensorsPowered }
+                : {}),
+            ...(operatingMode ? { operating_mode: operatingMode } : {}),
+            ...(modeChanged ? { mode_changed_at: now } : {}),
+            ...(typeof resolvedIsSleeping === "boolean"
+                ? { is_sleeping: resolvedIsSleeping }
+                : {}),
+            ...(sleepStateChanged ? { sleep_state_changed_at: now } : {}),
+            ...(resolvedLogIntervalS !== undefined
+                ? { log_interval_s: resolvedLogIntervalS }
+                : {}),
+            ...(safetyState ? { safety_state: safetyState } : {}),
+            ...(body.tripReason !== undefined
+                ? { trip_reason: tripReason }
+                : clearTripReasonOnAck
+                  ? { trip_reason: null }
+                  : {}),
+            last_seen: now,
+            updated_at: now,
         });
 
         // Update sleep_logs and sync offline DB asynchronously so ESP-01 receives
@@ -596,6 +705,52 @@ export async function POST(request: Request, context: RouteContext) {
                         "WEB_INTERRUPT",
                         false,
                     );
+                }
+            } else if (
+                status === "ACKNOWLEDGED" &&
+                cmdName === "RESET_TRIP" &&
+                body.relayOn === false
+            ) {
+                // Backward-compatible auto-ON if controller firmware has not been re-flashed yet
+                try {
+                    const { data: pendingTurnOn } = await admin
+                        .from("commands")
+                        .select("id")
+                        .eq("device_id", device.id)
+                        .eq("command", "TURN_ON")
+                        .eq("status", "PENDING")
+                        .limit(1);
+
+                    if (!Array.isArray(pendingTurnOn) || pendingTurnOn.length === 0) {
+                        const actorId =
+                            updatedCmd.requested_by ?? updatedCmd.user_id ?? null;
+                        if (actorId) {
+                            const { data: createdOn } = await admin
+                                .from("commands")
+                                .insert({
+                                    user_id: actorId,
+                                    requested_by: actorId,
+                                    device_id: device.id,
+                                    command: "TURN_ON",
+                                    value: null,
+                                    status: "PENDING",
+                                    rejection_reason: null,
+                                    executed_at: null,
+                                })
+                                .select("id")
+                                .single();
+
+                            if (createdOn?.id) {
+                                enqueueCommandInBus(device.id, {
+                                    id: String(createdOn.id),
+                                    type: "TURN_ON",
+                                    value: null,
+                                });
+                            }
+                        }
+                    }
+                } catch {
+                    // Non-fatal; user can still tap Relay ON manually
                 }
             }
 

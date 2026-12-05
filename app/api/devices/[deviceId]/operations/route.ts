@@ -7,6 +7,7 @@ import {
     isSimulatedOfflineEnabled,
     syncOfflineDatabaseToSupabase,
 } from "@/lib/offline-db";
+import { getLiveDeviceSnapshot } from "@/lib/live-telemetry-store";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { createClient } from "@/lib/supabase/server";
 
@@ -199,13 +200,23 @@ export async function GET(request: Request, context: RouteContext) {
                 .slice(0, filterScheduled ? 30 : 60);
         };
 
+        const liveSnap = getLiveDeviceSnapshot(deviceId);
+        const liveRows = (liveSnap?.telemetryRows ?? []) as unknown as Array<
+            Record<string, unknown>
+        >;
+        const liveSchedRows = liveRows.filter(
+            (r) =>
+                Boolean(r.is_scheduled_log) ||
+                String(r.operating_mode ?? "").toUpperCase() === "SLEEP",
+        );
+
         const mergedLogs: Array<Record<string, unknown>> | undefined = lite
             ? undefined
-            : mergeTelemetryLists([...onlineLogs, ...onlineScheduledLogs], false);
+            : mergeTelemetryLists([...liveRows, ...onlineLogs, ...onlineScheduledLogs], false);
 
         const mergedScheduledLogs: Array<Record<string, unknown>> | undefined = lite
             ? undefined
-            : mergeTelemetryLists(onlineScheduledLogs, true);
+            : mergeTelemetryLists([...liveSchedRows, ...onlineScheduledLogs], true);
 
         // Merge online + unsynced local offline sleep logs
         const mergedSleepLogs: Array<Record<string, unknown>> | undefined = lite
@@ -238,48 +249,81 @@ export async function GET(request: Request, context: RouteContext) {
               })();
 
         const snap = offlineBundle.snapshot;
+        const dbLastSeenMs = Date.parse(String(onlineDevice?.last_seen ?? snap?.last_seen ?? 0));
+        const liveLastSeenMs = Date.parse(String(liveSnap?.deviceState?.last_seen ?? 0));
+        const liveIsNewer =
+            Boolean(liveSnap?.deviceState) &&
+            (!Number.isFinite(dbLastSeenMs) ||
+                (Number.isFinite(liveLastSeenMs) && liveLastSeenMs >= dbLastSeenMs) ||
+                (liveSnap?.updatedAtMs ?? 0) > dbLastSeenMs);
+        const liveDev = liveIsNewer ? liveSnap?.deviceState : null;
+
         const deviceState = {
             operating_mode:
+                (liveDev?.operating_mode as string) ??
                 (onlineDevice?.operating_mode as string) ??
                 snap?.operating_mode ??
                 "AUTO",
             mode_changed_at:
+                (liveDev?.mode_changed_at as string) ??
                 (onlineDevice?.mode_changed_at as string) ??
                 snap?.mode_changed_at ??
                 null,
             is_sleeping: Boolean(
-                onlineDevice?.is_sleeping ?? snap?.is_sleeping ?? false,
+                liveDev?.is_sleeping ??
+                    onlineDevice?.is_sleeping ??
+                    snap?.is_sleeping ??
+                    false,
             ),
             sleep_state_changed_at:
+                (liveDev?.sleep_state_changed_at as string) ??
                 (onlineDevice?.sleep_state_changed_at as string) ??
                 snap?.sleep_state_changed_at ??
                 null,
-            relay_on: Boolean(onlineDevice?.relay_on ?? snap?.relay_on ?? false),
-            buzzer_on: Boolean(onlineDevice?.buzzer_on ?? snap?.buzzer_on ?? false),
+            relay_on: Boolean(
+                liveDev?.relay_on ?? onlineDevice?.relay_on ?? snap?.relay_on ?? false,
+            ),
+            buzzer_on: Boolean(
+                liveDev?.buzzer_on ?? onlineDevice?.buzzer_on ?? snap?.buzzer_on ?? false,
+            ),
             led_state:
+                (liveDev?.led_state as string) ??
                 (onlineDevice?.led_state as string) ??
                 snap?.led_state ??
-                (onlineDevice?.safety_state === "TRIPPED" ? "RED" : "GREEN"),
+                ((liveDev?.safety_state ?? onlineDevice?.safety_state) === "TRIPPED"
+                    ? "RED"
+                    : "GREEN"),
             led_brightness: Number(
-                onlineDevice?.led_brightness ?? snap?.led_brightness ?? 100,
+                liveDev?.led_brightness ??
+                    onlineDevice?.led_brightness ??
+                    snap?.led_brightness ??
+                    100,
             ),
             sensors_powered: Boolean(
-                onlineDevice?.sensors_powered ??
+                liveDev?.sensors_powered ??
+                    onlineDevice?.sensors_powered ??
                     snap?.sensors_powered ??
-                    !(onlineDevice?.is_sleeping ?? false),
+                    !(liveDev?.is_sleeping ?? onlineDevice?.is_sleeping ?? false),
             ),
             log_interval_s: Number(
-                onlineDevice?.log_interval_s ?? snap?.log_interval_s ?? 180,
+                liveDev?.log_interval_s ??
+                    onlineDevice?.log_interval_s ??
+                    snap?.log_interval_s ??
+                    180,
             ),
             safety_state:
+                (liveDev?.safety_state as string) ??
                 (onlineDevice?.safety_state as string) ??
                 snap?.safety_state ??
                 "OFFLINE",
             trip_reason:
-                (onlineDevice?.trip_reason as string | null) ??
-                snap?.trip_reason ??
-                null,
+                liveDev && liveDev.trip_reason !== undefined
+                    ? liveDev.trip_reason
+                    : ((onlineDevice?.trip_reason as string | null) ??
+                      snap?.trip_reason ??
+                      null),
             last_seen:
+                (liveDev?.last_seen as string | null) ??
                 (onlineDevice?.last_seen as string | null) ??
                 snap?.last_seen ??
                 null,

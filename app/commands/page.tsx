@@ -35,11 +35,47 @@ export default async function CommandsPage() {
      * =========================================================
      */
 
-    const {
+    let {
         data: assignmentData,
         error: assignmentError,
     } =
         await supabase
+            .from("user_devices")
+            .select(
+                `
+                access_role,
+                devices (
+                    id,
+                    device_code,
+                    name,
+                    location,
+                    remote_on_allowed,
+                    relay_on,
+                    safety_state,
+                    trip_reason,
+                    operating_mode,
+                    is_sleeping,
+                    buzzer_on,
+                    led_state,
+                    led_brightness,
+                    log_interval_s,
+                    last_seen,
+                    firmware_version,
+                    created_at
+                )
+                `,
+            )
+            .eq(
+                "user_id",
+                user.id,
+            );
+
+    if (
+        assignmentError &&
+        (assignmentError.code === "42703" ||
+            String(assignmentError.message).includes("column"))
+    ) {
+        const legacyRes = await supabase
             .from("user_devices")
             .select(
                 `
@@ -59,10 +95,10 @@ export default async function CommandsPage() {
                 )
                 `,
             )
-            .eq(
-                "user_id",
-                user.id,
-            );
+            .eq("user_id", user.id);
+        assignmentData = legacyRes.data as typeof assignmentData;
+        assignmentError = legacyRes.error;
+    }
 
     if (assignmentError) {
         return (

@@ -56,6 +56,7 @@ const ALLOWED_COMMANDS: SmartGuardCommand[] = [
 ];
 
 const ONLINE_THRESHOLD_MS = 30_000;
+const SLEEP_ONLINE_THRESHOLD_MS = 240_000;
 const RATE_LIMIT_WINDOW_MS = 60_000;
 const RATE_LIMIT_MAX = 25;
 
@@ -296,11 +297,10 @@ export async function POST(request: Request) {
             .trim()
             .toUpperCase();
         const isSleeping = Boolean(device.is_sleeping) || operatingMode === "SLEEP";
-        const currentLed = (device.led_state ?? "GREEN")
-            .toString()
-            .trim()
-            .toUpperCase();
-        const online = isFresh(device.last_seen);
+        const online = isFresh(
+            device.last_seen,
+            isSleeping ? SLEEP_ONLINE_THRESHOLD_MS : ONLINE_THRESHOLD_MS,
+        );
 
         /* 7B. STATE-AWARE REDUNDANT COMMAND GUARDS (synchronized with hardware state) */
         if (command === "TURN_ON" && device.relay_on) {
@@ -343,27 +343,14 @@ export async function POST(request: Request) {
                 { status: 409 },
             );
         }
-        if (command === "TEST_BUZZER_ON" && Boolean(device.buzzer_on)) {
+        if (
+            isSleeping &&
+            (command.startsWith("TEST_LED_") || command.startsWith("TEST_BUZZER_"))
+        ) {
             return NextResponse.json(
-                { error: "Buzzer is already ON." },
-                { status: 409 },
-            );
-        }
-        if (command === "TEST_BUZZER_OFF" && !Boolean(device.buzzer_on)) {
-            return NextResponse.json(
-                { error: "Buzzer is already OFF." },
-                { status: 409 },
-            );
-        }
-        const ledCmdTarget: Partial<Record<SmartGuardCommand, string>> = {
-            TEST_LED_RED: "RED",
-            TEST_LED_YELLOW: "YELLOW",
-            TEST_LED_GREEN: "GREEN",
-            TEST_LED_OFF: "OFF",
-        };
-        if (ledCmdTarget[command] && currentLed === ledCmdTarget[command]) {
-            return NextResponse.json(
-                { error: `Status LED is already ${currentLed}.` },
+                {
+                    error: "Wake the controller from SLEEP mode before testing LED or Buzzer actuators.",
+                },
                 { status: 409 },
             );
         }
@@ -661,11 +648,11 @@ export async function DELETE(request: Request) {
     }
 }
 
-function isFresh(value: string | null) {
+function isFresh(value: string | null, thresholdMs = ONLINE_THRESHOLD_MS) {
     if (!value) return false;
     const timestamp = new Date(value).getTime();
     if (!Number.isFinite(timestamp)) return false;
-    return Date.now() - timestamp <= ONLINE_THRESHOLD_MS;
+    return Date.now() - timestamp <= thresholdMs;
 }
 
 function consumeRateLimit(key: string) {

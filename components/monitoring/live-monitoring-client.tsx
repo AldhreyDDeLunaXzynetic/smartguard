@@ -17,6 +17,7 @@ import {
     Clock3,
     Cpu,
     Gauge,
+    Info,
     Moon,
     PlugZap,
     RefreshCw,
@@ -44,6 +45,13 @@ import {
 import {
     createClient,
 } from "@/lib/supabase/client";
+import {
+    evaluateDeviceSensorHealth,
+    normalizeCurrentReading,
+    normalizePowerReading,
+    normalizeTempReading,
+    normalizeVoltageReading,
+} from "@/lib/sensor-health";
 
 export type MonitoringDevice = {
     id: string;
@@ -118,6 +126,9 @@ export type MonitoringTelemetry = {
     boolean | null;
 
     sync_source?:
+    string | null;
+
+    client_record_id?:
     string | null;
 
     safety_state?:
@@ -397,12 +408,18 @@ export default function LiveMonitoringClient({
     ] =
         useState(0);
 
+    const [
+        mountedAtMs,
+        setMountedAtMs,
+    ] =
+        useState(0);
+
     useEffect(() => {
         const updateNow =
             () => {
-                setNow(
-                    Date.now(),
-                );
+                const current = Date.now();
+                setNow(current);
+                setMountedAtMs((prev) => (prev === 0 ? current : prev));
             };
 
         const initialTimer =
@@ -982,7 +999,11 @@ export default function LiveMonitoringClient({
                                 device.id === selectedDeviceId
                                     ? {
                                         ...device,
-                                        last_seen: row.ts ?? device.last_seen,
+                                        last_seen:
+                                            String(row.operating_mode ?? device.operating_mode ?? "").toUpperCase() !== "SLEEP" ||
+                                            isThreeMinRecord(row)
+                                                ? (row.ts ?? device.last_seen)
+                                                : device.last_seen,
                                         relay_on:
                                             typeof row.relay_on === "boolean"
                                                 ? row.relay_on
@@ -1084,6 +1105,64 @@ export default function LiveMonitoringClient({
         supabase,
         realtimeRetryCount,
     ]);
+
+    useEffect(() => {
+        if (!selectedDeviceId || typeof EventSource === "undefined") {
+            return;
+        }
+
+        const es = new EventSource(`/api/devices/${selectedDeviceId}/stream`);
+
+        es.onmessage = (event) => {
+            if (!event.data || event.data.startsWith(":")) return;
+            try {
+                const parsed = JSON.parse(event.data) as {
+                    deviceId?: string;
+                    telemetryRows?: MonitoringTelemetry[];
+                    deviceState?: Partial<MonitoringDevice> | null;
+                };
+                if (!parsed.deviceId || parsed.deviceId !== selectedDeviceId) {
+                    return;
+                }
+                const rows = Array.isArray(parsed.telemetryRows) ? parsed.telemetryRows : [];
+                if (rows.length > 0) {
+                    setTelemetry((current) => mergeTelemetryDesc(current, rows, 60));
+                    const sched = rows.filter(isThreeMinRecord);
+                    if (sched.length > 0) {
+                        setScheduledTelemetry((current) =>
+                            mergeTelemetryDesc(current, sched, 25),
+                        );
+                    }
+                }
+                if (parsed.deviceState) {
+                    const ds = parsed.deviceState;
+                    setDevices((current) =>
+                        current.map((device) =>
+                            device.id === selectedDeviceId
+                                ? {
+                                      ...device,
+                                      ...(ds.relay_on !== undefined ? { relay_on: ds.relay_on } : {}),
+                                      ...(ds.operating_mode ? { operating_mode: ds.operating_mode } : {}),
+                                      ...(ds.is_sleeping !== undefined ? { is_sleeping: ds.is_sleeping } : {}),
+                                      ...(ds.led_state ? { led_state: ds.led_state } : {}),
+                                      ...(ds.safety_state ? { safety_state: ds.safety_state } : {}),
+                                      ...(ds.trip_reason !== undefined ? { trip_reason: ds.trip_reason } : {}),
+                                      ...(ds.last_seen ? { last_seen: ds.last_seen } : {}),
+                                  }
+                                : device,
+                        ),
+                    );
+                }
+                setRealtimeConnected(true);
+            } catch {
+                // Ignore malformed events
+            }
+        };
+
+        return () => {
+            es.close();
+        };
+    }, [selectedDeviceId]);
 
     useEffect(() => {
         if (realtimeConnected) {
@@ -1323,54 +1402,6 @@ export default function LiveMonitoringClient({
         visibleScheduledLogs[0] ??
         null;
 
-    const voltage =
-        readNumber(
-            latest,
-            [
-                "voltage_v",
-                "voltage",
-            ],
-        );
-
-    const current =
-        readNumber(
-            latest,
-            [
-                "current_a",
-                "current",
-            ],
-        );
-
-    const power =
-        readNumber(
-            latest,
-            [
-                "power_w",
-                "power",
-            ],
-        );
-
-    const temperature =
-        readNumber(
-            latest,
-            [
-                "temperature_c",
-                "temp_c",
-                "temperature",
-            ],
-        );
-
-    const energyWh =
-        getEnergyWh(
-            latest,
-        );
-
-    const lastTimestamp =
-        getNewerIsoTimestamp(
-            latest?.ts ?? null,
-            selectedDevice.last_seen ?? null,
-        );
-
     const rawOperatingMode =
         String(
             selectedDevice.operating_mode ??
@@ -1381,6 +1412,40 @@ export default function LiveMonitoringClient({
     const isSleeping =
         rawOperatingMode === "SLEEP" ||
         Boolean(selectedDevice.is_sleeping);
+
+    const sensorHealth = evaluateDeviceSensorHealth({
+        rows: deviceTelemetry.length > 0 ? deviceTelemetry : visibleScheduledLogs,
+        nowMs: now,
+        mountedAtMs,
+        isSleeping,
+        relayOn: selectedDevice.relay_on,
+    });
+
+    const voltage = sensorHealth.voltage.value;
+    const voltageNoResponse = sensorHealth.voltage.noResponse;
+
+    const current = sensorHealth.current.value;
+    const currentNoResponse = sensorHealth.current.noResponse;
+
+    const power = sensorHealth.power.value;
+    const powerNoResponse = sensorHealth.power.noResponse;
+
+    const temperature = sensorHealth.temperature.value;
+    const tempNoResponse = sensorHealth.temperature.noResponse;
+
+    const energyWh =
+        getEnergyWh(
+            latest,
+        );
+
+    const lastTimestamp = isSleeping
+        ? (visibleScheduledLogs[0]?.ts ??
+            selectedDevice.last_seen ??
+            null)
+        : getNewerIsoTimestamp(
+            latest?.ts ?? null,
+            selectedDevice.last_seen ?? null,
+        );
 
     const operatingMode: "AUTO" | "MAINTENANCE" | "SLEEP" =
         isSleeping
@@ -1449,27 +1514,23 @@ export default function LiveMonitoringClient({
                         ),
 
                     voltage:
-                        readNumber(
+                        normalizeVoltageReading(
                             row,
-                            COMPARE_METRICS.voltage.keys,
                         ),
 
                     current:
-                        readNumber(
+                        normalizeCurrentReading(
                             row,
-                            COMPARE_METRICS.current.keys,
                         ),
 
                     power:
-                        readNumber(
+                        normalizePowerReading(
                             row,
-                            COMPARE_METRICS.power.keys,
                         ),
 
                     temperature:
-                        readNumber(
+                        normalizeTempReading(
                             row,
-                            COMPARE_METRICS.temperature.keys,
                         ),
 
                     mode:
@@ -1815,10 +1876,24 @@ export default function LiveMonitoringClient({
                         <Bolt className="size-5" />
                     }
                     label="Voltage"
-                    value={`${formatNumber(
-                        voltage,
-                        1,
-                    )} V`}
+                    value={
+                        voltage !== null
+                            ? `${formatNumber(
+                                voltage,
+                                1,
+                            )} V`
+                            : "— V"
+                    }
+                    statusBadge={
+                        voltageNoResponse
+                            ? "No response"
+                            : undefined
+                    }
+                    tone={
+                        voltageNoResponse
+                            ? "danger"
+                            : "default"
+                    }
                     active={compareMetric === "voltage"}
                     onClick={() => setCompareMetric("voltage")}
                 />
@@ -1828,10 +1903,24 @@ export default function LiveMonitoringClient({
                         <Gauge className="size-5" />
                     }
                     label="Current"
-                    value={`${formatNumber(
-                        current,
-                        3,
-                    )} A`}
+                    value={
+                        current !== null
+                            ? `${formatNumber(
+                                current,
+                                3,
+                            )} A`
+                            : "— A"
+                    }
+                    statusBadge={
+                        currentNoResponse
+                            ? "No response"
+                            : undefined
+                    }
+                    tone={
+                        currentNoResponse
+                            ? "danger"
+                            : "default"
+                    }
                     active={compareMetric === "current"}
                     onClick={() => setCompareMetric("current")}
                 />
@@ -1841,10 +1930,24 @@ export default function LiveMonitoringClient({
                         <Zap className="size-5" />
                     }
                     label="Power"
-                    value={`${formatNumber(
-                        power,
-                        1,
-                    )} W`}
+                    value={
+                        power !== null
+                            ? `${formatNumber(
+                                power,
+                                1,
+                            )} W`
+                            : "— W"
+                    }
+                    statusBadge={
+                        powerNoResponse
+                            ? "No response"
+                            : undefined
+                    }
+                    tone={
+                        powerNoResponse
+                            ? "danger"
+                            : "default"
+                    }
                     active={compareMetric === "power"}
                     onClick={() => setCompareMetric("power")}
                 />
@@ -1854,10 +1957,24 @@ export default function LiveMonitoringClient({
                         <Thermometer className="size-5" />
                     }
                     label="Temperature"
-                    value={`${formatNumber(
-                        temperature,
-                        1,
-                    )} °C`}
+                    value={
+                        temperature !== null
+                            ? `${formatNumber(
+                                temperature,
+                                1,
+                            )} °C`
+                            : "— °C"
+                    }
+                    statusBadge={
+                        tempNoResponse
+                            ? "No response"
+                            : undefined
+                    }
+                    tone={
+                        tempNoResponse
+                            ? "danger"
+                            : "default"
+                    }
                     active={compareMetric === "temperature"}
                     onClick={() => setCompareMetric("temperature")}
                 />
@@ -2056,6 +2173,15 @@ export default function LiveMonitoringClient({
 
                                     <Tooltip
                                         formatter={(value, _name, item) => {
+                                            if (
+                                                value === null ||
+                                                value === undefined
+                                            ) {
+                                                return [
+                                                    "No response",
+                                                    compareMetricConfig.label,
+                                                ];
+                                            }
                                             const modeTag =
                                                 item?.payload &&
                                                 typeof item.payload.mode === "string"
@@ -2079,6 +2205,7 @@ export default function LiveMonitoringClient({
                                         strokeWidth={
                                             2
                                         }
+                                        connectNulls
                                         isAnimationActive={
                                             false
                                         }
@@ -2258,14 +2385,10 @@ export default function LiveMonitoringClient({
                                     const rowMode = String(
                                         row.operating_mode ?? "AUTO",
                                     ).toUpperCase();
-                                    const rowVoltage = readNumber(row, ["voltage_v", "voltage"]);
-                                    const rowCurrent = readNumber(row, ["current_a", "current"]);
-                                    const rowPower = readNumber(row, ["power_w", "power"]);
-                                    const rowTemp = readNumber(row, [
-                                        "temperature_c",
-                                        "temp_c",
-                                        "temperature",
-                                    ]);
+                                    const rowVoltage = normalizeVoltageReading(row);
+                                    const rowCurrent = normalizeCurrentReading(row);
+                                    const rowPower = normalizePowerReading(row);
+                                    const rowTemp = normalizeTempReading(row);
                                     return (
                                         <tr
                                             key={String(row.id ?? `${row.ts}-${idx}`)}
@@ -2287,16 +2410,40 @@ export default function LiveMonitoringClient({
                                                 </span>
                                             </td>
                                             <td className="py-2.5 pr-3 tabular-nums">
-                                                {formatNumber(rowVoltage, 1)} V
+                                                {rowVoltage !== null ? (
+                                                    `${formatNumber(rowVoltage, 1)} V`
+                                                ) : (
+                                                    <span className="font-semibold text-[#DC2626]">
+                                                        No response
+                                                    </span>
+                                                )}
                                             </td>
                                             <td className="py-2.5 pr-3 tabular-nums">
-                                                {formatNumber(rowCurrent, 3)} A
+                                                {rowCurrent !== null ? (
+                                                    `${formatNumber(rowCurrent, 3)} A`
+                                                ) : (
+                                                    <span className="font-semibold text-[#DC2626]">
+                                                        No response
+                                                    </span>
+                                                )}
                                             </td>
                                             <td className="py-2.5 pr-3 tabular-nums">
-                                                {formatNumber(rowPower, 1)} W
+                                                {rowPower !== null ? (
+                                                    `${formatNumber(rowPower, 1)} W`
+                                                ) : (
+                                                    <span className="font-semibold text-[#DC2626]">
+                                                        No response
+                                                    </span>
+                                                )}
                                             </td>
                                             <td className="py-2.5 pr-3 tabular-nums">
-                                                {formatNumber(rowTemp, 1)} °C
+                                                {rowTemp !== null ? (
+                                                    `${formatNumber(rowTemp, 1)} °C`
+                                                ) : (
+                                                    <span className="font-semibold text-[#DC2626]">
+                                                        No response
+                                                    </span>
+                                                )}
                                             </td>
                                             <td className="py-2.5 pr-3">
                                                 {row.relay_on ? "ON" : "OFF"}
@@ -2323,43 +2470,109 @@ function MetricCard({
     icon,
     label,
     value,
+    statusBadge,
+    tone = "default",
     active = false,
     onClick,
 }: {
     icon: React.ReactNode;
     label: string;
     value: string;
+    statusBadge?: string;
+    tone?: "default" | "danger";
     active?: boolean;
     onClick?: () => void;
 }) {
+    const isDanger = tone === "danger";
+    const [infoOpen, setInfoOpen] = useState(false);
+
     return (
         <button
             type="button"
             onClick={onClick}
-            className={`w-full rounded-[14px] border bg-white p-5 text-left transition ${active
-                ? "border-[#007A58] ring-1 ring-[#007A58]/25"
-                : "border-[#D9E1DE] hover:border-[#9EB5AD]"
+            onBlur={() => setInfoOpen(false)}
+            className={`relative w-full rounded-[14px] border p-5 text-left transition ${isDanger
+                ? active
+                    ? "border-[#DC2626] bg-[#FFF6F6] ring-1 ring-[#DC2626]/25"
+                    : "border-[#FCA5A5] bg-[#FFF6F6] hover:border-[#DC2626]"
+                : active
+                    ? "border-[#007A58] bg-white ring-1 ring-[#007A58]/25"
+                    : "border-[#D9E1DE] bg-white hover:border-[#9EB5AD]"
                 }`}
         >
 
             <div className="flex items-center justify-between gap-2">
-                <div className="flex size-9 items-center justify-center rounded-[9px] bg-[#ECFDF7] text-[#007A58]">
+                <div
+                    className={`flex size-9 items-center justify-center rounded-[9px] ${isDanger
+                        ? "bg-[#FEE2E2] text-[#DC2626]"
+                        : "bg-[#ECFDF7] text-[#007A58]"
+                        }`}
+                >
                     {icon}
                 </div>
-                {active ? (
-                    <span className="rounded-full bg-[#ECFDF7] px-2 py-0.5 text-[9px] font-semibold text-[#007A58]">
-                        Graph active
-                    </span>
-                ) : null}
+                <div className="flex flex-wrap items-center justify-end gap-1">
+                    {statusBadge ? (
+                        <>
+                            <span className="rounded-full bg-[#FEE2E2] px-2 py-0.5 text-[9px] font-semibold text-[#DC2626]">
+                                {statusBadge}
+                            </span>
+                            <span
+                                role="button"
+                                tabIndex={0}
+                                aria-label="Check the sensor hardware"
+                                title="Check the sensor hardware — no valid reading or DB update within 30s."
+                                onClick={(e) => {
+                                    e.stopPropagation();
+                                    setInfoOpen((prev) => !prev);
+                                }}
+                                onKeyDown={(e) => {
+                                    if (e.key === "Enter" || e.key === " ") {
+                                        e.preventDefault();
+                                        e.stopPropagation();
+                                        setInfoOpen((prev) => !prev);
+                                    }
+                                }}
+                                className="group/info relative inline-flex size-5 items-center justify-center rounded-full border border-[#FCA5A5] bg-[#FEE2E2] text-[#DC2626]"
+                            >
+                                <Info className="size-3" />
+                                <span
+                                    className={`pointer-events-none absolute right-0 top-6 z-20 w-44 rounded-[8px] border border-[#FCA5A5] bg-[#FFFBFB] px-2.5 py-2 text-[10px] font-medium leading-4 text-[#991B1B] shadow-md transition ${
+                                        infoOpen
+                                            ? "opacity-100"
+                                            : "opacity-0 group-hover/info:opacity-100"
+                                    }`}
+                                >
+                                    Check the sensor hardware — no reading or DB update in 30s.
+                                </span>
+                            </span>
+                        </>
+                    ) : null}
+                    {active ? (
+                        <span className="rounded-full bg-[#ECFDF7] px-2 py-0.5 text-[9px] font-semibold text-[#007A58]">
+                            Graph active
+                        </span>
+                    ) : null}
+                </div>
             </div>
 
             <p className="mt-4 text-[9px] font-semibold uppercase tracking-[0.08em] text-[#82938C]">
                 {label}
             </p>
 
-            <p className="mt-1 text-[25px] font-semibold tracking-[-0.03em] text-[#17211D]">
+            <p
+                className={`mt-1 text-[25px] font-semibold tracking-[-0.03em] ${isDanger
+                    ? "text-[#B91C1C]"
+                    : "text-[#17211D]"
+                    }`}
+            >
                 {value}
             </p>
+
+            {isDanger ? (
+                <p className="mt-1 text-[10px] font-medium text-[#B91C1C]">
+                    Check the sensor hardware
+                </p>
+            ) : null}
 
         </button>
     );
@@ -2411,43 +2624,45 @@ function EmptyMonitoring() {
     );
 }
 
-function readNumber(
+function readValidNonNegativeOrNull(
     row:
         MonitoringTelemetry |
         null,
     keys:
         readonly string[],
-) {
+): number | null {
+    if (keys.includes("current_a")) return normalizeCurrentReading(row);
+    if (keys.includes("power_w")) return normalizePowerReading(row);
+    if (keys.includes("voltage_v")) return normalizeVoltageReading(row);
     if (!row) {
-        return 0;
+        return null;
     }
 
     for (const key of keys) {
-        const value =
-            row[key];
+        const value = row[key];
 
         if (
-            value !==
-            null &&
-            value !==
-            undefined
+            value !== null &&
+            value !== undefined &&
+            value !== ""
         ) {
-            const number =
-                Number(
-                    value,
-                );
+            const number = Number(value);
 
-            if (
-                Number.isFinite(
-                    number,
-                )
-            ) {
+            if (Number.isFinite(number) && number >= 0) {
                 return number;
             }
         }
     }
 
-    return 0;
+    return null;
+}
+
+function readValidTempOrNull(
+    row:
+        MonitoringTelemetry |
+        null,
+): number | null {
+    return normalizeTempReading(row);
 }
 
 function getEnergyWh(
@@ -2571,15 +2786,21 @@ function buildCompareChartData(
                         ),
                 };
 
-            existing[
-                compareSeriesKey(
-                    device.id,
-                )
-            ] =
-                readNumber(
-                    row,
-                    metricKeys,
+            const isTempCompare =
+                metricKeys.includes(
+                    "temperature_c",
                 );
+            const metricValue = isTempCompare
+                ? readValidTempOrNull(row)
+                : readValidNonNegativeOrNull(row, metricKeys);
+
+            if (metricValue !== null) {
+                existing[
+                    compareSeriesKey(
+                        device.id,
+                    )
+                ] = metricValue;
+            }
 
             points.set(
                 bucket,
@@ -2642,17 +2863,17 @@ function mergeTelemetryDesc(
 ): MonitoringTelemetry[] {
     const merged = new Map<string, MonitoringTelemetry>();
     for (const item of existing) {
-        const key =
-            item.id !== undefined && item.id !== null
-                ? String(item.id)
-                : item.ts;
+        const key = String(
+            item.client_record_id ??
+                (item.id !== undefined && item.id !== null ? item.id : item.ts),
+        );
         merged.set(key, item);
     }
     for (const item of incoming) {
-        const key =
-            item.id !== undefined && item.id !== null
-                ? String(item.id)
-                : item.ts;
+        const key = String(
+            item.client_record_id ??
+                (item.id !== undefined && item.id !== null ? item.id : item.ts),
+        );
         merged.set(key, item);
     }
     return Array.from(merged.values())

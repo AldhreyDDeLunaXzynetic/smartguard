@@ -142,7 +142,7 @@ export function evaluateRecommendations(
                 alert_type: "HIGH_VOLTAGE_WARNING",
                 message: `Line voltage elevated at ${v.toFixed(1)} V (warning threshold ${DEFAULT_THRESHOLDS.overVoltageWarning} V).`,
             });
-        } else if (input.relayOn && v >= 60 && v <= DEFAULT_THRESHOLDS.underVoltageCritical) {
+        } else if (input.relayOn && v >= 150 && v <= DEFAULT_THRESHOLDS.underVoltageCritical) {
             recommendations.push({
                 id: "voltage-under-critical",
                 metric: "VOLTAGE",
@@ -158,7 +158,7 @@ export function evaluateRecommendations(
                 alert_type: "UNDERVOLTAGE",
                 message: `Severe undervoltage detected (${v.toFixed(1)} V <= ${DEFAULT_THRESHOLDS.underVoltageCritical} V).`,
             });
-        } else if (input.relayOn && v >= 60 && v <= DEFAULT_THRESHOLDS.underVoltageWarning) {
+        } else if (input.relayOn && v >= 150 && v <= DEFAULT_THRESHOLDS.underVoltageWarning) {
             recommendations.push({
                 id: "voltage-under-warn",
                 metric: "VOLTAGE",
@@ -286,6 +286,20 @@ export function evaluateRecommendations(
                 thresholdLabel: "1.5 – 18 W idle",
             });
         }
+    }
+
+    const safetyUpper = (input.safetyState ?? "").toString().trim().toUpperCase();
+    if (safetyUpper === "TRIPPED" || safetyUpper === "FAULT") {
+        recommendations.unshift({
+            id: "system-tripped",
+            metric: "SYSTEM",
+            severity: "CRITICAL",
+            title: "Protection Tripped — Relay Disconnected",
+            suggestion:
+                "Autonomous protection cut the relay OFF (output drops to 0 V / <150 V ghost voltage). Click Reset Trip to re-close the relay and wait 5s for voltage to stabilize (220–240 V).",
+            readingLabel: safetyUpper,
+            thresholdLabel: "210 – 250 V safe",
+        });
     }
 
     // 5. All-clear nominal recommendation

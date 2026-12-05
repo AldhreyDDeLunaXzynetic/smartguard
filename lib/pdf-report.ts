@@ -362,7 +362,11 @@ export function generateSmartGuardPdfBytes(input: PdfReportInput): Uint8Array {
     drawTelemetryHeader();
 
     if (input.telemetryRows.length === 0) {
-        doc.drawText("No telemetry log records in this period.", MARGIN_X + 6, doc.y - 10, {
+        const emptyTelMessage =
+            input.testingSessions && input.testingSessions.length === 0
+                ? "No endurance telemetry logs yet — start or record a testing session first."
+                : "No telemetry log records in this period.";
+        doc.drawText(emptyTelMessage, MARGIN_X + 6, doc.y - 10, {
             size: 8,
             rgb: [0.45, 0.50, 0.48],
         });
@@ -457,7 +461,7 @@ export function generateSmartGuardPdfBytes(input: PdfReportInput): Uint8Array {
     }
 
     // Section 3: 36-Hour Testing Sessions
-    if (input.testingSessions && input.testingSessions.length > 0) {
+    if (input.testingSessions !== undefined) {
         doc.y -= 14;
         doc.ensureSpace(56);
         doc.drawText(
@@ -496,28 +500,41 @@ export function generateSmartGuardPdfBytes(input: PdfReportInput): Uint8Array {
 
         drawSessHeader();
 
-        input.testingSessions.forEach((row, index) => {
-            doc.ensureSpace(16, drawSessHeader);
-            if (index % 2 === 1) {
-                doc.drawRect(MARGIN_X, doc.y + 3, contentWidth, 15, [0.985, 0.99, 0.988]);
-            }
-            const vals = [
-                row.date,
-                row.deviceCode,
-                row.startTime,
-                row.endTime,
-                row.duration,
-                row.interval,
-                row.notes,
-            ];
-            vals.forEach((v, i) => {
-                doc.drawText(truncateText(v, sessCols[i].max), sessCols[i].x, doc.y - 8, {
-                    size: 7.3,
+        if (input.testingSessions.length === 0) {
+            doc.drawText(
+                "No endurance testing sessions recorded yet.",
+                MARGIN_X + 6,
+                doc.y - 10,
+                {
+                    size: 8,
+                    rgb: [0.45, 0.50, 0.48],
+                },
+            );
+            doc.y -= 22;
+        } else {
+            input.testingSessions.forEach((row, index) => {
+                doc.ensureSpace(16, drawSessHeader);
+                if (index % 2 === 1) {
+                    doc.drawRect(MARGIN_X, doc.y + 3, contentWidth, 15, [0.985, 0.99, 0.988]);
+                }
+                const vals = [
+                    row.date,
+                    row.deviceCode,
+                    row.startTime,
+                    row.endTime,
+                    row.duration,
+                    row.interval,
+                    row.notes,
+                ];
+                vals.forEach((v, i) => {
+                    doc.drawText(truncateText(v, sessCols[i].max), sessCols[i].x, doc.y - 8, {
+                        size: 7.3,
+                    });
                 });
+                doc.drawLine(MARGIN_X, doc.y - 12, MARGIN_X + contentWidth, doc.y - 12);
+                doc.y -= 15;
             });
-            doc.drawLine(MARGIN_X, doc.y - 12, MARGIN_X + contentWidth, doc.y - 12);
-            doc.y -= 15;
-        });
+        }
     }
 
     return doc.build();

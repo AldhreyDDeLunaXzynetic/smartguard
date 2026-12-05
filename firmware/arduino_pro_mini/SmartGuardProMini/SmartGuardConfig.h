@@ -48,7 +48,7 @@
  *     + 3 MCU-controlled sensor power pins = FULL 10/10 Turning Things Off points!
  *   1 (Bench Debug Only): Enables 9600 baud Serial Monitor on FTDI D0/D1.
  */
-#define PRO_MINI_SERIAL_DEBUG   1
+#define PRO_MINI_SERIAL_DEBUG   0
 
 /* ============================================================================
  * PIN DEFINITIONS (MATCHING SCHEMATIC U1: ARDUINO_PRO_MINI)
@@ -133,7 +133,7 @@ enum LedColor : uint8_t {
  * ============================================================================ */
 
 #define EEPROM_SETTINGS_ADDR   0
-#define EEPROM_MAGIC_SIGNATURE 0x53473334UL // "SG34" (zmptScale=501, 210V-250V thresholds)
+#define EEPROM_MAGIC_SIGNATURE 0x53473336UL // "SG36" (zmpt=496.0, acs=63.5 mV/A, 16-cycle coherent RMS + Real Power)
 
 struct SmartGuardSettings {
   uint32_t magic;

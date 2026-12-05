@@ -11,10 +11,24 @@
  * - Realtime / API: Always network-only (bypasses cache).
  */
 
-const CACHE_VERSION = "smartguard-cache-v3";
+const CACHE_VERSION = "smartguard-cache-v4";
 const STATIC_CACHE = `smartguard-static-${CACHE_VERSION}`;
 const PAGES_CACHE = `smartguard-pages-${CACHE_VERSION}`;
 const ASSETS_CACHE = `smartguard-assets-${CACHE_VERSION}`;
+
+function isImmutableNextStaticAsset(url) {
+    if (!url.pathname.startsWith("/_next/static/")) {
+        return false;
+    }
+    // Never cache dev-mode chunks/CSS (?v=...) or unhashed dev chunk names like app/layout.js
+    if (url.searchParams.has("v")) {
+        return false;
+    }
+    if (url.pathname.startsWith("/_next/static/media/")) {
+        return true;
+    }
+    return /[.-][a-f0-9]{8,}\.(js|css)$/i.test(url.pathname);
+}
 
 // Auth & protected route paths that MUST ALWAYS be fetched live from network
 // so remembered sessions auto-redirect cleanly and never serve stale logged-out HTML.
@@ -89,10 +103,18 @@ self.addEventListener("fetch", (event) => {
         return;
     }
 
-    // 2. STATIC ASSETS & NEXT.JS CHUNKS: Cache-First (Hashed & Immutable)
+    // 2. STATIC ASSETS & NEXT.JS CHUNKS: Cache-First only for immutable content-hashed assets
     if (
-        url.pathname.startsWith("/_next/static/") ||
-        url.pathname.match(/\.(woff2?|ttf|otf|png|jpe?g|svg|webp|ico|css)$/i)
+        url.pathname.startsWith("/_next/static/")
+    ) {
+        if (!isImmutableNextStaticAsset(url)) {
+            return;
+        }
+    }
+
+    if (
+        isImmutableNextStaticAsset(url) ||
+        (!url.searchParams.has("v") && url.pathname.match(/\.(woff2?|ttf|otf|png|jpe?g|svg|webp|ico)$/i))
     ) {
         event.respondWith(
             caches.open(STATIC_CACHE).then(async (cache) => {

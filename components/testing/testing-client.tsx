@@ -218,38 +218,146 @@ export default function TestingClient({ devices }: { devices: TestingDevice[] })
     }
 
     async function handleExportFullTestingPdf() {
-        const ids = devices.map((d) => d.id);
         let telRows: Array<Record<string, unknown>> = [];
         let sleepRows: Array<Record<string, unknown>> = [];
 
-        if (ids.length > 0) {
-            const [telRes, slpRes] = await Promise.all([
+        const nowMs = Date.now();
+        const sessionWindows = sessions
+            .map((s) => {
+                const startMs = Date.parse(s.started_at);
+                const parsedEndMs = s.ended_at ? Date.parse(s.ended_at) : nowMs;
+                const endMs = Number.isFinite(parsedEndMs) ? parsedEndMs : nowMs;
+                return {
+                    deviceId: s.device_id,
+                    startMs,
+                    endMs,
+                    intervalMs: Math.max(1, s.log_interval_min || 3) * 60_000,
+                };
+            })
+            .filter((w) => Number.isFinite(w.startMs) && w.endMs >= w.startMs);
+
+        // Only pull telemetry & sleep logs that actually occurred inside recorded endurance sessions.
+        // If no 36-hour testing session has been started/logged yet, keep exported logs strictly empty.
+        if (sessionWindows.length > 0) {
+            const sessionDeviceIds = Array.from(
+                new Set(sessionWindows.map((w) => w.deviceId)),
+            );
+            const minStartIso = new Date(
+                Math.min(...sessionWindows.map((w) => w.startMs)),
+            ).toISOString();
+            const maxEndIso = new Date(
+                Math.max(...sessionWindows.map((w) => w.endMs)),
+            ).toISOString();
+
+            const matchesSessionWindow = (deviceId: string, iso: string): boolean => {
+                const tsMs = Date.parse(iso);
+                if (!Number.isFinite(tsMs)) return false;
+                return sessionWindows.some(
+                    (w) =>
+                        w.deviceId === deviceId &&
+                        tsMs >= w.startMs &&
+                        tsMs <= w.endMs,
+                );
+            };
+
+            const [schedTelRes, slpRes] = await Promise.all([
                 supabase
                     .from("telemetry")
                     .select("*")
-                    .in("device_id", ids)
+                    .in("device_id", sessionDeviceIds)
+                    .eq("is_scheduled_log", true)
+                    .gte("ts", minStartIso)
+                    .lte("ts", maxEndIso)
                     .order("ts", { ascending: false })
-                    .limit(150),
+                    .limit(1000),
                 supabase
                     .from("sleep_logs")
                     .select("*")
-                    .in("device_id", ids)
+                    .in("device_id", sessionDeviceIds)
+                    .gte("started_at", minStartIso)
+                    .lte("started_at", maxEndIso)
                     .order("started_at", { ascending: false })
-                    .limit(50),
+                    .limit(200),
             ]);
-            if (Array.isArray(telRes.data)) telRows = telRes.data as Array<Record<string, unknown>>;
-            if (Array.isArray(slpRes.data)) sleepRows = slpRes.data as Array<Record<string, unknown>>;
+
+            if (Array.isArray(schedTelRes.data)) {
+                telRows = (schedTelRes.data as Array<Record<string, unknown>>).filter(
+                    (row) =>
+                        matchesSessionWindow(
+                            String(row.device_id ?? ""),
+                            String(row.ts ?? ""),
+                        ),
+                );
+            }
+
+            // Fallback for active/short sessions that have not hit a scheduled 3-5 min tick yet:
+            // fetch rows inside the session window and downsample by session interval.
+            if (telRows.length === 0) {
+                const rawTelRes = await supabase
+                    .from("telemetry")
+                    .select("*")
+                    .in("device_id", sessionDeviceIds)
+                    .gte("ts", minStartIso)
+                    .lte("ts", maxEndIso)
+                    .order("ts", { ascending: false })
+                    .limit(500);
+
+                if (Array.isArray(rawTelRes.data)) {
+                    const lastKeptByDevice = new Map<string, number>();
+                    const minGapMs = Math.max(
+                        60_000,
+                        (summary.dominantIntervalMin || 3) * 60_000,
+                    );
+                    for (const row of rawTelRes.data as Array<Record<string, unknown>>) {
+                        const devId = String(row.device_id ?? "");
+                        const tsStr = String(row.ts ?? "");
+                        if (!matchesSessionWindow(devId, tsStr)) continue;
+                        const tsMs = Date.parse(tsStr);
+                        const prevMs = lastKeptByDevice.get(devId);
+                        if (prevMs === undefined || prevMs - tsMs >= minGapMs) {
+                            telRows.push(row);
+                            lastKeptByDevice.set(devId, tsMs);
+                        }
+                    }
+                }
+            }
+
+            if (Array.isArray(slpRes.data)) {
+                sleepRows = (slpRes.data as Array<Record<string, unknown>>).filter(
+                    (row) =>
+                        matchesSessionWindow(
+                            String(row.device_id ?? ""),
+                            String(row.started_at ?? ""),
+                        ),
+                );
+            }
+        } else {
+            setNotice(
+                "No endurance testing sessions recorded yet — exported an empty 36-hour report with 0 logs.",
+            );
         }
+
+        const scopedDevices =
+            sessionWindows.length > 0
+                ? devices.filter((d) =>
+                      sessionWindows.some((w) => w.deviceId === d.id),
+                  )
+                : [];
 
         downloadSmartGuardPdf(
             {
                 title: "SmartGuard — Endurance Testing, Telemetry & Sleep Logs Report",
                 subtitle: `Cumulative Runtime: ${summary.totalHours.toFixed(2)} / 36.00 hours | Log Cadence: ${summary.dominantIntervalMin} min | Status: ${summary.compliance.statusLabel}`,
                 deviceLabel:
-                    devices.length > 0
-                        ? devices.map((d) => `${d.device_code} (${d.name})`).join(", ")
-                        : "SmartGuard System",
-                timeRangeLabel: `${sessions.length} session(s)`,
+                    scopedDevices.length > 0
+                        ? scopedDevices
+                              .map((d) => `${d.device_code} (${d.name})`)
+                              .join(", ")
+                        : "No testing session devices yet",
+                timeRangeLabel:
+                    sessions.length > 0
+                        ? `${sessions.length} session(s)`
+                        : "0 sessions (Not Started)",
                 generatedAt: new Date().toLocaleString(),
                 summaryStats: [
                     { label: "Total Runtime", value: `${summary.totalHours.toFixed(2)} / 36 h` },

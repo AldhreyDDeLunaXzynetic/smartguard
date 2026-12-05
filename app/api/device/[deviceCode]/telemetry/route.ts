@@ -7,6 +7,12 @@ import {
 } from "@/lib/command-bus";
 import { authenticateDeviceRequest, patchCachedDevice } from "@/lib/device-auth";
 import {
+    getLiveDeviceSnapshot,
+    publishLiveTelemetry,
+    type LiveDeviceStatePatch,
+    type LiveTelemetryPoint,
+} from "@/lib/live-telemetry-store";
+import {
     cacheDeviceAuthSnapshot,
     isConnectivityError,
     saveAlertOffline,
@@ -148,18 +154,66 @@ export async function POST(request: Request, context: RouteContext) {
         const ratedCurrentA = toFiniteNumberOrNull(device.rated_current) ?? 10;
 
         const normalizedRows = rawSamples.map((sample) => {
-            const voltageV = toFiniteNumberOrNull(sample.voltageV ?? sample.voltage_v);
-            const currentA = toFiniteNumberOrNull(sample.currentA ?? sample.current_a);
-            const tempC = toFiniteNumberOrNull(sample.tempC ?? sample.temp_c);
-            const explicitPower = toFiniteNumberOrNull(sample.powerW ?? sample.power_w);
-            const powerW =
-                explicitPower !== null
-                    ? explicitPower
-                    : voltageV !== null && currentA !== null
-                        ? Number((voltageV * currentA).toFixed(2))
-                        : null;
-            const energyWh = toFiniteNumberOrNull(sample.energyWh ?? sample.energy_wh);
+            const hasSensorFields =
+                sample.voltageV !== undefined ||
+                sample.voltage_v !== undefined ||
+                sample.currentA !== undefined ||
+                sample.current_a !== undefined ||
+                sample.tempC !== undefined ||
+                sample.temp_c !== undefined ||
+                sample.powerW !== undefined ||
+                sample.power_w !== undefined;
             const relayOn = toBoolean(sample.relayOn ?? sample.relay_on, device.relay_on);
+            const safetyState = normalizeSafety(
+                sample.safetyState ?? sample.safety_state ?? "NORMAL",
+            );
+            const rawVoltageV = toFiniteNumberOrNull(sample.voltageV ?? sample.voltage_v);
+            const rawCurrentA = toFiniteNumberOrNull(sample.currentA ?? sample.current_a);
+            const rawTempC = toFiniteNumberOrNull(sample.tempC ?? sample.temp_c);
+            const nonNegativeVoltageV =
+                rawVoltageV !== null && rawVoltageV < 0 ? null : rawVoltageV;
+            const nonNegativeCurrentA =
+                rawCurrentA !== null && rawCurrentA < 0 ? null : rawCurrentA;
+
+            // Preserve the exact pre-cutoff fault readings on the initial TRIPPED-cause snapshot
+            const isTripCauseSample =
+                safetyState === "TRIPPED" &&
+                !relayOn &&
+                ((nonNegativeVoltageV !== null && nonNegativeVoltageV >= 35) ||
+                    (nonNegativeCurrentA !== null && nonNegativeCurrentA >= 0.05) ||
+                    (rawTempC !== null && rawTempC >= 35));
+
+            // Negative AC channel sentinels (-1) indicate disconnected/unpowered sensor hardware.
+            // When the relay is OFF / tripped, output voltage is cut (< 150 V residual is ghost voltage -> 0 V).
+            const voltageV =
+                nonNegativeVoltageV !== null &&
+                !relayOn &&
+                !isTripCauseSample &&
+                nonNegativeVoltageV < 150
+                    ? 0
+                    : nonNegativeVoltageV;
+            // With relay OFF (non-cause) or 0 V AC mains (< 35 V), real load current cannot flow — clamp spikes to 0.
+            const currentA =
+                nonNegativeCurrentA !== null &&
+                !isTripCauseSample &&
+                (!relayOn ||
+                    (voltageV !== null && voltageV < 35) ||
+                    (voltageV === null && nonNegativeCurrentA < 0.25))
+                    ? 0
+                    : nonNegativeCurrentA;
+            // DS18B20 returns -127 C (DEVICE_DISCONNECTED_C) when unplugged/unresponsive.
+            const tempC = rawTempC !== null && rawTempC <= -55 ? null : rawTempC;
+            const rawPower = toFiniteNumberOrNull(sample.powerW ?? sample.power_w);
+            const explicitPower = rawPower !== null && rawPower < 0 ? null : rawPower;
+            const powerW =
+                voltageV === null || currentA === null
+                    ? null
+                    : !isTripCauseSample && (!relayOn || (voltageV < 35 && currentA === 0))
+                        ? 0
+                        : explicitPower !== null
+                            ? explicitPower
+                            : Number((voltageV * currentA).toFixed(2));
+            const energyWh = toFiniteNumberOrNull(sample.energyWh ?? sample.energy_wh);
             const buzzerOn = toBoolean(
                 sample.buzzerOn ?? sample.buzzer_on,
                 device.buzzer_on ?? false,
@@ -186,9 +240,6 @@ export async function POST(request: Request, context: RouteContext) {
             );
             const operatingMode = normalizeMode(
                 sample.operatingMode ?? sample.operating_mode ?? device.operating_mode,
-            );
-            const safetyState = normalizeSafety(
-                sample.safetyState ?? sample.safety_state ?? "NORMAL",
             );
             const tripReason =
                 typeof (sample.tripReason ?? sample.trip_reason) === "string"
@@ -238,12 +289,14 @@ export async function POST(request: Request, context: RouteContext) {
                 is_scheduled_log: isScheduledLog,
                 sync_source: syncSource,
                 client_record_id: clientRecordId,
+                hasSensorFields,
             };
         });
 
         const latest = normalizedRows[normalizedRows.length - 1];
         const sensorRows = normalizedRows.filter(
             (row) =>
+                row.hasSensorFields ||
                 row.voltage_v !== null ||
                 row.current_a !== null ||
                 row.temp_c !== null ||
@@ -254,18 +307,75 @@ export async function POST(request: Request, context: RouteContext) {
             latest.operating_mode !== (device.operating_mode ?? "AUTO");
         const sleepChanged =
             (latest.operating_mode === "SLEEP") !== Boolean(device.is_sleeping);
+        const shouldAdvanceLastSeen =
+            latest.operating_mode !== "SLEEP" ||
+            latest.is_scheduled_log ||
+            sleepChanged;
+        const resolvedLastSeen = shouldAdvanceLastSeen
+            ? latest.ts
+            : (device.last_seen ?? latest.ts);
+
+        const hasLatestCauseValues =
+            latest.safety_state === "TRIPPED" &&
+            !latest.relay_on &&
+            ((latest.voltage_v !== null && latest.voltage_v >= 35) ||
+                (latest.current_a !== null && latest.current_a >= 0.05) ||
+                (latest.temp_c !== null && latest.temp_c >= 35));
 
         const evaluation = evaluateRecommendations({
             voltageV: latest.voltage_v,
             currentA: latest.current_a,
             powerW: latest.power_w,
             tempC: latest.temp_c,
-            relayOn: latest.relay_on,
+            relayOn: hasLatestCauseValues ? true : latest.relay_on,
             ratedCurrentA,
             operatingMode: latest.operating_mode,
             isSleeping: latest.operating_mode === "SLEEP",
             safetyState: latest.safety_state,
         });
+
+        const newlyTripped =
+            latest.safety_state === "TRIPPED" &&
+            String(device.safety_state ?? "").toUpperCase() !== "TRIPPED";
+
+        const priorLiveCauseRow = (() => {
+            if (latest.safety_state !== "TRIPPED" || hasLatestCauseValues) return null;
+            const snap = getLiveDeviceSnapshot(device.id);
+            const rows = snap?.telemetryRows ?? [];
+            for (let i = rows.length - 1; i >= 0; i--) {
+                const r = rows[i];
+                if (
+                    (r.voltage_v !== null && r.voltage_v >= 35) ||
+                    (r.current_a !== null && r.current_a >= 0.05)
+                ) {
+                    return r;
+                }
+            }
+            return null;
+        })();
+
+        const causeSummary = (() => {
+            const src = hasLatestCauseValues ? latest : priorLiveCauseRow;
+            if (!src) return null;
+            const parts: string[] = [];
+            if (src.voltage_v !== null) parts.push(`${src.voltage_v.toFixed(1)} V`);
+            if (src.current_a !== null) parts.push(`${src.current_a.toFixed(3)} A`);
+            if (src.power_w !== null) parts.push(`${src.power_w.toFixed(1)} W`);
+            if (src.temp_c !== null) parts.push(`${src.temp_c.toFixed(1)} °C`);
+            return parts.length > 0 ? parts.join(" · ") : null;
+        })();
+
+        const resolvedTripReason =
+            latest.safety_state === "TRIPPED"
+                ? latest.trip_reason ||
+                  evaluation.alertCandidates.find((c) => c.severity === "CRITICAL")
+                      ?.message ||
+                  (causeSummary
+                      ? `Protection trip triggered at ${causeSummary}.`
+                      : null) ||
+                  device.trip_reason ||
+                  "Automatic protection trip triggered (relay disconnected)."
+                : (latest.trip_reason ?? null);
 
         // Keep latest device snapshot fresh in local offline DB asynchronously
         void cacheDeviceAuthSnapshot({
@@ -282,12 +392,49 @@ export async function POST(request: Request, context: RouteContext) {
             is_sleeping: latest.operating_mode === "SLEEP",
             sleep_state_changed_at: sleepChanged ? latest.ts : undefined,
             safety_state: latest.safety_state,
-            trip_reason: latest.trip_reason,
-            last_seen: latest.ts,
+            trip_reason: resolvedTripReason,
+            last_seen: resolvedLastSeen,
         }).catch(() => undefined);
 
-        // OFFLINE PATH: save everything locally with synced = false
+        // OFFLINE PATH: display live immediately + save locally with synced = false
         if (offline || !admin) {
+            const offlineLiveRows: LiveTelemetryPoint[] = sensorRows.map((row) => ({
+                id: row.client_record_id,
+                device_id: device.id,
+                ts: row.ts,
+                voltage_v: row.voltage_v,
+                current_a: row.current_a,
+                temp_c: row.temp_c,
+                power_w: row.power_w,
+                energy_wh: row.energy_wh,
+                relay_on: row.relay_on,
+                buzzer_on: row.buzzer_on,
+                led_state: row.led_state,
+                led_brightness: row.led_brightness,
+                sensors_powered: row.sensors_powered,
+                operating_mode: row.operating_mode,
+                safety_state: row.safety_state,
+                trip_reason: resolvedTripReason,
+                uptime_s: row.uptime_s,
+                is_scheduled_log: row.is_scheduled_log,
+                sync_source: "OFFLINE_LOCAL",
+                client_record_id: row.client_record_id,
+            }));
+            publishLiveTelemetry(device.id, offlineLiveRows, {
+                operating_mode: latest.operating_mode,
+                ...(modeChanged ? { mode_changed_at: latest.ts } : {}),
+                is_sleeping: latest.operating_mode === "SLEEP",
+                ...(sleepChanged ? { sleep_state_changed_at: latest.ts } : {}),
+                relay_on: latest.relay_on,
+                buzzer_on: latest.buzzer_on,
+                led_state: latest.led_state,
+                led_brightness: latest.led_brightness,
+                sensors_powered: latest.sensors_powered,
+                safety_state: latest.safety_state,
+                trip_reason: resolvedTripReason,
+                last_seen: resolvedLastSeen,
+            });
+
             for (const row of sensorRows) {
                 await saveTelemetryOffline({
                     device_id: device.id,
@@ -336,177 +483,211 @@ export async function POST(request: Request, context: RouteContext) {
             );
         }
 
-        // ONLINE PATH: parallelize telemetry insert + device update + pending command check
-        // so ESP-01 gets a compact HTTP 200 OK (~40-100 B) in ONE single Supabase RTT!
-        try {
-            const nowIso = new Date().toISOString();
-            const deviceUpdatePayload: Record<string, unknown> = {
-                last_seen: nowIso,
-                relay_on: latest.relay_on,
-                buzzer_on: latest.buzzer_on,
-                led_state: latest.led_state,
-                led_brightness: latest.led_brightness,
-                sensors_powered: latest.sensors_powered,
-                operating_mode: latest.operating_mode,
-                is_sleeping: latest.operating_mode === "SLEEP",
-                safety_state: latest.safety_state,
-                trip_reason: latest.trip_reason,
-                updated_at: nowIso,
-            };
-            if (modeChanged) {
-                deviceUpdatePayload.mode_changed_at = nowIso;
-            }
-            if (sleepChanged) {
-                deviceUpdatePayload.sleep_state_changed_at = nowIso;
-            }
+        // ONLINE PATH (DISPLAY-FIRST WRITE-BEHIND):
+        // 1. Push incoming values to live memory/SSE store IMMEDIATELY (< 1 ms) so the
+        //    Dashboard & 30s health monitor update with zero database lag.
+        // 2. Reply HTTP 200 OK to ESP-01 immediately from RAM command bus (~2 ms total).
+        // 3. Persist to Supabase Postgres asynchronously in the background!
+        const nowIso = new Date().toISOString();
+        const onlineLastSeen = shouldAdvanceLastSeen
+            ? nowIso
+            : (device.last_seen ?? nowIso);
+        const deviceUpdatePayload: Record<string, unknown> = {
+            last_seen: onlineLastSeen,
+            relay_on: latest.relay_on,
+            buzzer_on: latest.buzzer_on,
+            led_state: latest.led_state,
+            led_brightness: latest.led_brightness,
+            sensors_powered: latest.sensors_powered,
+            operating_mode: latest.operating_mode,
+            is_sleeping: latest.operating_mode === "SLEEP",
+            safety_state: latest.safety_state,
+            trip_reason: resolvedTripReason,
+            updated_at: nowIso,
+        };
+        if (modeChanged) {
+            deviceUpdatePayload.mode_changed_at = nowIso;
+        }
+        if (sleepChanged) {
+            deviceUpdatePayload.sleep_state_changed_at = nowIso;
+        }
 
-            const insertTelemetryPromise =
-                sensorRows.length > 0
-                    ? admin.from("telemetry").insert(
-                          sensorRows.map((row) => ({
-                              device_id: device.id,
-                              ts: row.ts,
-                              voltage_v: row.voltage_v,
-                              current_a: row.current_a,
-                              temp_c: row.temp_c,
-                              power_w: row.power_w,
-                              energy_wh: row.energy_wh,
-                              relay_on: row.relay_on,
-                              buzzer_on: row.buzzer_on,
-                              led_state: row.led_state,
-                              operating_mode: row.operating_mode,
-                              safety_state: row.safety_state,
-                              uptime_s: row.uptime_s,
-                              is_scheduled_log: row.is_scheduled_log,
-                              sync_source: row.sync_source,
-                              client_record_id: row.client_record_id,
-                          })),
-                      )
-                    : Promise.resolve({ error: null });
+        const liveRows: LiveTelemetryPoint[] = sensorRows.map((row) => ({
+            id: row.client_record_id,
+            device_id: device.id,
+            ts: row.ts,
+            voltage_v: row.voltage_v,
+            current_a: row.current_a,
+            temp_c: row.temp_c,
+            power_w: row.power_w,
+            energy_wh: row.energy_wh,
+            relay_on: row.relay_on,
+            buzzer_on: row.buzzer_on,
+            led_state: row.led_state,
+            led_brightness: row.led_brightness,
+            sensors_powered: row.sensors_powered,
+            operating_mode: row.operating_mode,
+            safety_state: row.safety_state,
+            trip_reason: resolvedTripReason,
+            uptime_s: row.uptime_s,
+            is_scheduled_log: row.is_scheduled_log,
+            sync_source: row.sync_source,
+            client_record_id: row.client_record_id,
+        }));
 
-            const updateDevicePromise = admin
-                .from("devices")
-                .update(deviceUpdatePayload)
-                .eq("id", device.id);
+        const liveDevicePatch: LiveDeviceStatePatch = {
+            relay_on: latest.relay_on,
+            buzzer_on: latest.buzzer_on,
+            led_state: latest.led_state,
+            led_brightness: latest.led_brightness,
+            sensors_powered: latest.sensors_powered,
+            operating_mode: latest.operating_mode,
+            ...(modeChanged ? { mode_changed_at: nowIso } : {}),
+            is_sleeping: latest.operating_mode === "SLEEP",
+            ...(sleepChanged ? { sleep_state_changed_at: nowIso } : {}),
+            safety_state: latest.safety_state,
+            trip_reason: resolvedTripReason,
+            last_seen: onlineLastSeen,
+            updated_at: nowIso,
+        };
 
-            // Piggyback oldest PENDING command right on the telemetry HTTP 200 reply!
-            const pendingCmdPromise = admin
-                .from("commands")
-                .select("id, command, value, delivered_at, delivery_count")
-                .eq("device_id", device.id)
-                .eq("status", "PENDING")
-                .order("created_at", { ascending: true })
-                .limit(1)
-                .maybeSingle();
+        // Display immediately on connected Dashboards & keep auth cache synced
+        publishLiveTelemetry(device.id, liveRows, liveDevicePatch);
+        patchCachedDevice(device.id, {
+            relay_on: latest.relay_on,
+            buzzer_on: latest.buzzer_on,
+            led_state: latest.led_state,
+            led_brightness: latest.led_brightness,
+            sensors_powered: latest.sensors_powered,
+            operating_mode: latest.operating_mode,
+            is_sleeping: latest.operating_mode === "SLEEP",
+            safety_state: latest.safety_state,
+            trip_reason: resolvedTripReason,
+            last_seen: onlineLastSeen,
+        });
 
-            const [insRes, devExtended, pendingRes] = await Promise.all([
-                insertTelemetryPromise,
-                updateDevicePromise,
-                pendingCmdPromise,
-            ]);
+        const busPeek = peekPendingCommandFromBus(device.id);
+        const resolvedCmd = busPeek.command;
 
-            let insertError = insRes.error;
-            if (insertError && isConnectivityError(insertError)) {
-                throw insertError;
-            }
-            if (
-                sensorRows.length > 0 &&
-                insertError &&
-                (insertError.code === "42703" ||
-                    String(insertError.message).includes("column"))
-            ) {
-                const legacyInsert = sensorRows.map((row) => ({
-                    device_id: device.id,
-                    ts: row.ts,
-                    voltage_v: row.voltage_v,
-                    current_a: row.current_a,
-                    temp_c: row.temp_c,
-                    power_w: row.power_w,
-                    energy_wh: row.energy_wh,
-                    relay_on: row.relay_on,
-                    safety_state: row.safety_state,
-                    uptime_s: row.uptime_s,
-                }));
-                const legacyRes = await admin.from("telemetry").insert(legacyInsert);
-                insertError = legacyRes.error;
-            }
-            if (insertError && insertError.code !== "23505") {
-                throw insertError;
-            }
+        // Background write-behind persistence to Supabase Postgres & local failover DB
+        void (async () => {
+            try {
+                const insertTelemetryPromise =
+                    sensorRows.length > 0
+                        ? admin.from("telemetry").insert(
+                              sensorRows.map((row) => ({
+                                  device_id: device.id,
+                                  ts: row.ts,
+                                  voltage_v: row.voltage_v,
+                                  current_a: row.current_a,
+                                  temp_c: row.temp_c,
+                                  power_w: row.power_w,
+                                  energy_wh: row.energy_wh,
+                                  relay_on: row.relay_on,
+                                  buzzer_on: row.buzzer_on,
+                                  led_state: row.led_state,
+                                  operating_mode: row.operating_mode,
+                                  safety_state: row.safety_state,
+                                  uptime_s: row.uptime_s,
+                                  is_scheduled_log: row.is_scheduled_log,
+                                  sync_source: row.sync_source,
+                                  client_record_id: row.client_record_id,
+                              })),
+                          )
+                        : Promise.resolve({ error: null });
 
-            if (
-                devExtended.error &&
-                (devExtended.error.code === "42703" ||
-                    String(devExtended.error.message).includes("column"))
-            ) {
-                await admin
+                const updateDevicePromise = admin
                     .from("devices")
-                    .update({
-                        last_seen: nowIso,
-                        relay_on: latest.relay_on,
-                        safety_state: latest.safety_state,
-                        trip_reason: latest.trip_reason,
-                        updated_at: nowIso,
-                    })
+                    .update(deviceUpdatePayload)
                     .eq("id", device.id);
-            }
 
-            // Keep in-memory auth cache synced with live hardware state
-            patchCachedDevice(device.id, {
-                relay_on: latest.relay_on,
-                buzzer_on: latest.buzzer_on,
-                led_state: latest.led_state,
-                led_brightness: latest.led_brightness,
-                sensors_powered: latest.sensors_powered,
-                operating_mode: latest.operating_mode,
-                is_sleeping: latest.operating_mode === "SLEEP",
-                safety_state: latest.safety_state,
-                trip_reason: latest.trip_reason,
-                last_seen: nowIso,
-            });
+                const pendingCmdPromise = !busPeek.fresh
+                    ? admin
+                          .from("commands")
+                          .select("id, command, value, delivered_at, delivery_count")
+                          .eq("device_id", device.id)
+                          .eq("status", "PENDING")
+                          .order("created_at", { ascending: true })
+                          .limit(1)
+                          .maybeSingle()
+                    : Promise.resolve({ error: null, data: null });
 
-            const pendingCmd =
-                !pendingRes.error && pendingRes.data
-                    ? (pendingRes.data as {
-                          id: string;
-                          command: string;
-                          value?: string | null;
-                          delivered_at?: string | null;
-                          delivery_count?: number | null;
-                      })
-                    : null;
+                const [insRes, devExtended, pendingRes] = await Promise.all([
+                    insertTelemetryPromise,
+                    updateDevicePromise,
+                    pendingCmdPromise,
+                ]);
 
-            const busPeek = peekPendingCommandFromBus(device.id);
-            const resolvedCmd = pendingCmd
-                ? {
-                      id: pendingCmd.id,
-                      type: pendingCmd.command,
-                      value: pendingCmd.value ?? null,
-                  }
-                : busPeek.command;
+                let insertError = insRes.error;
+                if (insertError && isConnectivityError(insertError)) {
+                    throw insertError;
+                }
+                if (
+                    sensorRows.length > 0 &&
+                    insertError &&
+                    (insertError.code === "42703" ||
+                        String(insertError.message).includes("column"))
+                ) {
+                    const legacyInsert = sensorRows.map((row) => ({
+                        device_id: device.id,
+                        ts: row.ts,
+                        voltage_v: row.voltage_v,
+                        current_a: row.current_a,
+                        temp_c: row.temp_c,
+                        power_w: row.power_w,
+                        energy_wh: row.energy_wh,
+                        relay_on: row.relay_on,
+                        safety_state: row.safety_state,
+                        uptime_s: row.uptime_s,
+                    }));
+                    const legacyRes = await admin.from("telemetry").insert(legacyInsert);
+                    insertError = legacyRes.error;
+                }
+                if (insertError && insertError.code !== "23505") {
+                    throw insertError;
+                }
 
-            if (pendingCmd) {
-                setPendingCommandFromDb(device.id, {
-                    id: pendingCmd.id,
-                    type: pendingCmd.command,
-                    value: pendingCmd.value ?? null,
-                });
-            } else if (!busPeek.command) {
-                setPendingCommandFromDb(device.id, null);
-            }
+                if (
+                    devExtended.error &&
+                    (devExtended.error.code === "42703" ||
+                        String(devExtended.error.message).includes("column"))
+                ) {
+                    await admin
+                        .from("devices")
+                        .update({
+                            last_seen: onlineLastSeen,
+                            relay_on: latest.relay_on,
+                            safety_state: latest.safety_state,
+                            trip_reason: resolvedTripReason,
+                            updated_at: nowIso,
+                        })
+                        .eq("id", device.id);
+                }
 
-            // Non-blocking background housekeeping (orphan sleep close, alerts, delivery count, local DB)
-            void (async () => {
+                if (!busPeek.fresh && !pendingRes.error) {
+                    const dbCmd = pendingRes.data as {
+                        id: string;
+                        command: string;
+                        value?: string | null;
+                        delivered_at?: string | null;
+                        delivery_count?: number | null;
+                    } | null;
+                    if (dbCmd) {
+                        setPendingCommandFromDb(device.id, {
+                            id: dbCmd.id,
+                            type: dbCmd.command,
+                            value: dbCmd.value ?? null,
+                        });
+                    } else if (!busPeek.command) {
+                        setPendingCommandFromDb(device.id, null);
+                    }
+                }
+
                 if (resolvedCmd) {
-                    const deliveryCount =
-                        pendingCmd && typeof pendingCmd.delivery_count === "number"
-                            ? pendingCmd.delivery_count + 1
-                            : 1;
                     await admin
                         .from("commands")
                         .update({
-                            delivered_at: pendingCmd?.delivered_at ?? nowIso,
-                            delivery_count: deliveryCount,
+                            delivered_at: nowIso,
                             updated_at: nowIso,
                         })
                         .eq("id", resolvedCmd.id)
@@ -545,32 +726,46 @@ export async function POST(request: Request, context: RouteContext) {
 
                 if (
                     !isModeOnlyHeartbeat &&
-                    latest.operating_mode === "AUTO" &&
-                    evaluation.alertCandidates.length > 0
+                    (latest.operating_mode === "AUTO" || newlyTripped)
                 ) {
-                    const oneMinAgo = new Date(Date.now() - 60_000).toISOString();
-                    const { data: recentAlerts } = await admin
-                        .from("alerts")
-                        .select("alert_type")
-                        .eq("device_id", device.id)
-                        .gte("ts", oneMinAgo);
+                    const candidateAlerts = [...evaluation.alertCandidates];
+                    if (
+                        newlyTripped &&
+                        !candidateAlerts.some((c) => c.severity === "CRITICAL")
+                    ) {
+                        candidateAlerts.push({
+                            severity: "CRITICAL",
+                            alert_type: "SAFETY_TRIP",
+                            message:
+                                resolvedTripReason ??
+                                "Automatic protection trip triggered (relay disconnected).",
+                        });
+                    }
+                    if (candidateAlerts.length > 0) {
+                        const oneMinAgo = new Date(Date.now() - 60_000).toISOString();
+                        const { data: recentAlerts } = await admin
+                            .from("alerts")
+                            .select("alert_type")
+                            .eq("device_id", device.id)
+                            .gte("ts", oneMinAgo);
 
-                    const recentTypes = new Set(
-                        (recentAlerts ?? []).map((a) => String(a.alert_type)),
-                    );
+                        const recentTypes = new Set(
+                            (recentAlerts ?? []).map((a) => String(a.alert_type)),
+                        );
 
-                    const toInsert = evaluation.alertCandidates
-                        .filter((c) => !recentTypes.has(c.alert_type))
-                        .map((c) => ({
-                            device_id: device.id,
-                            ts: latest.ts,
-                            severity: c.severity,
-                            alert_type: c.alert_type,
-                            message: c.message,
-                        }));
+                        const toInsert = candidateAlerts
+                            .filter((c) => !recentTypes.has(c.alert_type))
+                            .map((c) => ({
+                                device_id: device.id,
+                                ts: latest.ts,
+                                severity: c.severity,
+                                alert_type: c.alert_type,
+                                message: c.message,
+                            }));
 
-                    if (toInsert.length > 0) {
-                        await admin.from("alerts").insert(toInsert);
+                        if (toInsert.length > 0) {
+                            await admin.from("alerts").insert(toInsert);
+                        }
                     }
                 }
 
@@ -597,69 +792,51 @@ export async function POST(request: Request, context: RouteContext) {
                     });
                 }
                 await syncOfflineDatabaseToSupabase();
-            })().catch(() => undefined);
-
-            // Compact ~30-100 B response (eliminates ~1,200 B of unused prose over 9600 baud!)
-            const compactBody = resolvedCmd
-                ? {
-                      success: true,
-                      command: resolvedCmd,
-                  }
-                : { success: true, command: null };
-
-            const compactText = JSON.stringify(compactBody) + "\n";
-
-            return new NextResponse(compactText, {
-                status: 200,
-                headers: {
-                    "Content-Type": "application/json",
-                    "Content-Length": String(Buffer.byteLength(compactText)),
-                },
-            });
-        } catch (dbErr) {
-            if (isConnectivityError(dbErr)) {
-                for (const row of sensorRows) {
-                    await saveTelemetryOffline({
-                        device_id: device.id,
-                        device_code: device.device_code,
-                        ts: row.ts,
-                        voltage_v: row.voltage_v,
-                        current_a: row.current_a,
-                        temp_c: row.temp_c,
-                        power_w: row.power_w,
-                        energy_wh: row.energy_wh,
-                        relay_on: row.relay_on,
-                        buzzer_on: row.buzzer_on,
-                        led_state: row.led_state,
-                        operating_mode: row.operating_mode,
-                        safety_state: row.safety_state,
-                        uptime_s: row.uptime_s,
-                        is_scheduled_log: row.is_scheduled_log,
-                        sync_source: "OFFLINE_LOCAL",
-                        client_record_id: row.client_record_id,
-                        synced: false,
-                    });
+            } catch (dbErr) {
+                if (isConnectivityError(dbErr)) {
+                    for (const row of sensorRows) {
+                        await saveTelemetryOffline({
+                            device_id: device.id,
+                            device_code: device.device_code,
+                            ts: row.ts,
+                            voltage_v: row.voltage_v,
+                            current_a: row.current_a,
+                            temp_c: row.temp_c,
+                            power_w: row.power_w,
+                            energy_wh: row.energy_wh,
+                            relay_on: row.relay_on,
+                            buzzer_on: row.buzzer_on,
+                            led_state: row.led_state,
+                            operating_mode: row.operating_mode,
+                            safety_state: row.safety_state,
+                            uptime_s: row.uptime_s,
+                            is_scheduled_log: row.is_scheduled_log,
+                            sync_source: "OFFLINE_LOCAL",
+                            client_record_id: row.client_record_id,
+                            synced: false,
+                        }).catch(() => undefined);
+                    }
                 }
-
-                return NextResponse.json(
-                    {
-                        success: true,
-                        storedOffline: true,
-                        ingested: sensorRows.length,
-                        modeUpdated: isModeOnlyHeartbeat,
-                        message:
-                            "Online database unreachable; saved to local offline database for automatic sync.",
-                    },
-                    { status: 202 },
-                );
             }
+        })();
 
-            console.error("Device telemetry ingest error:", dbErr);
-            return NextResponse.json(
-                { error: "Failed to ingest device telemetry." },
-                { status: 500 },
-            );
-        }
+        // Compact ~30-100 B response returned IMMEDIATELY (~2 ms) without waiting on Supabase!
+        const compactBody = resolvedCmd
+            ? {
+                  success: true,
+                  command: resolvedCmd,
+              }
+            : { success: true, command: null };
+
+        const compactText = JSON.stringify(compactBody) + "\n";
+
+        return new NextResponse(compactText, {
+            status: 200,
+            headers: {
+                "Content-Type": "application/json",
+                "Content-Length": String(Buffer.byteLength(compactText)),
+            },
+        });
     } catch (error) {
         console.error("Unexpected device telemetry error:", error);
         return NextResponse.json(

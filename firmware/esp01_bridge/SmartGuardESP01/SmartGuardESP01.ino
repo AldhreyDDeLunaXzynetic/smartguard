@@ -48,9 +48,9 @@
 
 #define POLL_CMD_INTERVAL_MS    2500UL
 #define NET_STATUS_INTERVAL_MS  3000UL
-#define WIFI_RETRY_INTERVAL_MS  15000UL
+#define WIFI_RETRY_INTERVAL_MS  20000UL
 #define OFFLINE_SYNC_INTERVAL_MS 15000UL
-#define WAKE_PULSE_DURATION_MS  35UL     // <= 50 ms non-blocking interrupt pulse
+#define WAKE_PULSE_DURATION_MS  46UL     // <= 50 ms non-blocking interrupt pulse
 #define MAX_OFFLINE_QUEUE_LINES 750      // 750 x 3 min = 37.5 hours in 256 KB LittleFS (no SD card needed!)
 #define MAX_OFFLINE_SLEEP_LINES 100      // Stores 100 offline sleep/wake events during Wi-Fi outages
 #define OFFLINE_QUEUE_PATH      "/offline_tel.jsonl"
@@ -88,6 +88,7 @@ bool    uartInFrame = false;
 
 uint32_t lastCmdPollMs       = 0;
 uint32_t lastWifiAttemptMs   = 0;
+uint32_t lastWifiConnectedMs = 0;
 uint32_t lastOfflineSyncMs   = 0;
 uint32_t lastNetStatusPushMs = 0;
 uint32_t lastCloudOkMs       = 0;
@@ -101,10 +102,13 @@ uint32_t wakePulseStartMs  = 0;
 
 bool     arduinoSleeping    = false;
 String   pendingWakeCmdId   = "";
+uint32_t pendingWakeStartMs = 0;
+uint8_t  pendingWakeRetries = 0;
 String   lastHandledCmdId   = "";
 uint32_t lastHandledCmdMs   = 0;
 uint32_t bootNonce          = 0;
 uint32_t telemetrySeq       = 0;
+uint32_t lastTelTxMs         = 0;
 uint32_t lastOfflineTelMs   = 0;
 uint32_t offlineQueuedCount = 0;
 uint32_t offlineSleepCount  = 0;
@@ -132,7 +136,7 @@ void setDefaultConfig() {
   strncpy(cfg.deviceCode,  "SG-458357",                          sizeof(cfg.deviceCode) - 1);
   strncpy(cfg.deviceToken, "sgd_e436bd429a15a75935b378a73cfd9e730a3dbb496deaefac30e830637209c51e", sizeof(cfg.deviceToken) - 1);
   cfg.overVoltageV   = 250.0f;
-  cfg.underVoltageV  = 190.0f;
+  cfg.underVoltageV  = 210.0f;
   cfg.overCurrentA   = 10.0f;
   cfg.overTempC      = 60.0f;
   cfg.logIntervalSec = 180;
@@ -188,9 +192,15 @@ void pushThresholdsToArduino() {
 }
 
 void sendNetworkStatusToArduino(bool force) {
+  if (!force && arduinoSleeping) return;
   uint32_t now = millis();
-  bool wifiOk  = (WiFi.status() == WL_CONNECTED);
-  bool cloudOk = wifiOk && (lastCloudOkMs > 0) && ((now - lastCloudOkMs) < 20000UL);
+  bool rawWifiOk = (WiFi.status() == WL_CONNECTED);
+  if (rawWifiOk) {
+    lastWifiConnectedMs = now;
+  }
+  // Ignore brief STA beacon/AP-channel glitches (< 15 s) so Pro Mini doesn't flicker Yellow
+  bool wifiOk  = rawWifiOk || ((lastWifiConnectedMs > 0) && ((now - lastWifiConnectedMs) < 15000UL));
+  bool cloudOk = wifiOk && (lastCloudOkMs > 0) && ((now - lastCloudOkMs) < 30000UL);
 
   if (force ||
       wifiOk != lastSentWifiOk ||
@@ -594,7 +604,7 @@ void handleArduinoLine(char* line) {
     body += "\"buzzerOn\":" + String(atoi(bStr) ? "true" : "false") + ",";
     body += "\"ledState\":\"" + String(ledStr) + "\",";
     body += "\"ledBrightness\":" + String(atoi(briStr)) + ",";
-    body += "\"sensorsPowered\":true,";
+    body += "\"sensorsPowered\":" + String(strcmp(modeStr, "SLEEP") == 0 ? "false" : "true") + ",";
     body += "\"operatingMode\":\"" + String(modeStr) + "\",";
     body += "\"safetyState\":\"" + String(safeStr) + "\",";
     body += "\"isScheduledLog\":" + String(atoi(logStr) ? "true" : "false") + ",";
@@ -604,8 +614,13 @@ void handleArduinoLine(char* line) {
 
     String resp;
     String path = String("/api/device/") + cfg.deviceCode + "/telemetry";
+    lastTelTxMs = millis();
     int code = httpPostJson(path, body, resp);
-    if (code < 200 || code >= 300) {
+    if (code >= 200 && code < 300) {
+      if (resp.indexOf("\"command\":{\"") >= 0) {
+        processServerCommandJson(resp);
+      }
+    } else {
       // Save scheduled 3-5 min logs (or at most 1 entry per logIntervalSec) into ESP-01 LittleFS
       // so 5-second live dashboard pushes never exhaust flash during long Wi-Fi outages!
       bool isSched = (atoi(logStr) != 0);
@@ -683,6 +698,7 @@ void handleArduinoLine(char* line) {
     body += "\"current_a\":" + String(iStr) + ",";
     body += "\"power_w\":" + String(pStr) + ",";
     body += "\"temp_c\":" + String(tStr) + ",";
+    body += "\"temp_connected\":" + String(atof(tStr) > -55.0 ? "true" : "false") + ",";
     body += "\"sensors_powered\":" + String(atoi(pwrStr) ? "true" : "false");
     body += "}}";
 
@@ -696,13 +712,18 @@ void handleArduinoLine(char* line) {
 
     if (strcmp(evType, "SLEEP_START") == 0) {
       arduinoSleeping = true;
+      bool hasRelay = (arg2 != NULL && arg2[0] != '\0');
+      bool relayVal = hasRelay ? (atoi(arg2) != 0) : true;
       // Only send sleep-event for physical button trigger (web SLEEP_CMD ack already logs it)
       if (arg1 && strcmp(arg1, "WEB") != 0) {
         telemetrySeq++;
         String slpId = String("espslp_") + cfg.deviceCode + "_" +
                        String(bootNonce, HEX) + "_" + String(telemetrySeq);
-        String body = String("{\"event\":\"SLEEP_START\",\"triggerSource\":\"") + arg1 +
-                      "\",\"clientRecordId\":\"" + slpId + "\"}";
+        String body = String("{\"event\":\"SLEEP_START\",\"triggerSource\":\"") + arg1 + "\"";
+        if (hasRelay) {
+          body += String(",\"relayOn\":") + (relayVal ? "true" : "false");
+        }
+        body += ",\"clientRecordId\":\"" + slpId + "\"}";
         String resp;
         int code = httpPostJson(String("/api/device/") + cfg.deviceCode + "/sleep-event", body, resp);
         if (code < 200 || code >= 300) {
@@ -710,13 +731,19 @@ void handleArduinoLine(char* line) {
         }
       }
     } else if (strcmp(evType, "WAKE") == 0) {
-      arduinoSleeping = false;
+      arduinoSleeping    = false;
+      pendingWakeRetries = 0;
+      bool hasRelay = (arg2 != NULL && arg2[0] != '\0');
+      bool relayVal = hasRelay ? (atoi(arg2) != 0) : true;
       if (pendingWakeCmdId.length() > 0) {
         // Complete the web WAKE_CMD now that Arduino confirmed wake via interrupt!
         String body = "{";
         body += "\"commandId\":\"" + pendingWakeCmdId + "\",";
         body += "\"status\":\"ACKNOWLEDGED\",";
         body += "\"operatingMode\":\"AUTO\",";
+        if (hasRelay) {
+          body += String("\"relayOn\":") + (relayVal ? "true" : "false") + ",";
+        }
         body += "\"isSleeping\":false,";
         body += "\"sensorsPowered\":true,";
         body += "\"ledState\":\"GREEN\",";
@@ -731,8 +758,11 @@ void handleArduinoLine(char* line) {
         telemetrySeq++;
         String slpId = String("espslp_") + cfg.deviceCode + "_" +
                        String(bootNonce, HEX) + "_" + String(telemetrySeq);
-        String body = "{\"event\":\"WAKE\",\"wakeSource\":\"" + wakeSrc +
-                      "\",\"clientRecordId\":\"" + slpId + "\"}";
+        String body = "{\"event\":\"WAKE\",\"wakeSource\":\"" + wakeSrc + "\"";
+        if (hasRelay) {
+          body += String(",\"relayOn\":") + (relayVal ? "true" : "false");
+        }
+        body += ",\"clientRecordId\":\"" + slpId + "\"}";
         String resp;
         int code = httpPostJson(String("/api/device/") + cfg.deviceCode + "/sleep-event", body, resp);
         if (code < 200 || code >= 300) {
@@ -740,11 +770,22 @@ void handleArduinoLine(char* line) {
         }
       }
     } else if (strcmp(evType, "MODE") == 0 && arg1) {
-      // Hardware button changed mode between AUTO / MAINTENANCE -> push heartbeat
-      String body = "{\"operatingMode\":\"" + String(arg1) + "\",\"syncSource\":\"HARDWARE_BUTTON\"}";
+      // Hardware button changed mode -> push full state heartbeat
+      char* relayStr = strtok(NULL, ",");
+      char* buzzStr  = strtok(NULL, ",");
+      char* ledStr   = strtok(NULL, ",");
+      char* briStr   = strtok(NULL, ",");
+      char* safeStr  = strtok(NULL, ",");
+      String src     = arg2 ? String(arg2) : String("HARDWARE_BUTTON");
+      String body    = "{\"operatingMode\":\"" + String(arg1) + "\",\"syncSource\":\"" + src + "\"";
+      if (relayStr) body += String(",\"relayOn\":") + (atoi(relayStr) ? "true" : "false");
+      if (buzzStr)  body += String(",\"buzzerOn\":") + (atoi(buzzStr) ? "true" : "false");
+      if (ledStr)   body += ",\"ledState\":\"" + String(ledStr) + "\"";
+      if (briStr)   body += ",\"ledBrightness\":" + String(atoi(briStr));
+      if (safeStr)  body += ",\"safetyState\":\"" + String(safeStr) + "\"";
+      body += "}";
       String resp;
       httpPostJson(String("/api/device/") + cfg.deviceCode + "/telemetry", body, resp);
-      (void)arg2;
     }
   }
 }
@@ -785,16 +826,8 @@ void pollArduinoUart() {
  * POLL WEBSITE PENDING COMMANDS (RUNS EVEN WHILE ARDUINO SLEEPS!)
  * ============================================================================ */
 
-void pollWebsiteCommands() {
-  if (WiFi.status() != WL_CONNECTED || strlen(cfg.deviceToken) < 10) return;
-
-  String resp;
-  int code = httpGetJson(
-    String("/api/device/") + cfg.deviceCode + "/pending-command",
-    resp
-  );
-
-  if (code != 200 || resp.indexOf("\"command\":null") >= 0) {
+void processServerCommandJson(const String& resp) {
+  if (resp.indexOf("\"command\":null") >= 0) {
     return;
   }
 
@@ -810,7 +843,9 @@ void pollWebsiteCommands() {
 
   if (cmdType == "WAKE_CMD") {
     if (arduinoSleeping) {
-      pendingWakeCmdId = cmdId;
+      pendingWakeCmdId   = cmdId;
+      pendingWakeStartMs = millis();
+      pendingWakeRetries = 0;
       triggerArduinoWakeInterrupt(); // Hardware interrupt wake!
     } else {
       // Arduino is already awake — forward WAKE_CMD so it returns to AUTO and ACKs
@@ -829,6 +864,22 @@ void pollWebsiteCommands() {
 
   // Forward command frame to Arduino Pro Mini over UART
   sendFrameToArduino("CMD," + cmdId + "," + cmdType + "," + cmdVal);
+}
+
+void pollWebsiteCommands() {
+  if (WiFi.status() != WL_CONNECTED || strlen(cfg.deviceToken) < 10) return;
+
+  String resp;
+  int code = httpGetJson(
+    String("/api/device/") + cfg.deviceCode + "/pending-command",
+    resp
+  );
+
+  if (code != 200 || resp.indexOf("\"command\":null") >= 0) {
+    return;
+  }
+
+  processServerCommandJson(resp);
 }
 
 /* ============================================================================
@@ -947,15 +998,17 @@ void setup() {
   recountOfflineQueue();
   loadConfigFromEeprom();
 
-  // Dual AP + STA mode: AP portal stays reachable at 192.168.4.1 for EEPROM config
+  // Dual AP + STA mode: disable modem-sleep & hold steady 18.5 dBm RF for rock-solid STA link
   WiFi.persistent(false);
+  WiFi.setSleepMode(WIFI_NONE_SLEEP);
+  WiFi.setOutputPower(18.5f);
   WiFi.setAutoReconnect(true);
   WiFi.mode(WIFI_AP_STA);
-  WiFi.softAP(AP_SSID, AP_PASS);
 
   if (strlen(cfg.wifiSsid) > 0 && strcmp(cfg.wifiSsid, "YOUR_WIFI_SSID") != 0) {
     WiFi.begin(cfg.wifiSsid, cfg.wifiPass);
   }
+  WiFi.softAP(AP_SSID, AP_PASS);
   lastWifiAttemptMs = millis();
 
   webServer.on("/", HTTP_GET, handlePortalRoot);
@@ -973,8 +1026,18 @@ void loop() {
   // 1. Handle AP configuration web server requests
   webServer.handleClient();
 
-  // 2. Finish active 35 ms wake interrupt pulse non-blockingly
+  // 2. Finish active 46 ms wake interrupt pulse non-blockingly & retry once if needed
   updateWakePulse();
+  if (pendingWakeCmdId.length() > 0 && arduinoSleeping && !wakePulseActive &&
+      (now - pendingWakeStartMs >= 2500UL)) {
+    if (pendingWakeRetries < 2) {
+      pendingWakeRetries++;
+      pendingWakeStartMs = now;
+      triggerArduinoWakeInterrupt();
+    } else {
+      pendingWakeCmdId = "";
+    }
+  }
 
   // 3. Read incoming telemetry / ack / sleep events from Arduino Pro Mini
   pollArduinoUart();
@@ -982,17 +1045,22 @@ void loop() {
   // 4. Push live Wi-Fi / Website status ($NET) to Pro Mini so its LEDs reflect connectivity
   sendNetworkStatusToArduino(false);
 
-  // 4. Reconnect STA non-blockingly if Wi-Fi drops
-  if (WiFi.status() != WL_CONNECTED &&
+  // 4. Reconnect STA non-blockingly only if genuinely disconnected > 20 s since last link
+  wl_status_t wst = WiFi.status();
+  if (wst != WL_CONNECTED &&
+      wst != WL_IDLE_STATUS &&
       strlen(cfg.wifiSsid) > 0 &&
       strcmp(cfg.wifiSsid, "YOUR_WIFI_SSID") != 0 &&
+      (lastWifiConnectedMs == 0 || (now - lastWifiConnectedMs >= WIFI_RETRY_INTERVAL_MS)) &&
       (now - lastWifiAttemptMs >= WIFI_RETRY_INTERVAL_MS)) {
     lastWifiAttemptMs = now;
     WiFi.begin(cfg.wifiSsid, cfg.wifiPass);
   }
 
-  // 5. Poll website for pending commands (ESP-01 stays awake even during Arduino SLEEP!)
-  if (now - lastCmdPollMs >= POLL_CMD_INTERVAL_MS) {
+  // 5. Poll /pending-command directly only when asleep or telemetry has been idle > 6.5 s
+  //    (when awake, POST /telemetry already delivers commands on its HTTP 200 reply!)
+  if ((arduinoSleeping || lastTelTxMs == 0 || (now - lastTelTxMs >= 6500UL)) &&
+      (now - lastCmdPollMs >= POLL_CMD_INTERVAL_MS)) {
     lastCmdPollMs = now;
     pollWebsiteCommands();
   }

@@ -12,14 +12,18 @@ import {
 } from "react";
 
 import {
+    Activity,
     AlertTriangle,
+    BellRing,
     CheckCircle2,
     ChevronDown,
     CircleOff,
     Clock3,
     Cpu,
     History,
+    Lightbulb,
     LoaderCircle,
+    Moon,
     Plug,
     Power,
     RefreshCcw,
@@ -27,9 +31,12 @@ import {
     RotateCcw,
     ShieldAlert,
     ShieldCheck,
+    Sliders,
+    Sun,
     Trash2,
     Wifi,
     WifiOff,
+    Wrench,
     XCircle,
 } from "lucide-react";
 
@@ -72,6 +79,30 @@ export type CommandDevice = {
 
     last_seen:
     | string
+    | null;
+
+    operating_mode?:
+    | string
+    | null;
+
+    is_sleeping?:
+    | boolean
+    | null;
+
+    buzzer_on?:
+    | boolean
+    | null;
+
+    led_state?:
+    | string
+    | null;
+
+    led_brightness?:
+    | number
+    | null;
+
+    log_interval_s?:
+    | number
     | null;
 
     firmware_version:
@@ -135,10 +166,26 @@ type Props = {
 type SmartGuardCommand =
     | "TURN_ON"
     | "TURN_OFF"
-    | "RESET_TRIP";
+    | "RESET_TRIP"
+    | "SET_MODE_AUTO"
+    | "SET_MODE_MAINTENANCE"
+    | "SLEEP_CMD"
+    | "WAKE_CMD"
+    | "READ_SENSORS"
+    | "TEST_BUZZER_ON"
+    | "TEST_BUZZER_OFF"
+    | "TEST_BUZZER_BEEP"
+    | "TEST_LED_OFF"
+    | "TEST_LED_RED"
+    | "TEST_LED_GREEN"
+    | "TEST_LED_YELLOW"
+    | "TEST_LED_PWM"
+    | "SET_LOG_INTERVAL";
 
 const ONLINE_THRESHOLD_MS =
     30_000;
+const SLEEP_ONLINE_THRESHOLD_MS =
+    240_000;
 
 /*
  * ============================================================
@@ -322,12 +369,26 @@ export default function CommandsClient({
         selectedRole ===
         "owner";
 
+    const operatingMode = (
+        selectedDevice?.operating_mode ??
+        (selectedDevice?.is_sleeping ? "SLEEP" : "AUTO")
+    )
+        .toString()
+        .trim()
+        .toUpperCase();
+
+    const isSleeping =
+        Boolean(selectedDevice?.is_sleeping) || operatingMode === "SLEEP";
+
+    const isMaintenance = operatingMode === "MAINTENANCE" && !isSleeping;
+
     const online =
         selectedDevice &&
         nowMs > 0 &&
         isFresh(
             selectedDevice.last_seen,
             nowMs,
+            isSleeping ? SLEEP_ONLINE_THRESHOLD_MS : ONLINE_THRESHOLD_MS,
         );
 
     const safetyState =
@@ -336,6 +397,24 @@ export default function CommandsClient({
                 ?.safety_state ??
             "UNKNOWN"
         ).toUpperCase();
+
+    const [ledBrightnessOverride, setLedBrightnessOverride] = useState<{
+        deviceId: string;
+        value: number;
+    } | null>(null);
+    const [logIntervalOverride, setLogIntervalOverride] = useState<{
+        deviceId: string;
+        value: number;
+    } | null>(null);
+
+    const ledBrightnessDraft =
+        ledBrightnessOverride && ledBrightnessOverride.deviceId === selectedDevice?.id
+            ? ledBrightnessOverride.value
+            : (selectedDevice?.led_brightness ?? 100);
+    const logIntervalDraft =
+        logIntervalOverride && logIntervalOverride.deviceId === selectedDevice?.id
+            ? logIntervalOverride.value
+            : (selectedDevice?.log_interval_s ?? 180);
 
     /*
      * =========================================================
@@ -366,11 +445,8 @@ export default function CommandsClient({
         );
 
     /*
-     * TURN ON is intentionally more restrictive.
-     * Also disabled whenever the relay is already ON.
-     *
-     * Browser-side checks are UX only.
-     * The API repeats every security/safety check.
+     * TURN ON allows MAINTENANCE bypass and reachable SLEEP/AUTO devices,
+     * matching /api/commands/route.ts server checks.
      */
     const canTurnOn =
         Boolean(
@@ -378,25 +454,21 @@ export default function CommandsClient({
             isOwner &&
             !selectedDevice.relay_on &&
             !selectedPendingTypes.has("TURN_ON") &&
-            selectedDevice
-                .remote_on_allowed &&
-            online &&
-            safetyState ===
-            "NORMAL",
+            (isMaintenance ||
+                (selectedDevice.remote_on_allowed &&
+                    Boolean(online) &&
+                    safetyState === "NORMAL")),
         );
 
     const canResetTrip =
         Boolean(
             selectedDevice &&
             isOwner &&
-            online &&
             !selectedPendingTypes.has("RESET_TRIP") &&
-            (
-                safetyState ===
-                "TRIPPED" ||
-                safetyState ===
-                "FAULT"
-            ),
+            (isMaintenance ||
+                (Boolean(online) &&
+                    (safetyState === "TRIPPED" ||
+                        safetyState === "FAULT"))),
         );
 
     /*
@@ -498,7 +570,7 @@ export default function CommandsClient({
                     return;
                 }
 
-                const {
+                let {
                     data,
                     error,
                 } =
@@ -516,6 +588,12 @@ export default function CommandsClient({
                             relay_on,
                             safety_state,
                             trip_reason,
+                            operating_mode,
+                            is_sleeping,
+                            buzzer_on,
+                            led_state,
+                            led_brightness,
+                            log_interval_s,
                             last_seen,
                             firmware_version
                             `,
@@ -524,6 +602,32 @@ export default function CommandsClient({
                             "id",
                             ids,
                         );
+
+                if (
+                    error &&
+                    (error.code === "42703" ||
+                        String(error.message).includes("column"))
+                ) {
+                    const legacyRes = await supabase
+                        .from("devices")
+                        .select(
+                            `
+                            id,
+                            device_code,
+                            name,
+                            location,
+                            remote_on_allowed,
+                            relay_on,
+                            safety_state,
+                            trip_reason,
+                            last_seen,
+                            firmware_version
+                            `,
+                        )
+                        .in("id", ids);
+                    data = legacyRes.data as typeof data;
+                    error = legacyRes.error;
+                }
 
                 if (
                     error
@@ -733,6 +837,8 @@ export default function CommandsClient({
     async function submitCommand(
         command:
             SmartGuardCommand,
+        value?:
+            string | number,
     ) {
         if (
             !selectedDevice
@@ -767,6 +873,8 @@ export default function CommandsClient({
                                     selectedDevice.id,
 
                                 command,
+
+                                ...(value !== undefined ? { value } : {}),
                             }),
                     },
                 );
@@ -789,6 +897,12 @@ export default function CommandsClient({
                     createdCmd,
                     ...current.filter((item) => item.id !== createdCmd.id),
                 ]);
+            }
+
+            if (command === "TEST_LED_PWM") {
+                setLedBrightnessOverride(null);
+            } else if (command === "SET_LOG_INTERVAL") {
+                setLogIntervalOverride(null);
             }
 
             setNotice(
@@ -1194,11 +1308,17 @@ export default function CommandsClient({
                                         online,
                                     )
                                 }
+                                sleeping={isSleeping}
                             />
 
                         </div>
 
-                        <div className="mt-6 grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
+                        <div className="mt-6 grid gap-3 sm:grid-cols-2 xl:grid-cols-6">
+
+                            <DeviceState
+                                label="Mode"
+                                value={operatingMode}
+                            />
 
                             <DeviceState
                                 label="Relay"
@@ -1217,10 +1337,26 @@ export default function CommandsClient({
                             />
 
                             <DeviceState
+                                label="Status LED"
+                                value={
+                                    String(
+                                        selectedDevice.led_state ??
+                                            (isSleeping
+                                                ? "OFF"
+                                                : isMaintenance
+                                                  ? "YELLOW"
+                                                  : "GREEN"),
+                                    ).toUpperCase()
+                                }
+                            />
+
+                            <DeviceState
                                 label="Remote ON"
                                 value={
-                                    selectedDevice.remote_on_allowed
-                                        ? "Allowed"
+                                    selectedDevice.remote_on_allowed || isMaintenance
+                                        ? isMaintenance && !selectedDevice.remote_on_allowed
+                                            ? "Maint. Bypass"
+                                            : "Allowed"
                                         : "Disabled"
                                 }
                             />
@@ -1271,9 +1407,13 @@ export default function CommandsClient({
                                 }
                                 label="Connection"
                                 value={
-                                    online
-                                        ? "Online"
-                                        : "Offline"
+                                    isSleeping
+                                        ? online
+                                            ? "Sleeping (3-min cycle)"
+                                            : "Sleeping (Stale)"
+                                        : online
+                                          ? "Online"
+                                          : "Offline"
                                 }
                             />
 
@@ -1390,6 +1530,7 @@ export default function CommandsClient({
                                       isOwner,
                                       Boolean(online),
                                       safetyState,
+                                      isMaintenance,
                                   )
                         }
                         onClick={() =>
@@ -1406,20 +1547,21 @@ export default function CommandsClient({
                             <RotateCcw className="size-5" />
                         }
                         title="Reset Trip"
-                        description="Request local protection to clear a trip only when the hardware considers reset safe."
+                        description="Clear the protection trip, automatically re-close the relay, and wait 5s for readings to stabilize (220–240 V)."
                         enabled={
                             canResetTrip
                         }
                         buttonLabel="Request Reset"
                         buttonTone="neutral"
                         reason={
-                            getResetBlockReason(
-                                isOwner,
-                                Boolean(
-                                    online,
-                                ),
-                                safetyState,
-                            )
+                            selectedPendingTypes.has("RESET_TRIP")
+                                ? "A Reset Trip request is already pending."
+                                : getResetBlockReason(
+                                      isOwner,
+                                      Boolean(online),
+                                      safetyState,
+                                      isMaintenance,
+                                  )
                         }
                         onClick={() =>
                             setConfirmation(
@@ -1427,6 +1569,305 @@ export default function CommandsClient({
                             )
                         }
                     />
+
+                </div>
+
+            </section>
+
+            {/* ==================================================
+                MODES, SENSORS & ACTUATORS (ALL MODES)
+            ================================================== */}
+
+            <section className="grid gap-4 lg:grid-cols-2">
+
+                {/* OPERATING MODES & LOGGING */}
+                <div className="rounded-[16px] border border-[#D9E1DE] bg-white p-5 sm:p-6">
+
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div>
+                            <h3 className="text-[15px] font-semibold text-[#17211D]">
+                                Operating Modes & Sensors
+                            </h3>
+                            <p className="mt-1 text-[11px] text-[#82938C]">
+                                Switch controller operating modes, wake from sleep, or request an immediate sensor read.
+                            </p>
+                        </div>
+                        <span className="rounded-full bg-[#F2F5F4] px-2.5 py-1 font-mono text-[10px] font-semibold text-[#33413C]">
+                            {operatingMode}
+                        </span>
+                    </div>
+
+                    <div className="mt-4 grid gap-2 sm:grid-cols-2">
+                        <button
+                            type="button"
+                            disabled={
+                                !isOwner ||
+                                submitting ||
+                                (operatingMode === "AUTO" && !isSleeping) ||
+                                selectedPendingTypes.has("SET_MODE_AUTO")
+                            }
+                            onClick={() => void submitCommand("SET_MODE_AUTO")}
+                            className="inline-flex h-10 items-center justify-center gap-2 rounded-[9px] bg-[#007A58] px-3 text-[11px] font-semibold text-white transition hover:bg-[#00664A] disabled:cursor-not-allowed disabled:opacity-45"
+                        >
+                            <ShieldCheck className="size-4" />
+                            {operatingMode === "AUTO" && !isSleeping ? "AUTO Active ●" : "Switch to AUTO"}
+                        </button>
+
+                        <button
+                            type="button"
+                            disabled={
+                                !isOwner ||
+                                submitting ||
+                                isMaintenance ||
+                                selectedPendingTypes.has("SET_MODE_MAINTENANCE")
+                            }
+                            onClick={() => void submitCommand("SET_MODE_MAINTENANCE")}
+                            className="inline-flex h-10 items-center justify-center gap-2 rounded-[9px] bg-[#1D4ED8] px-3 text-[11px] font-semibold text-white transition hover:bg-[#1E40AF] disabled:cursor-not-allowed disabled:opacity-45"
+                        >
+                            <Wrench className="size-4" />
+                            {isMaintenance ? "MAINTENANCE Active ●" : "Switch to MAINTENANCE"}
+                        </button>
+
+                        <button
+                            type="button"
+                            disabled={
+                                !isOwner ||
+                                submitting ||
+                                isSleeping ||
+                                selectedPendingTypes.has("SLEEP_CMD")
+                            }
+                            onClick={() => void submitCommand("SLEEP_CMD")}
+                            className="inline-flex h-10 items-center justify-center gap-2 rounded-[9px] bg-[#312E81] px-3 text-[11px] font-semibold text-white transition hover:bg-[#3730A3] disabled:cursor-not-allowed disabled:opacity-45"
+                        >
+                            <Moon className="size-4" />
+                            {isSleeping ? "Sleeping ●" : "Enter Deep Sleep"}
+                        </button>
+
+                        <button
+                            type="button"
+                            disabled={
+                                !isOwner ||
+                                submitting ||
+                                !isSleeping ||
+                                selectedPendingTypes.has("WAKE_CMD")
+                            }
+                            onClick={() => void submitCommand("WAKE_CMD")}
+                            className="inline-flex h-10 items-center justify-center gap-2 rounded-[9px] border border-[#D9E1DE] bg-white px-3 text-[11px] font-semibold text-[#17211D] transition hover:bg-[#F2F5F4] disabled:cursor-not-allowed disabled:opacity-45"
+                        >
+                            <Sun className="size-4" />
+                            {!isSleeping ? "Controller Awake" : "Wake Controller"}
+                        </button>
+                    </div>
+
+                    <div className="mt-4 flex flex-wrap items-center gap-2 border-t border-[#E6ECE9] pt-4">
+                        <button
+                            type="button"
+                            disabled={
+                                !isOwner ||
+                                submitting ||
+                                selectedPendingTypes.has("READ_SENSORS")
+                            }
+                            onClick={() => void submitCommand("READ_SENSORS")}
+                            className="inline-flex h-9 items-center gap-1.5 rounded-[8px] border border-[#D9E1DE] bg-white px-3 text-[11px] font-semibold text-[#17211D] transition hover:bg-[#F2F5F4] disabled:cursor-not-allowed disabled:opacity-45"
+                        >
+                            <Activity className="size-3.5 text-[#007A58]" />
+                            {selectedPendingTypes.has("READ_SENSORS")
+                                ? "Reading Sensors..."
+                                : "Read Sensors Now"}
+                        </button>
+
+                        <div className="ml-auto flex items-center gap-2">
+                            <select
+                                aria-label="Data log interval"
+                                value={logIntervalDraft}
+                                disabled={!isOwner || submitting}
+                                onChange={(e) =>
+                                    setLogIntervalOverride({
+                                        deviceId: selectedDevice.id,
+                                        value: Number(e.target.value),
+                                    })
+                                }
+                                className="h-9 rounded-[8px] border border-[#D9E1DE] bg-white px-2.5 text-[11px] text-[#33413C]"
+                            >
+                                <option value={180}>3 min log (180s)</option>
+                                <option value={240}>4 min log (240s)</option>
+                                <option value={300}>5 min log (300s)</option>
+                            </select>
+                            <button
+                                type="button"
+                                disabled={
+                                    !isOwner ||
+                                    submitting ||
+                                    logIntervalDraft === (selectedDevice.log_interval_s ?? 180) ||
+                                    selectedPendingTypes.has("SET_LOG_INTERVAL")
+                                }
+                                onClick={() =>
+                                    void submitCommand("SET_LOG_INTERVAL", logIntervalDraft)
+                                }
+                                className="h-9 rounded-[8px] bg-[#007A58] px-3 text-[11px] font-semibold text-white transition hover:bg-[#00664A] disabled:cursor-not-allowed disabled:opacity-45"
+                            >
+                                Set Interval
+                            </button>
+                        </div>
+                    </div>
+
+                </div>
+
+                {/* ACTUATOR CONTROLS (BUZZER & LED IN BOTH AUTO AND MAINTENANCE) */}
+                <div className="rounded-[16px] border border-[#D9E1DE] bg-white p-5 sm:p-6">
+
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div>
+                            <h3 className="text-[15px] font-semibold text-[#17211D]">
+                                Buzzer & Status LED Controls
+                            </h3>
+                            <p className="mt-1 text-[11px] text-[#82938C]">
+                                Works in both AUTO and MAINTENANCE modes (wake from SLEEP first).
+                            </p>
+                        </div>
+                        <span className="inline-flex items-center gap-1 rounded-full bg-[#F2F5F4] px-2.5 py-1 text-[10px] font-semibold text-[#33413C]">
+                            <Lightbulb className="size-3" />
+                            {String(selectedDevice.led_state ?? "GREEN").toUpperCase()} ·{" "}
+                            {selectedDevice.led_brightness ?? 100}%
+                        </span>
+                    </div>
+
+                    <div className="mt-4 flex flex-wrap items-center gap-1.5">
+                        <span className="mr-1 text-[11px] font-semibold text-[#33413C]">
+                            Buzzer:
+                        </span>
+                        <button
+                            type="button"
+                            disabled={
+                                !isOwner ||
+                                submitting ||
+                                isSleeping ||
+                                selectedPendingTypes.has("TEST_BUZZER_BEEP")
+                            }
+                            onClick={() => void submitCommand("TEST_BUZZER_BEEP")}
+                            className="inline-flex h-8 items-center gap-1 rounded-[7px] bg-[#007A58] px-2.5 text-[11px] font-semibold text-white hover:bg-[#00664A] disabled:cursor-not-allowed disabled:opacity-45"
+                        >
+                            <BellRing className="size-3" />
+                            3x Beep
+                        </button>
+                        <button
+                            type="button"
+                            disabled={
+                                !isOwner ||
+                                submitting ||
+                                isSleeping ||
+                                Boolean(selectedDevice.buzzer_on) ||
+                                selectedPendingTypes.has("TEST_BUZZER_ON")
+                            }
+                            onClick={() => void submitCommand("TEST_BUZZER_ON")}
+                            className="h-8 rounded-[7px] border border-[#D9E1DE] bg-white px-2.5 text-[11px] font-semibold text-[#33413C] hover:bg-[#F2F5F4] disabled:cursor-not-allowed disabled:opacity-45"
+                        >
+                            {selectedDevice.buzzer_on ? "ON ●" : "ON"}
+                        </button>
+                        <button
+                            type="button"
+                            disabled={
+                                !isOwner ||
+                                submitting ||
+                                isSleeping ||
+                                !selectedDevice.buzzer_on ||
+                                selectedPendingTypes.has("TEST_BUZZER_OFF")
+                            }
+                            onClick={() => void submitCommand("TEST_BUZZER_OFF")}
+                            className="h-8 rounded-[7px] border border-[#D9E1DE] bg-white px-2.5 text-[11px] font-semibold text-[#33413C] hover:bg-[#F2F5F4] disabled:cursor-not-allowed disabled:opacity-45"
+                        >
+                            {!selectedDevice.buzzer_on ? "OFF ●" : "OFF"}
+                        </button>
+                    </div>
+
+                    <div className="mt-3 flex flex-wrap items-center gap-1.5">
+                        <span className="mr-1 text-[11px] font-semibold text-[#33413C]">
+                            LED Color:
+                        </span>
+                        {(
+                            [
+                                ["TEST_LED_RED", "RED", "Red", "bg-[#DC2626] text-white"],
+                                ["TEST_LED_YELLOW", "YELLOW", "Yellow", "bg-[#D97706] text-white"],
+                                ["TEST_LED_GREEN", "GREEN", "Green", "bg-[#059669] text-white"],
+                                ["TEST_LED_OFF", "OFF", "OFF", "bg-[#33413C] text-white"],
+                            ] as const
+                        ).map(([cmd, colorKey, label, cls]) => {
+                            const currentLed = String(selectedDevice.led_state ?? "GREEN").toUpperCase();
+                            const isLit = currentLed === colorKey;
+                            return (
+                                <button
+                                    key={cmd}
+                                    type="button"
+                                    disabled={
+                                        !isOwner ||
+                                        submitting ||
+                                        isSleeping ||
+                                        isLit ||
+                                        selectedPendingTypes.has(cmd)
+                                    }
+                                    onClick={() => void submitCommand(cmd)}
+                                    className={`h-8 rounded-[7px] px-3 text-[11px] font-semibold transition hover:opacity-90 disabled:cursor-not-allowed ${cls} ${
+                                        isLit
+                                            ? "ring-2 ring-[#17211D] ring-offset-2 opacity-100"
+                                            : "opacity-85 disabled:opacity-45"
+                                    }`}
+                                >
+                                    {label}
+                                    {isLit ? " ●" : ""}
+                                </button>
+                            );
+                        })}
+                    </div>
+
+                    <div className="mt-3 flex flex-wrap items-center gap-3 rounded-[9px] bg-[#F7F9F8] p-3">
+                        <Sliders className="size-4 text-[#007A58]" />
+                        <label
+                            htmlFor="commands-led-pwm"
+                            className="text-[11px] font-medium text-[#33413C]"
+                        >
+                            PWM: <strong>{ledBrightnessDraft}%</strong>
+                        </label>
+                        <input
+                            id="commands-led-pwm"
+                            type="range"
+                            min={0}
+                            max={100}
+                            step={5}
+                            disabled={!isOwner || isSleeping || submitting}
+                            value={ledBrightnessDraft}
+                            onChange={(e) =>
+                                setLedBrightnessOverride({
+                                    deviceId: selectedDevice.id,
+                                    value: Number(e.target.value),
+                                })
+                            }
+                            className="flex-1 accent-[#007A58] disabled:opacity-50"
+                        />
+                        <button
+                            type="button"
+                            disabled={
+                                !isOwner ||
+                                submitting ||
+                                isSleeping ||
+                                ledBrightnessDraft === (selectedDevice.led_brightness ?? 100) ||
+                                selectedPendingTypes.has("TEST_LED_PWM")
+                            }
+                            onClick={() => void submitCommand("TEST_LED_PWM", ledBrightnessDraft)}
+                            className="h-8 rounded-[7px] bg-[#007A58] px-3 text-[11px] font-semibold text-white hover:bg-[#00664A] disabled:cursor-not-allowed disabled:opacity-45"
+                        >
+                            Apply PWM
+                        </button>
+                    </div>
+
+                    {isSleeping ? (
+                        <p className="mt-2.5 text-[10px] text-[#82938C]">
+                            Controller is in SLEEP mode. Wake it above to test the buzzer or LEDs.
+                        </p>
+                    ) : (
+                        <p className="mt-2.5 text-[10px] text-[#82938C]">
+                            PWM brightness dims Red (D5) &amp; Yellow (D6); Green (D7) is ON/OFF only.
+                        </p>
+                    )}
 
                 </div>
 
@@ -2122,27 +2563,29 @@ function DeviceState({
 
 function ConnectionBadge({
     online,
+    sleeping = false,
 }: {
-    online:
-    boolean;
+    online: boolean;
+    sleeping?: boolean;
 }) {
+    const label = sleeping ? (online ? "Sleeping" : "Sleeping (Stale)") : online ? "Online" : "Offline";
+    const toneClass = sleeping && online
+        ? "bg-[#EEF2FF] text-[#3730A3]"
+        : online
+          ? "bg-[#ECFDF7] text-[#007A58]"
+          : "bg-[#F2F5F4] text-[#66736E]";
+    const dotClass = sleeping && online
+        ? "bg-[#6366F1]"
+        : online
+          ? "bg-[#10B981]"
+          : "bg-[#9CA3AF]";
+
     return (
         <span
-            className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[9px] font-semibold ${online
-                ? "bg-[#ECFDF7] text-[#007A58]"
-                : "bg-[#F2F5F4] text-[#66736E]"
-                }`}
+            className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[9px] font-semibold ${toneClass}`}
         >
-            <span
-                className={`size-1.5 rounded-full ${online
-                    ? "bg-[#10B981]"
-                    : "bg-[#9CA3AF]"
-                    }`}
-            />
-
-            {online
-                ? "Online"
-                : "Offline"}
+            <span className={`size-1.5 rounded-full ${dotClass}`} />
+            {label}
         </span>
     );
 }
@@ -2312,6 +2755,8 @@ function isFresh(
         | null,
     now:
         number,
+    thresholdMs:
+        number = ONLINE_THRESHOLD_MS,
 ) {
     if (!value) {
         return false;
@@ -2333,7 +2778,7 @@ function isFresh(
     return (
         now -
         timestamp <=
-        ONLINE_THRESHOLD_MS
+        thresholdMs
     );
 }
 
@@ -2372,6 +2817,7 @@ function getTurnOnBlockReason(
         boolean,
     safetyState:
         string,
+    isMaintenance = false,
 ) {
     if (!owner) {
         return "Owner access is required to request TURN ON.";
@@ -2379,6 +2825,10 @@ function getTurnOnBlockReason(
 
     if (device.relay_on) {
         return "Relay is already ON.";
+    }
+
+    if (isMaintenance) {
+        return null;
     }
 
     if (
@@ -2408,9 +2858,14 @@ function getResetBlockReason(
         boolean,
     safetyState:
         string,
+    isMaintenance = false,
 ) {
     if (!owner) {
         return "Owner access is required to reset a protection trip.";
+    }
+
+    if (isMaintenance) {
+        return null;
     }
 
     if (!online) {

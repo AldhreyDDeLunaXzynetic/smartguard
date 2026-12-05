@@ -12,6 +12,7 @@ export default function ServiceWorkerRegister() {
             navigator.serviceWorker
                 .register("/sw.js", { scope: "/" })
                 .then((registration) => {
+                    void registration.update().catch(() => {});
                     // Check for background updates
                     registration.addEventListener("updatefound", () => {
                         const installingWorker = registration.installing;

@@ -43,6 +43,13 @@ import {
     evaluateRecommendations,
     type OperatingMode,
 } from "@/lib/recommendations";
+import {
+    evaluateDeviceSensorHealth,
+    normalizeCurrentReading,
+    normalizePowerReading,
+    normalizeTempReading,
+    normalizeVoltageReading,
+} from "@/lib/sensor-health";
 import { createClient } from "@/lib/supabase/client";
 
 export type OperationsDeviceState = {
@@ -90,6 +97,7 @@ export type DataLogEntry = {
     safety_state?: string | null;
     is_scheduled_log?: boolean | null;
     sync_source?: string | null;
+    client_record_id?: string | null;
     _offlinePending?: boolean;
 };
 
@@ -138,10 +146,14 @@ type CommandItem = {
 
 export type SensorCheckSnapshot = {
     ts: string;
-    voltage_v?: number;
-    current_a?: number;
-    power_w?: number;
-    temp_c?: number;
+    voltage_v?: number | null;
+    current_a?: number | null;
+    power_w?: number | null;
+    temp_c?: number | null;
+    voltage_connected?: boolean;
+    current_connected?: boolean;
+    power_connected?: boolean;
+    temp_connected?: boolean;
 };
 
 export type OperationsLiveSyncPayload = {
@@ -159,11 +171,14 @@ type ModeControlHubProps = {
     liveCurrent: number | null;
     livePower: number | null;
     liveTemp: number | null;
+    nowMs?: number;
+    mountedAtMs?: number;
     liveRelayOn: boolean;
     liveSafetyState: string;
     onHardwareStateChanged?: () => void;
     onSensorCheckSnapshot?: (snapshot: SensorCheckSnapshot | null) => void;
     onLiveDataSync?: (payload: OperationsLiveSyncPayload) => void;
+    sseEvent?: OperationsLiveSyncPayload | null;
 };
 
 const MODE_FALLBACK_SYNC_MS = 4_000;
@@ -177,11 +192,14 @@ function ModeControlHub({
     liveCurrent,
     livePower,
     liveTemp,
+    nowMs = 0,
+    mountedAtMs = 0,
     liveRelayOn,
     liveSafetyState,
     onHardwareStateChanged,
     onSensorCheckSnapshot,
     onLiveDataSync,
+    sseEvent,
 }: ModeControlHubProps) {
     const supabase = useMemo(() => createClient(), []);
     const lastHwModeRef = useRef<OperatingMode | null>(null);
@@ -398,7 +416,9 @@ function ModeControlHub({
                                 tone: match.status === "ACKNOWLEDGED" ? "success" : "error",
                                 text:
                                     match.status === "ACKNOWLEDGED"
-                                        ? `Hardware acknowledged ${match.command}${match.hardware_message ? ` — ${match.hardware_message}` : "."}`
+                                        ? match.command === "RESET_TRIP"
+                                            ? "Trip reset acknowledged — relay re-closed, waiting 5s for voltage to stabilize (220–240 V)."
+                                            : `Hardware acknowledged ${match.command}${match.hardware_message ? ` — ${match.hardware_message}` : "."}`
                                         : `Hardware rejected ${match.command}${match.hardware_message ? ` — ${match.hardware_message}` : "."}`,
                             });
                         }
@@ -581,7 +601,9 @@ function ModeControlHub({
                             tone: status === "ACKNOWLEDGED" ? "success" : "error",
                             text:
                                 status === "ACKNOWLEDGED"
-                                    ? `Hardware acknowledged ${raw.command}${raw.hardware_message ? ` — ${raw.hardware_message}` : "."}`
+                                    ? raw.command === "RESET_TRIP"
+                                        ? "Trip reset acknowledged — relay re-closed, waiting 5s for voltage to stabilize (220–240 V)."
+                                        : `Hardware acknowledged ${raw.command}${raw.hardware_message ? ` — ${raw.hardware_message}` : "."}`
                                     : `Hardware rejected ${raw.command}${raw.hardware_message ? ` — ${raw.hardware_message}` : "."}`,
                         });
                     }
@@ -683,6 +705,50 @@ function ModeControlHub({
             void supabase.removeChannel(channel);
         };
     }, [deviceId, supabase, updateSensorSnapshot, loadOperations]);
+
+    const [prevSseEvent, setPrevSseEvent] = useState(sseEvent);
+    if (prevSseEvent !== sseEvent) {
+        setPrevSseEvent(sseEvent);
+        if (sseEvent && sseEvent.deviceId === deviceId) {
+            const rows = sseEvent.telemetryRows ?? [];
+            if (rows.length > 0) {
+                setTelemetryLogs((prev) => {
+                    let next = prev;
+                    for (const row of rows) {
+                        next = mergeLogList(next, row, 60);
+                    }
+                    return next;
+                });
+                const schedRows = rows.filter(isThreeMinScheduledRecord);
+                if (schedRows.length > 0) {
+                    setScheduledTelemetryLogs((prev) => {
+                        let next = prev;
+                        for (const row of schedRows) {
+                            next = mergeLogList(next, row, 30);
+                        }
+                        return next;
+                    });
+                }
+            }
+            const ds = sseEvent.deviceState;
+            if (ds) {
+                setDeviceState((prev) => ({
+                    ...prev,
+                    ...ds,
+                    operating_mode: ds.operating_mode
+                        ? normalizeMode(ds.operating_mode)
+                        : prev.operating_mode,
+                    led_state: ds.led_state ? ds.led_state.toUpperCase() : prev.led_state,
+                }));
+            }
+        }
+    }
+
+    useEffect(() => {
+        if (sseEvent && sseEvent.deviceId === deviceId && sseEvent.deviceState) {
+            latestDeviceEventMsRef.current = Date.now();
+        }
+    }, [sseEvent, deviceId]);
 
     useEffect(() => {
         const initTimer = window.setTimeout(() => {
@@ -961,12 +1027,10 @@ function ModeControlHub({
     );
 
     const latestThreeMinRecord = scheduledTelemetryLogs[0] ?? null;
-    const sleepVoltage = toFiniteNumberOrNull(latestThreeMinRecord?.voltage_v);
-    const sleepCurrent = toFiniteNumberOrNull(latestThreeMinRecord?.current_a);
-    const sleepPower = toFiniteNumberOrNull(latestThreeMinRecord?.power_w);
-    const sleepTemp = toFiniteNumberOrNull(
-        latestThreeMinRecord?.temp_c ?? latestThreeMinRecord?.temperature_c,
-    );
+    const sleepVoltage = normalizeVoltageReading(latestThreeMinRecord);
+    const sleepCurrent = normalizeCurrentReading(latestThreeMinRecord);
+    const sleepPower = normalizePowerReading(latestThreeMinRecord);
+    const sleepTemp = normalizeTempReading(latestThreeMinRecord);
 
     const sleepRecommendationsEval = useMemo(
         () =>
@@ -1443,6 +1507,45 @@ function ModeControlHub({
                 </div>
             ) : null}
 
+            {(() => {
+                const effectiveSafety = String(
+                    deviceState.safety_state || liveSafetyState || "NORMAL",
+                ).toUpperCase();
+                if (effectiveSafety !== "TRIPPED" && effectiveSafety !== "FAULT") {
+                    return null;
+                }
+                const resetPending =
+                    sendingCommand === "RESET_TRIP" ||
+                    pendingCommandTypes.has("RESET_TRIP");
+                return (
+                    <div className="flex flex-wrap items-center justify-between gap-3 rounded-[12px] border border-[#F2CECE] bg-[#FFF6F6] px-4 py-3.5 text-[#8B2020]">
+                        <div className="flex items-start gap-2.5">
+                            <AlertTriangle className="mt-0.5 size-4 shrink-0" />
+                            <div className="text-[12px] leading-5">
+                                <p className="font-semibold">
+                                    Protection Tripped ({effectiveSafety}) — Relay Disconnected
+                                </p>
+                                <p className="text-[11px] text-[#7F2D2D]">
+                                    {deviceState.trip_reason ||
+                                        "Output voltage dropped (0 V / <150 V ghost) when the relay cut off. Click Reset Trip to re-close the relay and wait 5s for readings to stabilize (220–240 V)."}
+                                </p>
+                            </div>
+                        </div>
+                        <button
+                            type="button"
+                            disabled={!isOwner || resetPending}
+                            onClick={() => void sendHardwareCommand("RESET_TRIP")}
+                            className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-[8px] bg-[#9D3030] px-3 text-[11px] font-semibold text-white transition hover:bg-[#842626] disabled:cursor-not-allowed disabled:opacity-45"
+                        >
+                            <RotateCcw
+                                className={`size-3.5 ${resetPending ? "animate-spin" : ""}`}
+                            />
+                            {resetPending ? "Resetting & Stabilizing..." : "Reset Trip"}
+                        </button>
+                    </div>
+                );
+            })()}
+
             {/* ==================================================
                 TAB 1: AUTO MODE — RECOMMENDATIONS & DATA LOG TABLE
             ================================================== */}
@@ -1586,22 +1689,35 @@ function ModeControlHub({
                                 {(() => {
                                     const snap =
                                         latestSensorCheck?.ack_payload?.sensorSnapshot;
+                                    const hubHealth = evaluateDeviceSensorHealth({
+                                        rows: telemetryLogs,
+                                        nowMs,
+                                        mountedAtMs,
+                                        isSleeping: deviceState.is_sleeping,
+                                        relayOn: deviceState.relay_on,
+                                        snapshot: snap
+                                            ? {
+                                                  ...snap,
+                                                  ts: latestSensorCheck?.executed_at ?? null,
+                                              }
+                                            : null,
+                                    });
+                                    const voltageNoResponse = hubHealth.voltage.noResponse;
+                                    const currentNoResponse = hubHealth.current.noResponse;
+                                    const powerNoResponse = hubHealth.power.noResponse;
+                                    const tempNoResponse = hubHealth.temperature.noResponse;
                                     const checkV =
-                                        typeof snap?.voltage_v === "number"
-                                            ? snap.voltage_v
-                                            : liveVoltage;
+                                        hubHealth.voltage.value ??
+                                        (liveVoltage !== null && liveVoltage >= 0 ? liveVoltage : null);
                                     const checkA =
-                                        typeof snap?.current_a === "number"
-                                            ? snap.current_a
-                                            : liveCurrent;
+                                        hubHealth.current.value ??
+                                        (liveCurrent !== null && liveCurrent >= 0 ? liveCurrent : null);
                                     const checkT =
-                                        typeof snap?.temp_c === "number"
-                                            ? snap.temp_c
-                                            : liveTemp;
+                                        hubHealth.temperature.value ??
+                                        (liveTemp !== null && liveTemp > -55 ? liveTemp : null);
                                     const checkP =
-                                        typeof snap?.power_w === "number"
-                                            ? snap.power_w
-                                            : livePower;
+                                        hubHealth.power.value ??
+                                        (livePower !== null && livePower >= 0 ? livePower : null);
 
                                     return (
                                         <>
@@ -1613,7 +1729,8 @@ function ModeControlHub({
                                                         ? `${checkV.toFixed(2)} V`
                                                         : "No reading"
                                                 }
-                                                ok={checkV !== null && checkV >= 0}
+                                                ok={!voltageNoResponse && checkV !== null && checkV >= 0}
+                                                noResponse={voltageNoResponse}
                                             />
                                             <SensorCheckRow
                                                 name="AC Current Sensor (ACS712)"
@@ -1623,7 +1740,8 @@ function ModeControlHub({
                                                         ? `${checkA.toFixed(3)} A`
                                                         : "No reading"
                                                 }
-                                                ok={checkA !== null && checkA >= 0}
+                                                ok={!currentNoResponse && checkA !== null && checkA >= 0}
+                                                noResponse={currentNoResponse}
                                             />
                                             <SensorCheckRow
                                                 name="Thermal Sensor (DS18B20)"
@@ -1634,10 +1752,12 @@ function ModeControlHub({
                                                         : "No reading"
                                                 }
                                                 ok={
+                                                    !tempNoResponse &&
                                                     checkT !== null &&
                                                     checkT > -40 &&
                                                     checkT < 125
                                                 }
+                                                noResponse={tempNoResponse}
                                             />
                                             <SensorCheckRow
                                                 name="Computed Active Power"
@@ -1647,7 +1767,8 @@ function ModeControlHub({
                                                         ? `${checkP.toFixed(1)} W`
                                                         : "No reading"
                                                 }
-                                                ok={checkP !== null}
+                                                ok={!powerNoResponse && checkP !== null}
+                                                noResponse={powerNoResponse}
                                             />
 
                                             <div className="rounded-[9px] bg-[#F7F9F8] px-3.5 py-2.5 text-[11px] text-[#66736E]">
@@ -1761,6 +1882,7 @@ function ModeControlHub({
                                                 type="button"
                                                 disabled={
                                                     !isOwner ||
+                                                    deviceState.is_sleeping ||
                                                     sendingBuzzerGroup ||
                                                     pendingCommandTypes.has("TEST_BUZZER_BEEP")
                                                 }
@@ -1776,6 +1898,7 @@ function ModeControlHub({
                                                 type="button"
                                                 disabled={
                                                     !isOwner ||
+                                                    deviceState.is_sleeping ||
                                                     sendingBuzzerGroup ||
                                                     deviceState.buzzer_on ||
                                                     pendingCommandTypes.has("TEST_BUZZER_ON")
@@ -1791,6 +1914,7 @@ function ModeControlHub({
                                                 type="button"
                                                 disabled={
                                                     !isOwner ||
+                                                    deviceState.is_sleeping ||
                                                     sendingBuzzerGroup ||
                                                     !deviceState.buzzer_on ||
                                                     pendingCommandTypes.has("TEST_BUZZER_OFF")
@@ -1804,6 +1928,11 @@ function ModeControlHub({
                                             </button>
                                         </div>
                                     </div>
+                                    {deviceState.is_sleeping ? (
+                                        <p className="mt-2 text-[10px] text-[#82938C]">
+                                            Wake the controller from SLEEP mode before testing the buzzer.
+                                        </p>
+                                    ) : null}
                                 </div>
 
                                 {/* 3. Status Indicator LED Control (Red / Yellow / Green) + PWM */}
@@ -1837,6 +1966,7 @@ function ModeControlHub({
                                                     type="button"
                                                     disabled={
                                                         !isOwner ||
+                                                        deviceState.is_sleeping ||
                                                         sendingLedGroup ||
                                                         isLit ||
                                                         pendingCommandTypes.has(cmd)
@@ -1869,16 +1999,18 @@ function ModeControlHub({
                                             min={0}
                                             max={100}
                                             step={5}
+                                            disabled={!isOwner || deviceState.is_sleeping}
                                             value={ledBrightnessDraft}
                                             onChange={(e) =>
                                                 setLedBrightnessDraft(Number(e.target.value))
                                             }
-                                            className="flex-1 accent-[#007A58]"
+                                            className="flex-1 accent-[#007A58] disabled:opacity-50"
                                         />
                                         <button
                                             type="button"
                                             disabled={
                                                 !isOwner ||
+                                                deviceState.is_sleeping ||
                                                 sendingLedGroup ||
                                                 ledBrightnessDraft === deviceState.led_brightness ||
                                                 pendingCommandTypes.has("TEST_LED_PWM")
@@ -1894,6 +2026,11 @@ function ModeControlHub({
                                             Apply Level
                                         </button>
                                     </div>
+                                    <p className="mt-2 text-[10px] text-[#82938C]">
+                                        {deviceState.is_sleeping
+                                            ? "Wake the controller from SLEEP mode before testing LEDs."
+                                            : "PWM brightness dimming applies to Red (D5) and Yellow (D6); Green (D7) is ON/OFF only."}
+                                    </p>
                                 </div>
                             </div>
                         </div>
@@ -2402,31 +2539,68 @@ function SensorCheckRow({
     pin,
     value,
     ok,
+    noResponse = false,
 }: {
     name: string;
     pin: string;
     value: string;
     ok: boolean;
+    noResponse?: boolean;
 }) {
+    const [infoOpen, setInfoOpen] = useState(false);
+
     return (
-        <div className="flex items-center justify-between gap-3 rounded-[10px] border border-[#E6ECE9] bg-[#F9FBFA] px-4 py-3">
+        <div
+            className={`relative flex items-center justify-between gap-3 rounded-[10px] border px-4 py-3 ${
+                noResponse
+                    ? "border-[#FCA5A5] bg-[#FFF6F6]"
+                    : "border-[#E6ECE9] bg-[#F9FBFA]"
+            }`}
+        >
             <div>
                 <p className="text-[12px] font-semibold text-[#17211D]">{name}</p>
-                <p className="text-[10px] text-[#82938C]">{pin}</p>
+                <p className="text-[10px] text-[#82938C]">
+                    {noResponse ? "Check the sensor hardware" : pin}
+                </p>
             </div>
-            <div className="flex items-center gap-2.5">
+            <div className="flex items-center gap-2">
                 <span className="font-mono text-[13px] font-semibold text-[#17211D]">
                     {value}
                 </span>
                 <span
                     className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${
-                        ok
-                            ? "bg-[#ECFDF7] text-[#007A58]"
-                            : "bg-[#FFF8E8] text-[#9A6200]"
+                        noResponse
+                            ? "bg-[#FEE2E2] text-[#B91C1C]"
+                            : ok
+                              ? "bg-[#ECFDF7] text-[#007A58]"
+                              : "bg-[#FFF8E8] text-[#9A6200]"
                     }`}
                 >
-                    {ok ? "OK" : "WAIT"}
+                    {noResponse ? "NO RESPONSE" : ok ? "OK" : "WAIT"}
                 </span>
+                {noResponse ? (
+                    <div className="group/info relative">
+                        <button
+                            type="button"
+                            onClick={() => setInfoOpen((prev) => !prev)}
+                            onBlur={() => setInfoOpen(false)}
+                            aria-label="Check the sensor hardware"
+                            title="Check the sensor hardware — no valid reading or DB update within 30s."
+                            className="flex size-5 items-center justify-center rounded-full border border-[#FCA5A5] bg-[#FEE2E2] text-[#B91C1C] transition hover:bg-[#FECACA]"
+                        >
+                            <Info className="size-3" />
+                        </button>
+                        <div
+                            className={`pointer-events-none absolute right-0 top-6 z-20 w-48 rounded-[8px] border border-[#FCA5A5] bg-[#FFFBFB] px-2.5 py-2 text-[10px] font-medium leading-4 text-[#991B1B] shadow-md transition ${
+                                infoOpen
+                                    ? "opacity-100"
+                                    : "opacity-0 group-hover/info:opacity-100 group-focus-within/info:opacity-100"
+                            }`}
+                        >
+                            Check the sensor hardware — no reading or DB update in 30s.
+                        </div>
+                    </div>
+                ) : null}
             </div>
         </div>
     );
@@ -2547,7 +2721,12 @@ function SensorLogTableCard({
                                 </td>
                             </tr>
                         ) : (
-                            logs.map((row, idx) => (
+                            logs.map((row, idx) => {
+                                const rowV = normalizeVoltageReading(row);
+                                const rowI = normalizeCurrentReading(row);
+                                const rowP = normalizePowerReading(row);
+                                const rowT = normalizeTempReading(row);
+                                return (
                                 <tr
                                     key={String(row.id ?? `${row.ts}-${idx}`)}
                                     className="hover:bg-[#F9FBFA]"
@@ -2556,16 +2735,40 @@ function SensorLogTableCard({
                                         {formatShortDateTime(row.ts)}
                                     </td>
                                     <td className="px-4 py-2.5 text-right font-mono text-[11px]">
-                                        {fmtNum(row.voltage_v, 1, "V")}
+                                        {rowV !== null ? (
+                                            fmtNum(rowV, 1, "V")
+                                        ) : (
+                                            <span className="font-sans font-semibold text-[#B91C1C]">
+                                                No response
+                                            </span>
+                                        )}
                                     </td>
                                     <td className="px-4 py-2.5 text-right font-mono text-[11px]">
-                                        {fmtNum(row.current_a, 3, "A")}
+                                        {rowI !== null ? (
+                                            fmtNum(rowI, 3, "A")
+                                        ) : (
+                                            <span className="font-sans font-semibold text-[#B91C1C]">
+                                                No response
+                                            </span>
+                                        )}
                                     </td>
                                     <td className="px-4 py-2.5 text-right font-mono text-[11px]">
-                                        {fmtNum(row.power_w, 1, "W")}
+                                        {rowP !== null ? (
+                                            fmtNum(rowP, 1, "W")
+                                        ) : (
+                                            <span className="font-sans font-semibold text-[#B91C1C]">
+                                                No response
+                                            </span>
+                                        )}
                                     </td>
                                     <td className="px-4 py-2.5 text-right font-mono text-[11px]">
-                                        {fmtNum(row.temp_c ?? row.temperature_c, 1, "°C")}
+                                        {rowT !== null ? (
+                                            fmtNum(rowT, 1, "°C")
+                                        ) : (
+                                            <span className="font-sans font-semibold text-[#B91C1C]">
+                                                No response
+                                            </span>
+                                        )}
                                     </td>
                                     <td className="px-4 py-2.5 text-[11px]">
                                         Relay:{row.relay_on ? "ON" : "OFF"} · LED:
@@ -2601,7 +2804,8 @@ function SensorLogTableCard({
                                         </span>
                                     </td>
                                 </tr>
-                            ))
+                                );
+                            })
                         )}
                     </tbody>
                 </table>
@@ -2714,8 +2918,11 @@ function mergeLogList(
     row: DataLogEntry,
     limit: number,
 ): DataLogEntry[] {
-    const key = row.id ?? row.ts;
-    const next = [row, ...prev.filter((item) => (item.id ?? item.ts) !== key)];
+    const key = String(row.client_record_id ?? row.id ?? row.ts);
+    const next = [
+        row,
+        ...prev.filter((item) => String(item.client_record_id ?? item.id ?? item.ts) !== key),
+    ];
     next.sort((a, b) => new Date(b.ts).getTime() - new Date(a.ts).getTime());
     return next.slice(0, limit);
 }
