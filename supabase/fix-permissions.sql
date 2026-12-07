@@ -14,14 +14,31 @@ grant all on all tables in schema public to postgres, service_role;
 grant all on all sequences in schema public to postgres, service_role;
 grant all on all routines in schema public to postgres, service_role;
 
--- 3. Grant standard DML access to authenticated users (RLS will restrict rows)
-grant select, insert, update, delete on all tables in schema public to authenticated;
+-- 3. Grant least-privilege DML access to authenticated users (RLS restricts rows,
+--    and sensitive tables/columns stay protected from direct browser PostgREST writes)
+grant select on all tables in schema public to authenticated;
 grant usage, select on all sequences in schema public to authenticated;
+
+revoke insert, update, delete on public.profiles from authenticated;
+grant update (full_name, avatar_path) on public.profiles to authenticated;
+
+grant insert on public.commands to authenticated;
+
+do $$
+begin
+  if to_regclass('public.device_api_credentials') is not null then
+    revoke all on public.device_api_credentials from anon, authenticated;
+  end if;
+  if to_regclass('public.device_pairing_secrets') is not null then
+    revoke all on public.device_pairing_secrets from anon, authenticated;
+  end if;
+end
+$$;
 
 -- 4. Set future default privileges so new tables don't lose permissions
 alter default privileges in schema public grant all on tables to postgres, service_role;
 alter default privileges in schema public grant all on sequences to postgres, service_role;
-alter default privileges in schema public grant select, insert, update, delete on tables to authenticated;
+alter default privileges in schema public grant select on tables to authenticated;
 alter default privileges in schema public grant usage, select on sequences to authenticated;
 
 -- 5. Backfill any missing profiles from auth.users

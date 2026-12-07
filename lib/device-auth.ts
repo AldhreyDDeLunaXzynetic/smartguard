@@ -249,13 +249,14 @@ export async function authenticateDeviceRequest(
             tokenHash,
         };
     } catch (err) {
+        console.warn("Device online auth failed; entering offline failover:", err);
         // Fall back to stale in-memory verified credential or local offline snapshot
-        // on any transient Supabase error so valid hardware tokens never get false 401s.
+        // so valid hardware tokens keep working and route data to the local failover DB.
         if (cached) {
             return {
-                admin: createAdminClient(),
+                admin: null,
                 device: cached.device,
-                offline: false,
+                offline: true,
                 tokenHash,
             };
         }
@@ -267,9 +268,9 @@ export async function authenticateDeviceRequest(
             return null;
         }
         return {
-            admin: isConnectivityError(err) ? null : createAdminClient(),
+            admin: null,
             device: offlineDevice,
-            offline: isConnectivityError(err),
+            offline: true,
             tokenHash,
         };
     }

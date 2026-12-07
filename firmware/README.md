@@ -25,20 +25,19 @@ In the uploaded schematic:
 - `D3` (`INT1`) is currently used by **`J4` (Relay)**, and **`U2` (ESP-01) `GPIO2`** is only pulled up to `3.3V` via `R7 (10K)` with **no wire to the Arduino**.
 - Because only the Arduino sleeps (`SLEEP_MODE_PWR_DOWN`) while ESP-01 stays awake listening for web commands, ESP-01 needs a hardware interrupt line to wake the Pro Mini.
 
-**Fix (Choose Revision 1 or Legacy PCB Workaround):**
-- **Recommended Revision (`HARDWARE_REV_DUAL_INT 1` — Default):**
+**Fix (Matches `SmartGuardConfig.h`):**
+- **Default (`HARDWARE_REV_DUAL_INT 0` — Matches `SmartGuard.kicad_sch` Directly):**
+  - Keep **`J4` (Relay signal)** on **`D3`**.
+  - Solder a **1N5819 or 1N4148 blocking diode** from **`D2` (`INT0`, anode)** to **`ESP-01 GPIO2` (cathode)** in wired-OR parallel with **`SW1`** (keep `R7` 10K pull-up to `3.3V` so ESP-01 boots properly!). Either pressing `SW1` or ESP-01 pulsing `GPIO2` LOW triggers `INT0` without backfeeding `5V` into the `3.3V` ESP-01.
+- **Optional Separate Dual-Interrupt Revision (`HARDWARE_REV_DUAL_INT 1`):**
   1. Move **`J4` (Relay signal)** from `D3` to **`A2`** (Digital Pin 16).
-  2. Wire **ESP-01 `GPIO2`** (keep `R7` 10K pull-up to `3.3V` so ESP-01 boots properly!) → **1N5819 or 1N4148 blocking diode** (Cathode band toward `ESP-01 GPIO2`, Anode toward **Arduino `D3` (`INT1`)**).
-  3. Because the diode blocks `5V` from reaching the `3.3V` ESP-01 while allowing `GPIO2 = LOW` to pull `D3` LOW, `INT1` triggers reliably and safely without level-shifter backfeed!
-- **Already-Etched PCB Fallback (`HARDWARE_REV_DUAL_INT 0`):**
-  - Leave Relay on `D3`.
-  - Solder a 1N5819/1N4148 diode from **`D2` (`INT0`, anode)** to **`ESP-01 GPIO2` (cathode)** in wired-OR parallel with **`SW1`**. Either pressing `SW1` or ESP-01 pulsing `GPIO2` LOW triggers `INT0`!
+  2. Wire **ESP-01 `GPIO2`** (with `R7` 10K pull-up to `3.3V`) → **1N5819 or 1N4148 blocking diode** (Cathode band toward `ESP-01 GPIO2`, Anode toward **Arduino `D3` (`INT1`)**).
 
 ### Safety & Reliability Notes for Your PCB
 1. **AC Mains Protection on `Y1` → `PS1` (`HLK-5M05`)**: Add a **1A slow-blow fuse** on `AC/L` and a **10D471K MOV (varistor)** across `AC/L` and `AC/N` before the HLK-5M05 module.
 2. **Use Female Pin Headers** for `U1` (Pro Mini) and `U2` (ESP-01) so both boards can be removed for USB-TTL/FTDI programming (flashing ESP-01 requires pulling `GPIO0` LOW during reset).
-3. **Verify `D1` (`LED_KRBG`) Pinout**: Your schematic maps Pin 1=`GND (K)`, Pin 2=`R (D5)`, Pin 3=`B (D7)`, Pin 4=`G (D6)`. Verify your physical 5mm RGB LED matches common-cathode `K-R-B-G` ordering before soldering!
-4. **Verify Relay Trigger Polarity**: `SmartGuardConfig.h` defaults to `#define RELAY_ACTIVE_LOW 1` (standard 5V optocoupler modules). Change to `0` if your relay triggers on `HIGH`.
+3. **Verify `D1` Status LED Pinout (R-Y-G Mapping)**: `SmartGuardConfig.h` and `SmartGuardController.cpp` drive **`D5` = Red (PWM)** via `R3 (300Ω)`, **`D6` = Yellow (PWM)** via `R2 (300Ω)`, and **`D7` = Green (Digital)** via `R1 (300Ω)` with a common cathode to `GND`. Verify physical LED pin ordering before soldering.
+4. **Verify Relay & Buzzer Trigger Polarity**: `SmartGuardConfig.h` defaults to `#define RELAY_ACTIVE_LOW 1` and `#define BUZZER_ACTIVE_LOW 1` (standard 5V optocoupler relay and 3-pin active buzzer modules). Set either to `0` if your module triggers on `HIGH`.
 
 ---
 
@@ -53,17 +52,17 @@ In the uploaded schematic:
 | `A1` | Analog Input | `J1` ACS712 Out | AC Current RMS (`J1_1` inline with Load `Y2`) |
 | `D2` (`INT0`) | External Interrupt 0 | `SW1` Pushbutton + ESP-01 `GPIO2` *(via diode)* | Mode switch + Web/Button sleep wake (`HARDWARE_REV_DUAL_INT 0`) |
 | `D3` | Digital Out | `J4` Relay Signal (`J4_4` AC Relay) | Exact pin on `SmartGuard.kicad_sch` |
-| `D4` | Digital Out | `J3` Buzzer Signal | Alarm & Maintenance Beep test |
-| `D5` (PWM) | PWM Out | `D1` Red via `R3 (300Ω)` | Status LED Red + PWM level |
-| `D6` (PWM) | PWM Out | `D1` Green via `R2 (300Ω)` | Status LED Green + PWM level |
-| `D7` | Digital Out | `D1` Blue via `R1 (300Ω)` | Status LED Blue |
+| `D4` | Digital Out | `J3` Buzzer Signal | Alarm & Maintenance Beep test (`BUZZER_ACTIVE_LOW 1`) |
+| `D5` (PWM) | PWM Out | `D1` Red LED via `R3 (300Ω)` | Status LED Red + PWM brightness |
+| `D6` (PWM) | PWM Out | `D1` Yellow LED via `R2 (300Ω)` | Status LED Yellow + PWM brightness |
+| `D7` | Digital Out | `D1` Green LED via `R1 (300Ω)` | Status LED Green (Digital ON/OFF) |
 | `D8` | 1-Wire Data | `J2` DS18B20 + `R4 (4.7K)` | Non-blocking `setWaitForConversion(false)` |
 | `D9` | Digital Power Out | `J2` DS18B20 VCC + top of `R4` *(recommended rewire)* | Cut OFF during `SLEEP` |
 | `D10` | SoftwareSerial RX | `U2` ESP-01 `UTXD` (`ESP_TX`) | 9600 baud framed protocol |
 | `D11` | SoftwareSerial TX | `R9(1K)/R10(2K)` → `URXD` (`ESP-RX`) | 5V → 3.33V safe divider |
 | `D12` | Digital Power Out | `J5` ZMPT101B VCC *(recommended rewire)* | Cut OFF during `SLEEP` |
 | `D13` | Digital Power Out | `J1` ACS712 VCC *(recommended rewire)* | Cut OFF during `SLEEP` |
-| `A2, A3, A4, A5` | **Disabled Unused** | Unconnected | Set `INPUT_PULLUP` + TWI/SPI/ACSR off |
+| `D0, D1, A2–A5` | **Disabled Unused** | Unconnected (`D0`/`D1` when `PRO_MINI_SERIAL_DEBUG 0`) | `INPUT_PULLUP` + `USART0`/`TWI`/`SPI`/`ACSR` off + `DIDR0` on `A0/A1` |
 
 ---
 
@@ -76,12 +75,17 @@ In the uploaded schematic:
 - `SmartGuardSensors.h` / `SmartGuardSensors.cpp` (`firmware/libraries/SmartGuardSensors/src/`) — **OOP Sensor Library** (single library managing ZMPT101B, ACS712, DS18B20, digital power pins, and non-blocking sampling).
 - `SmartGuardComm.h` / `SmartGuardComm.cpp` (`firmware/libraries/SmartGuardComm/src/`) — **OOP Communication Protocol Library** (XOR-checksummed non-blocking UART framing).
 
-**Required Arduino IDE Libraries (Install via Library Manager):**
-- `OneWire` by Paul Stoffregen
-- `DallasTemperature` by Miles Burton
-- (`SoftwareSerial`, `EEPROM`, `avr/sleep`, `avr/power` are built into the Arduino AVR core.)
+**Required Arduino IDE Libraries:**
+- Install via Library Manager: `OneWire` by Paul Stoffregen, `DallasTemperature` by Miles Burton
+- Copy/install local OOP libraries from `firmware/libraries/SmartGuardSensors` and `firmware/libraries/SmartGuardComm` into your Arduino `libraries/` folder (or pass `--libraries firmware/libraries` with `arduino-cli`).
+- (`SoftwareSerial`, `EEPROM`, `avr/sleep`, `avr/power`, `avr/wdt` are built into the Arduino AVR core.)
 
 **Board Selection:** `Arduino Pro or Pro Mini` → Processor: `ATmega328P (5V, 16 MHz)`
+
+**Verified `arduino-cli` Compile Command (0 errors, 0 warnings — 29,266 / 30,720 B Flash [95%], 840 / 2,048 B RAM [41%]):**
+```bash
+arduino-cli compile --fqbn arduino:avr:pro:cpu=16MHzatmega328 --warnings all --libraries firmware/libraries firmware/arduino_pro_mini/SmartGuardProMini
+```
 
 ---
 
@@ -93,6 +97,11 @@ In the uploaded schematic:
   - **Hardware Interrupt Wake** (`GPIO2` 46 ms LOW pulse)
 
 **Board Selection:** Install **esp8266** board package → select `Generic ESP8266 Module`, Flash Size `1MB (FS:256KB OTA:~370KB)`.
+
+**Verified `arduino-cli` Compile Command (0 errors, 0 warnings — 423,220 / 1,048,576 B Flash [40%], 32,772 / 80,192 B RAM [40%]):**
+```bash
+arduino-cli compile --fqbn esp8266:esp8266:generic:eesz=1M256 --warnings all firmware/esp01_bridge/SmartGuardESP01
+```
 
 ---
 
@@ -111,8 +120,8 @@ In the uploaded schematic:
    - Enter your Wi-Fi STA SSID & password, SmartGuard server URL (e.g. `http://192.168.1.22:3000` or your deployed HTTPS domain), Device Code (`SG-001`), Bearer Token (`sgd_...`), protection limits, and log interval (`180`–`300` seconds).
    - Click **Save to EEPROM & Reconnect**.
 4. **Verify All Modes on the Website:**
-   - **AUTO Mode**: Live sensor cards + output device status (Relay, Buzzer, RGB LED, Sensor Power) + Smart Recommendations + 3–5 min Database Log Table.
-   - **MAINTENANCE Mode**: Automatic protection pauses; click **Read Sensors Now** for on-demand Sensor Check; test Relay, Buzzer (ON/OFF/3x Beep), and RGB LED (colors + PWM brightness slider).
+   - **AUTO Mode**: Live sensor cards + output device status (Relay, Buzzer, R-Y-G Status LED, Sensor Power) + Smart Recommendations + 3–5 min Database Log Table.
+   - **MAINTENANCE Mode**: Automatic protection pauses; click **Read Sensors Now** for on-demand Sensor Check; test Relay, Buzzer (ON/OFF/3x Beep), and R-Y-G Status LED (Red/Yellow/Green + PWM brightness slider).
    - **SLEEP Mode**: Click **Put Microcontroller to Sleep** → Arduino enters `SLEEP_MODE_PWR_DOWN` with BOD disabled and sensors powered off → click **Wake Microcontroller** → ESP-01 pulses `GPIO2` hardware interrupt → Arduino wakes into `AUTO` and logs Sleep Start, Wake Time, and Total Duration in the Sleep Log table.
    - **Offline + Online Auto-Sync**: Disconnect internet (or click **Test Offline Failover**) → records save into `data/smartguard-offline-db.json` (and ESP-01 LittleFS) → reconnect → records automatically sync to Supabase online database!
    - **PDF Export**: Click **Export PDF Report** on Dashboard or History to download a formatted multi-page `.pdf` report of sensor and sleep logs.

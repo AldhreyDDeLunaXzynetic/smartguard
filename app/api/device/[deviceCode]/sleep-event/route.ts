@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { NextResponse } from "next/server";
 
 import { authenticateDeviceRequest, patchCachedDevice } from "@/lib/device-auth";
+import { publishLiveDevicePatch } from "@/lib/live-telemetry-store";
 import {
     cacheDeviceAuthSnapshot,
     closeOpenSleepLogOffline,
@@ -127,8 +128,20 @@ export async function POST(request: Request, context: RouteContext) {
                         ? false
                         : device.relay_on;
 
-        // Update local device snapshot immediately
+        // Update local device snapshot & live SSE stream immediately
         if (eventType === "SLEEP_START") {
+            publishLiveDevicePatch(device.id, {
+                operating_mode: "SLEEP",
+                mode_changed_at: nowIso,
+                is_sleeping: true,
+                sleep_state_changed_at: nowIso,
+                relay_on: resolvedRelayOn,
+                sensors_powered: false,
+                buzzer_on: false,
+                led_state: "OFF",
+                last_seen: nowIso,
+                updated_at: nowIso,
+            });
             await cacheDeviceAuthSnapshot({
                 id: device.id,
                 device_code: device.device_code,
@@ -144,6 +157,17 @@ export async function POST(request: Request, context: RouteContext) {
                 last_seen: nowIso,
             });
         } else {
+            publishLiveDevicePatch(device.id, {
+                operating_mode: "AUTO",
+                mode_changed_at: nowIso,
+                is_sleeping: false,
+                sleep_state_changed_at: nowIso,
+                relay_on: resolvedRelayOn,
+                sensors_powered: true,
+                led_state: "GREEN",
+                last_seen: nowIso,
+                updated_at: nowIso,
+            });
             await cacheDeviceAuthSnapshot({
                 id: device.id,
                 device_code: device.device_code,

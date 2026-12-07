@@ -99,7 +99,7 @@ export default async function InboxPage() {
     const deviceMap = new Map<string, DeviceRecord>();
     const inviterMap = new Map<string, { fullName: string; email: string }>();
 
-    const [devicesResult, profilesResult] = await Promise.all([
+    const [devicesResult, profilesResult, lookedUpUsers] = await Promise.all([
         allDeviceIds.length > 0
             ? admin
                   .from("devices")
@@ -111,9 +111,18 @@ export default async function InboxPage() {
         inviterIds.length > 0
             ? admin
                   .from("profiles")
-                  .select("id, full_name, email")
+                  .select("id, full_name")
                   .in("id", inviterIds)
             : Promise.resolve({ data: null }),
+        inviterIds.length > 0
+            ? Promise.all(
+                  inviterIds.map((id) =>
+                      admin.auth.admin
+                          .getUserById(id)
+                          .catch(() => ({ data: { user: null } })),
+                  ),
+              )
+            : Promise.resolve([]),
     ]);
 
     if (devicesResult.data) {
@@ -122,33 +131,25 @@ export default async function InboxPage() {
         }
     }
 
+    const profileNameById = new Map<string, string>();
     if (profilesResult.data) {
         for (const p of profilesResult.data) {
-            inviterMap.set(p.id, {
-                fullName: p.full_name || "SmartGuard User",
-                email: p.email || "",
-            });
+            if (p.full_name) {
+                profileNameById.set(p.id, p.full_name);
+            }
         }
     }
 
-    const missingInviterIds = inviterIds.filter((id) => !inviterMap.has(id));
-    if (missingInviterIds.length > 0) {
-        try {
-            const lookedUpUsers = await Promise.all(
-                missingInviterIds.map((id) => admin.auth.admin.getUserById(id)),
-            );
-            for (const res of lookedUpUsers) {
-                const u = res.data?.user;
-                if (u) {
-                    inviterMap.set(u.id, {
-                        fullName:
-                            (u.user_metadata?.full_name as string) || "SmartGuard User",
-                        email: u.email || "",
-                    });
-                }
-            }
-        } catch (e) {
-            console.warn("Could not look up missing inviter profiles for inbox:", e);
+    for (let i = 0; i < inviterIds.length; i++) {
+        const id = inviterIds[i];
+        const u = lookedUpUsers[i]?.data?.user;
+        const fullName =
+            profileNameById.get(id) ||
+            (u?.user_metadata?.full_name as string) ||
+            "SmartGuard User";
+        const email = u?.email || "";
+        if (profileNameById.has(id) || u) {
+            inviterMap.set(id, { fullName, email });
         }
     }
 

@@ -111,7 +111,7 @@ export async function GET(request: Request) {
                 admin
                     .from("inbox_messages")
                     .select("id", { count: "exact", head: true })
-                    .eq("user_id", user.id)
+                    .eq("recipient_user_id", user.id)
                     .is("read_at", null),
             ]);
 
@@ -183,40 +183,42 @@ export async function GET(request: Request) {
             }
         }
 
-        // Load inviter profiles
+        // Load inviter profiles & auth emails (public.profiles has no email column)
         const inviterMap = new Map<string, { fullName: string; email: string }>();
         if (inviterIds.length > 0) {
-            const { data: profiles } = await admin
-                .from("profiles")
-                .select("id, full_name, email")
-                .in("id", inviterIds);
+            const [{ data: profiles }, authLookups] = await Promise.all([
+                admin
+                    .from("profiles")
+                    .select("id, full_name")
+                    .in("id", inviterIds),
+                Promise.all(
+                    inviterIds.map((id) =>
+                        admin.auth.admin
+                            .getUserById(id)
+                            .catch(() => ({ data: { user: null } })),
+                    ),
+                ),
+            ]);
 
+            const profileNameById = new Map<string, string>();
             if (profiles) {
                 for (const p of profiles) {
-                    inviterMap.set(p.id, {
-                        fullName: p.full_name || "SmartGuard User",
-                        email: p.email || "",
-                    });
+                    if (p.full_name) {
+                        profileNameById.set(p.id, p.full_name);
+                    }
                 }
             }
 
-            // Fill missing with auth list only if someone was not in profiles
-            const missingInviterIds = inviterIds.filter((id) => !inviterMap.has(id));
-            if (missingInviterIds.length > 0) {
-                try {
-                    const { data: authList } = await admin.auth.admin.listUsers();
-                    if (authList?.users) {
-                        for (const u of authList.users) {
-                            if (!inviterMap.has(u.id)) {
-                                inviterMap.set(u.id, {
-                                    fullName: (u.user_metadata?.full_name as string) || "SmartGuard User",
-                                    email: u.email || "",
-                                });
-                            }
-                        }
-                    }
-                } catch (e) {
-                    console.warn("Could not list auth users for inbox:", e);
+            for (let i = 0; i < inviterIds.length; i++) {
+                const id = inviterIds[i];
+                const u = authLookups[i]?.data?.user;
+                const fullName =
+                    profileNameById.get(id) ||
+                    (u?.user_metadata?.full_name as string) ||
+                    "SmartGuard User";
+                const email = u?.email || "";
+                if (profileNameById.has(id) || u) {
+                    inviterMap.set(id, { fullName, email });
                 }
             }
         }

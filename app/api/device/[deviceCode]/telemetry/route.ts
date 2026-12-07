@@ -793,29 +793,31 @@ export async function POST(request: Request, context: RouteContext) {
                 }
                 await syncOfflineDatabaseToSupabase();
             } catch (dbErr) {
-                if (isConnectivityError(dbErr)) {
-                    for (const row of sensorRows) {
-                        await saveTelemetryOffline({
-                            device_id: device.id,
-                            device_code: device.device_code,
-                            ts: row.ts,
-                            voltage_v: row.voltage_v,
-                            current_a: row.current_a,
-                            temp_c: row.temp_c,
-                            power_w: row.power_w,
-                            energy_wh: row.energy_wh,
-                            relay_on: row.relay_on,
-                            buzzer_on: row.buzzer_on,
-                            led_state: row.led_state,
-                            operating_mode: row.operating_mode,
-                            safety_state: row.safety_state,
-                            uptime_s: row.uptime_s,
-                            is_scheduled_log: row.is_scheduled_log,
-                            sync_source: "OFFLINE_LOCAL",
-                            client_record_id: row.client_record_id,
-                            synced: false,
-                        }).catch(() => undefined);
-                    }
+                console.error(
+                    "Background telemetry Supabase write failed; queuing offline:",
+                    dbErr,
+                );
+                for (const row of sensorRows) {
+                    await saveTelemetryOffline({
+                        device_id: device.id,
+                        device_code: device.device_code,
+                        ts: row.ts,
+                        voltage_v: row.voltage_v,
+                        current_a: row.current_a,
+                        temp_c: row.temp_c,
+                        power_w: row.power_w,
+                        energy_wh: row.energy_wh,
+                        relay_on: row.relay_on,
+                        buzzer_on: row.buzzer_on,
+                        led_state: row.led_state,
+                        operating_mode: row.operating_mode,
+                        safety_state: row.safety_state,
+                        uptime_s: row.uptime_s,
+                        is_scheduled_log: row.is_scheduled_log,
+                        sync_source: "OFFLINE_LOCAL",
+                        client_record_id: row.client_record_id,
+                        synced: false,
+                    }).catch(() => undefined);
                 }
             }
         })();

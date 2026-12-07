@@ -43,7 +43,8 @@ export async function GET(request: Request, context: RouteContext) {
             getOfflineDbStatus(),
         ]);
 
-        let accessRole = "viewer";
+        let accessRole: string | null = null;
+        let accessRoleVerified = false;
         let onlineDevice: Record<string, unknown> | null = null;
         let onlineSleepLogs: Record<string, unknown>[] = [];
         let onlineLogs: Record<string, unknown>[] = [];
@@ -109,8 +110,30 @@ export async function GET(request: Request, context: RouteContext) {
                     ]);
 
                 if (assignRes.error) {
+                    onlineReachable = false;
                     if (isConnectivityError(assignRes.error)) {
                         throw assignRes.error;
+                    }
+                    console.error(
+                        "Operations admin access lookup failed (falling back to user RLS client):",
+                        assignRes.error,
+                    );
+                    const userAssignRes = await supabase
+                        .from("user_devices")
+                        .select("access_role")
+                        .eq("user_id", user.id)
+                        .eq("device_id", deviceId)
+                        .maybeSingle();
+
+                    if (!userAssignRes.error) {
+                        if (!userAssignRes.data) {
+                            return NextResponse.json(
+                                { error: "You do not have access to this device." },
+                                { status: 403 },
+                            );
+                        }
+                        accessRole = userAssignRes.data.access_role ?? "viewer";
+                        accessRoleVerified = true;
                     }
                 } else if (!assignRes.data) {
                     return NextResponse.json(
@@ -119,39 +142,91 @@ export async function GET(request: Request, context: RouteContext) {
                     );
                 } else {
                     accessRole = assignRes.data.access_role ?? "viewer";
+                    accessRoleVerified = true;
                 }
 
-                if (devRes.error && isConnectivityError(devRes.error)) {
-                    throw devRes.error;
+                if (devRes.error) {
+                    onlineReachable = false;
+                    if (isConnectivityError(devRes.error)) {
+                        throw devRes.error;
+                    }
+                    const userDevRes = await supabase
+                        .from("devices")
+                        .select("*")
+                        .eq("id", deviceId)
+                        .maybeSingle();
+                    onlineDevice =
+                        (userDevRes.data as Record<string, unknown> | null) ?? null;
+                } else {
+                    onlineDevice = (devRes.data as Record<string, unknown> | null) ?? null;
                 }
-
-                onlineDevice = (devRes.data as Record<string, unknown> | null) ?? null;
 
                 if (!sleepRes.error && Array.isArray(sleepRes.data)) {
                     onlineSleepLogs = sleepRes.data as Record<string, unknown>[];
+                } else if (!lite && sleepRes.error && !isConnectivityError(sleepRes.error)) {
+                    const userSleep = await supabase
+                        .from("sleep_logs")
+                        .select("*")
+                        .eq("device_id", deviceId)
+                        .order("started_at", { ascending: false })
+                        .limit(30);
+                    if (!userSleep.error && Array.isArray(userSleep.data)) {
+                        onlineSleepLogs = userSleep.data as Record<string, unknown>[];
+                    }
                 }
 
                 if (!telRes.error && Array.isArray(telRes.data)) {
                     onlineLogs = telRes.data as Record<string, unknown>[];
+                } else if (!lite && telRes.error && !isConnectivityError(telRes.error)) {
+                    const userTel = await supabase
+                        .from("telemetry")
+                        .select("*")
+                        .eq("device_id", deviceId)
+                        .order("ts", { ascending: false })
+                        .limit(40);
+                    if (!userTel.error && Array.isArray(userTel.data)) {
+                        onlineLogs = userTel.data as Record<string, unknown>[];
+                    }
                 }
 
                 if (!schedRes.error && Array.isArray(schedRes.data)) {
                     onlineScheduledLogs = schedRes.data as Record<string, unknown>[];
+                } else if (!lite && schedRes.error && !isConnectivityError(schedRes.error)) {
+                    const userSched = await supabase
+                        .from("telemetry")
+                        .select("*")
+                        .eq("device_id", deviceId)
+                        .or("is_scheduled_log.eq.true,operating_mode.eq.SLEEP")
+                        .order("ts", { ascending: false })
+                        .limit(25);
+                    if (!userSched.error && Array.isArray(userSched.data)) {
+                        onlineScheduledLogs = userSched.data as Record<string, unknown>[];
+                    }
                 }
 
                 if (!cmdRes.error && Array.isArray(cmdRes.data)) {
                     recentCommands = cmdRes.data as Record<string, unknown>[];
-                    latestSensorCheck =
-                        recentCommands.find(
-                            (c) =>
-                                c.command === "READ_SENSORS" &&
-                                c.status === "ACKNOWLEDGED",
-                        ) ?? null;
+                } else if (cmdRes.error && !isConnectivityError(cmdRes.error)) {
+                    const userCmd = await supabase
+                        .from("commands")
+                        .select("*")
+                        .eq("device_id", deviceId)
+                        .order("created_at", { ascending: false })
+                        .limit(15);
+                    if (!userCmd.error && Array.isArray(userCmd.data)) {
+                        recentCommands = userCmd.data as Record<string, unknown>[];
+                    }
                 }
+
+                latestSensorCheck =
+                    recentCommands.find(
+                        (c) =>
+                            c.command === "READ_SENSORS" &&
+                            c.status === "ACKNOWLEDGED",
+                    ) ?? null;
             } catch (err) {
-                if (isConnectivityError(err)) {
-                    onlineReachable = false;
-                } else {
+                onlineReachable = false;
+                if (!isConnectivityError(err)) {
                     console.warn("Operations endpoint partial warning:", err);
                 }
             }
@@ -334,6 +409,7 @@ export async function GET(request: Request, context: RouteContext) {
         return NextResponse.json({
             success: true,
             accessRole,
+            accessRoleVerified,
             onlineReachable,
             deviceState,
             telemetryLogs: mergedLogs,

@@ -123,8 +123,19 @@ export async function POST(
             .eq("device_id", deviceId)
             .maybeSingle();
 
+        if (callerAssignmentError) {
+            console.error("Transfer primary caller lookup failed:", callerAssignmentError);
+            return NextResponse.json(
+                {
+                    error: "Unable to verify device access permissions.",
+                },
+                {
+                    status: 500,
+                },
+            );
+        }
+
         if (
-            callerAssignmentError ||
             !callerAssignment ||
             !callerAssignment.is_primary_owner
         ) {
@@ -149,7 +160,19 @@ export async function POST(
             .eq("device_id", deviceId)
             .maybeSingle();
 
-        if (targetAssignmentError || !targetAssignment) {
+        if (targetAssignmentError) {
+            console.error("Transfer primary target lookup failed:", targetAssignmentError);
+            return NextResponse.json(
+                {
+                    error: "Unable to verify target device member.",
+                },
+                {
+                    status: 500,
+                },
+            );
+        }
+
+        if (!targetAssignment) {
             return NextResponse.json(
                 {
                     error: "The recipient user must already be an assigned member of this device.",

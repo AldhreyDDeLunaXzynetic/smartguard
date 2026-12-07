@@ -144,8 +144,11 @@ function getAdminClient() {
     });
 }
 
-export async function GET(request: Request) {
-    return handleSimulate(request);
+export async function GET() {
+    return NextResponse.json(
+        { error: "Method not allowed. Use POST while authenticated in development." },
+        { status: 405, headers: { Allow: "POST" } },
+    );
 }
 
 export async function POST(request: Request) {
@@ -154,8 +157,22 @@ export async function POST(request: Request) {
 
 async function handleSimulate(request: Request) {
     try {
+        if (process.env.NODE_ENV === "production") {
+            return NextResponse.json(
+                { error: "Telemetry simulator is disabled in production." },
+                { status: 403 },
+            );
+        }
+
         const supabase = await createServerClient();
-        const { data: { user } } = await supabase.auth.getUser();
+        const { data: { user }, error: authError } = await supabase.auth.getUser();
+
+        if (authError || !user) {
+            return NextResponse.json(
+                { error: "Authentication required." },
+                { status: 401 },
+            );
+        }
 
         const url = new URL(request.url);
         const action = url.searchParams.get("action") || "seed";
@@ -164,20 +181,40 @@ async function handleSimulate(request: Request) {
 
         const admin = getAdminClient();
 
-        // Find devices: if user is logged in, use their assigned devices; otherwise all devices
-        let deviceQuery = admin.from("devices").select("id, name, device_code");
+        // Restrict simulator strictly to devices owned by the authenticated caller
+        const { data: assignments, error: assignErr } = await admin
+            .from("user_devices")
+            .select("device_id")
+            .eq("user_id", user.id)
+            .eq("access_role", "owner");
 
-        if (user) {
-            const { data: assignments } = await admin
-                .from("user_devices")
-                .select("device_id")
-                .eq("user_id", user.id);
-
-            const assignedIds = (assignments || []).map(a => a.device_id);
-            if (assignedIds.length > 0) {
-                deviceQuery = deviceQuery.in("id", assignedIds);
-            }
+        if (assignErr) {
+            console.error("Simulator ownership lookup failed:", assignErr);
+            return NextResponse.json(
+                { error: "Unable to verify device ownership." },
+                { status: 500 },
+            );
         }
+
+        const ownedIds = (assignments || []).map((a) => a.device_id);
+        if (ownedIds.length === 0) {
+            return NextResponse.json(
+                { error: "Only a device Owner can run telemetry simulation." },
+                { status: 403 },
+            );
+        }
+
+        if (targetDeviceId && !ownedIds.includes(targetDeviceId)) {
+            return NextResponse.json(
+                { error: "You do not own the requested device." },
+                { status: 403 },
+            );
+        }
+
+        let deviceQuery = admin
+            .from("devices")
+            .select("id, name, device_code")
+            .in("id", ownedIds);
 
         if (targetDeviceId) {
             deviceQuery = deviceQuery.eq("id", targetDeviceId);

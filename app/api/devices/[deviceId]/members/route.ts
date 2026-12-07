@@ -88,7 +88,19 @@ export async function GET(
             .eq("device_id", deviceId)
             .maybeSingle();
 
-        if (callerAssignmentError || !callerAssignment) {
+        if (callerAssignmentError) {
+            console.error("Members caller assignment lookup failed:", callerAssignmentError);
+            return NextResponse.json(
+                {
+                    error: "Unable to verify device access permissions.",
+                },
+                {
+                    status: 500,
+                },
+            );
+        }
+
+        if (!callerAssignment) {
             return NextResponse.json(
                 {
                     error: "You do not have access to this device.",
@@ -128,30 +140,37 @@ export async function GET(
 
         const userIds = (userDevices ?? []).map((ud) => ud.user_id);
 
-        // Fetch profiles for these users
-        const { data: profiles } = await admin
-            .from("profiles")
-            .select("id, full_name, email, avatar_path")
-            .in("id", userIds);
+        // Fetch profiles (public.profiles has id, full_name, avatar_path — no email column)
+        // and look up exact auth users per userId so pagination never misses members.
+        const [{ data: profiles }, authLookups] = await Promise.all([
+            userIds.length > 0
+                ? admin
+                      .from("profiles")
+                      .select("id, full_name, avatar_path")
+                      .in("id", userIds)
+                : Promise.resolve({ data: [] }),
+            Promise.all(
+                userIds.map((id) =>
+                    admin.auth.admin
+                        .getUserById(id)
+                        .catch(() => ({ data: { user: null } })),
+                ),
+            ),
+        ]);
 
         const profileMap = new Map(
             (profiles ?? []).map((p) => [p.id, p]),
         );
 
-        // Also fetch auth users for emails if not in profiles
         const authUsersMap = new Map<string, { email?: string; fullName?: string }>();
-        try {
-            const { data: authUsers } = await admin.auth.admin.listUsers();
-            if (authUsers?.users) {
-                for (const u of authUsers.users) {
-                    authUsersMap.set(u.id, {
-                        email: u.email,
-                        fullName: (u.user_metadata?.full_name as string) || undefined,
-                    });
-                }
+        for (const res of authLookups) {
+            const u = res?.data?.user;
+            if (u) {
+                authUsersMap.set(u.id, {
+                    email: u.email,
+                    fullName: (u.user_metadata?.full_name as string) || undefined,
+                });
             }
-        } catch (e) {
-            console.warn("Could not list auth users for member details:", e);
         }
 
         // Generate signed URLs for avatars where applicable
@@ -165,10 +184,7 @@ export async function GET(
                     authUser?.fullName ||
                     (ud.user_id === user.id ? "You" : "SmartGuard Member");
 
-                const email =
-                    profile?.email ||
-                    authUser?.email ||
-                    "";
+                const email = authUser?.email || "";
 
                 let avatarUrl: string | null = null;
                 if (profile?.avatar_path) {

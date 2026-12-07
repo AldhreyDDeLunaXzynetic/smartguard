@@ -195,37 +195,51 @@ export async function POST(
             );
         }
 
-        // Check if the invited email already belongs to a registered user
+        // Check if the invited email already belongs to a registered user (paginated auth lookup;
+        // public.profiles does not have an email column)
         let recipientUserId: string | null = null;
-
-        // Try profiles lookup or auth lookup
-        const { data: profileMatch } = await admin
-            .from("profiles")
-            .select("id, full_name, email")
-            .ilike("email", invitedEmail)
-            .maybeSingle();
-
-        if (profileMatch) {
-            recipientUserId = profileMatch.id;
-        } else {
-            // Check auth.users via admin api
-            const { data: authUserMatch } = await admin.auth.admin.listUsers();
-            const matchedUser = authUserMatch?.users?.find(
-                (u) => u.email?.toLowerCase() === invitedEmail,
+        const perPage = 1000;
+        for (let page = 1; page <= 10; page += 1) {
+            const { data: authPage, error: listErr } =
+                await admin.auth.admin.listUsers({ page, perPage });
+            if (listErr || !authPage?.users) {
+                break;
+            }
+            const matchedUser = authPage.users.find(
+                (u) => u.email?.trim().toLowerCase() === invitedEmail,
             );
             if (matchedUser) {
                 recipientUserId = matchedUser.id;
+                break;
+            }
+            if (authPage.users.length < perPage) {
+                break;
             }
         }
 
-        // Check if recipient already has access
+        // Check if recipient already has access (user_devices composite PK has no `id` column)
         if (recipientUserId) {
-            const { data: existingAccess } = await admin
+            const { data: existingAccess, error: existingAccessError } = await admin
                 .from("user_devices")
-                .select("id, access_role, is_primary_owner")
+                .select("user_id, access_role, is_primary_owner")
                 .eq("user_id", recipientUserId)
                 .eq("device_id", deviceId)
                 .maybeSingle();
+
+            if (existingAccessError) {
+                console.error(
+                    "Invitation existing access lookup failed:",
+                    existingAccessError,
+                );
+                return NextResponse.json(
+                    {
+                        error: "Unable to verify existing device membership.",
+                    },
+                    {
+                        status: 500,
+                    },
+                );
+            }
 
             if (existingAccess) {
                 return NextResponse.json(
@@ -370,7 +384,19 @@ export async function GET(
             .eq("device_id", deviceId)
             .maybeSingle();
 
-        if (assignmentError || !assignment) {
+        if (assignmentError) {
+            console.error("Invitations GET assignment lookup failed:", assignmentError);
+            return NextResponse.json(
+                {
+                    error: "Unable to verify device access permissions.",
+                },
+                {
+                    status: 500,
+                },
+            );
+        }
+
+        if (!assignment) {
             return NextResponse.json(
                 {
                     error: "You do not have access to this device.",

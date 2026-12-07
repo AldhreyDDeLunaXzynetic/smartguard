@@ -285,6 +285,9 @@ export async function POST(
                     "alerts",
                 )
                 .update({
+                    acknowledged_by:
+                        user.id,
+
                     acknowledged_at:
                         acknowledgedAt,
                 })

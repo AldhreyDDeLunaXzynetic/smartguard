@@ -119,7 +119,19 @@ export async function PATCH(
             .eq("device_id", deviceId)
             .maybeSingle();
 
-        if (callerAssignmentError || !callerAssignment || callerAssignment.access_role !== "owner") {
+        if (callerAssignmentError) {
+            console.error("Member PATCH caller lookup failed:", callerAssignmentError);
+            return NextResponse.json(
+                {
+                    error: "Unable to verify device access permissions.",
+                },
+                {
+                    status: 500,
+                },
+            );
+        }
+
+        if (!callerAssignment || callerAssignment.access_role !== "owner") {
             return NextResponse.json(
                 {
                     error: "Only device Owners can change member roles.",
@@ -141,7 +153,19 @@ export async function PATCH(
             .eq("device_id", deviceId)
             .maybeSingle();
 
-        if (targetAssignmentError || !targetAssignment) {
+        if (targetAssignmentError) {
+            console.error("Member PATCH target lookup failed:", targetAssignmentError);
+            return NextResponse.json(
+                {
+                    error: "Unable to load device member.",
+                },
+                {
+                    status: 500,
+                },
+            );
+        }
+
+        if (!targetAssignment) {
             return NextResponse.json(
                 {
                     error: "Member not found on this device.",
@@ -288,7 +312,19 @@ export async function DELETE(
             .eq("device_id", deviceId)
             .maybeSingle();
 
-        if (callerAssignmentError || !callerAssignment) {
+        if (callerAssignmentError) {
+            console.error("Member DELETE caller lookup failed:", callerAssignmentError);
+            return NextResponse.json(
+                {
+                    error: "Unable to verify device access permissions.",
+                },
+                {
+                    status: 500,
+                },
+            );
+        }
+
+        if (!callerAssignment) {
             return NextResponse.json(
                 {
                     error: "You do not have access to this device.",
@@ -324,7 +360,19 @@ export async function DELETE(
             .eq("device_id", deviceId)
             .maybeSingle();
 
-        if (targetAssignmentError || !targetAssignment) {
+        if (targetAssignmentError) {
+            console.error("Member DELETE target lookup failed:", targetAssignmentError);
+            return NextResponse.json(
+                {
+                    error: "Unable to load device member.",
+                },
+                {
+                    status: 500,
+                },
+            );
+        }
+
+        if (!targetAssignment) {
             return NextResponse.json(
                 {
                     error: "Member not found on this device.",

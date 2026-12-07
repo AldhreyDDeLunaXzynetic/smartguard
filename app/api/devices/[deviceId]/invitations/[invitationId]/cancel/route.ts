@@ -79,7 +79,19 @@ export async function POST(
             .eq("device_id", deviceId)
             .maybeSingle();
 
-        if (callerAssignmentError || !callerAssignment || callerAssignment.access_role !== "owner") {
+        if (callerAssignmentError) {
+            console.error("Cancel invite caller lookup failed:", callerAssignmentError);
+            return NextResponse.json(
+                {
+                    error: "Unable to verify device access permissions.",
+                },
+                {
+                    status: 500,
+                },
+            );
+        }
+
+        if (!callerAssignment || callerAssignment.access_role !== "owner") {
             return NextResponse.json(
                 {
                     error: "Only device Owners can cancel invitations.",
@@ -101,7 +113,19 @@ export async function POST(
             .eq("device_id", deviceId)
             .maybeSingle();
 
-        if (inviteError || !invitation) {
+        if (inviteError) {
+            console.error("Cancel invite lookup failed:", inviteError);
+            return NextResponse.json(
+                {
+                    error: "Unable to load invitation.",
+                },
+                {
+                    status: 500,
+                },
+            );
+        }
+
+        if (!invitation) {
             return NextResponse.json(
                 {
                     error: "Invitation not found.",

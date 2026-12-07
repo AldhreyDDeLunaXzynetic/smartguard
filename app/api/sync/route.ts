@@ -70,7 +70,83 @@ export async function POST(request: Request) {
                 ? body.action.trim().toLowerCase()
                 : "sync";
 
+        const verifyOwnerAccess = async (deviceId?: string): Promise<{ ok: boolean; status: number; error?: string }> => {
+            try {
+                const admin = createAdminClient();
+                const query = deviceId
+                    ? admin
+                          .from("user_devices")
+                          .select("access_role")
+                          .eq("user_id", user.id)
+                          .eq("device_id", deviceId)
+                          .eq("access_role", "owner")
+                          .limit(1)
+                    : admin
+                          .from("user_devices")
+                          .select("access_role")
+                          .eq("user_id", user.id)
+                          .eq("access_role", "owner")
+                          .limit(1);
+
+                const { data, error } = await query;
+                if (!error) {
+                    return data && data.length > 0
+                        ? { ok: true, status: 200 }
+                        : {
+                              ok: false,
+                              status: 403,
+                              error: "Only a device Owner can manage offline failover mode or offline samples.",
+                          };
+                }
+            } catch {
+                // Fall through to user RLS client
+            }
+
+            const userQuery = deviceId
+                ? supabase
+                      .from("user_devices")
+                      .select("access_role")
+                      .eq("user_id", user.id)
+                      .eq("device_id", deviceId)
+                      .eq("access_role", "owner")
+                      .limit(1)
+                : supabase
+                      .from("user_devices")
+                      .select("access_role")
+                      .eq("user_id", user.id)
+                      .eq("access_role", "owner")
+                      .limit(1);
+
+            const { data: userData, error: userErr } = await userQuery;
+            if (userErr) {
+                return {
+                    ok: false,
+                    status: 500,
+                    error: "Unable to verify device Owner permissions.",
+                };
+            }
+            return userData && userData.length > 0
+                ? { ok: true, status: 200 }
+                : {
+                      ok: false,
+                      status: 403,
+                      error: "Only a device Owner can manage offline failover mode or offline samples.",
+                  };
+        };
+
         if (action === "toggle-offline") {
+            const targetDeviceId =
+                typeof body.deviceId === "string" && body.deviceId.trim()
+                    ? body.deviceId.trim()
+                    : undefined;
+            const perm = await verifyOwnerAccess(targetDeviceId);
+            if (!perm.ok) {
+                return NextResponse.json(
+                    { error: perm.error },
+                    { status: perm.status },
+                );
+            }
+
             const enabled = Boolean(body.enabled);
             await setSimulatedOfflineMode(enabled);
             let syncResult = null;
@@ -87,19 +163,11 @@ export async function POST(request: Request) {
         }
 
         if (action === "record-offline-sample" && typeof body.deviceId === "string") {
-            // Verify user owns or accesses device
-            const admin = createAdminClient();
-            const { data: access } = await admin
-                .from("user_devices")
-                .select("device_id")
-                .eq("user_id", user.id)
-                .eq("device_id", body.deviceId)
-                .maybeSingle();
-
-            if (!access) {
+            const perm = await verifyOwnerAccess(body.deviceId.trim());
+            if (!perm.ok) {
                 return NextResponse.json(
-                    { error: "Device access required." },
-                    { status: 403 },
+                    { error: perm.error },
+                    { status: perm.status },
                 );
             }
 

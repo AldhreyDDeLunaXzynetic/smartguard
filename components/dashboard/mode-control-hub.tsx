@@ -166,6 +166,7 @@ type ModeControlHubProps = {
     deviceId: string;
     deviceCode: string;
     deviceName: string;
+    initialAccessRole?: string;
     ratedCurrentA: number | null;
     liveVoltage: number | null;
     liveCurrent: number | null;
@@ -187,6 +188,7 @@ function ModeControlHub({
     deviceId,
     deviceCode,
     deviceName,
+    initialAccessRole,
     ratedCurrentA,
     liveVoltage,
     liveCurrent,
@@ -228,7 +230,9 @@ function ModeControlHub({
     const [activeTab, setActiveTab] = useState<OperatingMode>("AUTO");
     const [userSelectedTab, setUserSelectedTab] = useState(false);
 
-    const [accessRole, setAccessRole] = useState<string>("owner");
+    const [accessRole, setAccessRole] = useState<string>(
+        initialAccessRole ?? "owner",
+    );
     const [onlineReachable, setOnlineReachable] = useState(true);
     const [deviceState, setDeviceState] = useState<OperationsDeviceState>({
         operating_mode: "AUTO",
@@ -302,7 +306,10 @@ function ModeControlHub({
                 // Drop out-of-order responses so stale polls never revert mode/state!
                 if (reqSeq !== opsReqSeqRef.current) return;
 
-                if (typeof data.accessRole === "string") {
+                if (
+                    typeof data.accessRole === "string" &&
+                    data.accessRoleVerified !== false
+                ) {
                     setAccessRole(data.accessRole);
                 }
                 if (typeof data.onlineReachable === "boolean") {
@@ -442,6 +449,9 @@ function ModeControlHub({
     if (prevDeviceId !== deviceId) {
         setPrevDeviceId(deviceId);
         setUserSelectedTab(false);
+        if (initialAccessRole) {
+            setAccessRole(initialAccessRole);
+        }
     }
 
     useEffect(() => {
@@ -1381,34 +1391,45 @@ function ModeControlHub({
                                 {formatShortDateTime(syncStatus.meta.last_sync_success_at)}
                             </span>
                         ) : null}
+
+                        {!onlineReachable && !simulatedOffline && syncStatus?.meta?.last_error ? (
+                            <span
+                                title={syncStatus.meta.last_error}
+                                className="max-w-[260px] truncate rounded-full bg-[#FFF6F6] px-2.5 py-1 text-[10px] font-semibold text-[#9D3030]"
+                            >
+                                DB Error: {syncStatus.meta.last_error}
+                            </span>
+                        ) : null}
                     </div>
 
                     <div className="flex flex-wrap items-center gap-2">
-                        <button
-                            type="button"
-                            disabled={syncingDb}
-                            onClick={() =>
-                                void triggerSyncAction("toggle-offline", {
-                                    enabled: !simulatedOffline,
-                                })
-                            }
-                            className={`inline-flex h-8 items-center gap-1.5 rounded-[7px] border px-2.5 text-[10px] font-semibold transition ${
-                                simulatedOffline
-                                    ? "border-[#D97706] bg-[#FFF8E8] text-[#9A6200]"
-                                    : "border-[#D9E1DE] bg-white text-[#43504B] hover:bg-[#F2F5F4]"
-                            }`}
-                        >
-                            {simulatedOffline ? "Reconnect Cloud Sync" : "Offline Mode"}
-                        </button>
+                        {isOwner ? (
+                            <button
+                                type="button"
+                                disabled={syncingDb}
+                                onClick={() =>
+                                    void triggerSyncAction("toggle-offline", {
+                                        enabled: !simulatedOffline,
+                                    })
+                                }
+                                className={`inline-flex h-8 items-center gap-1.5 rounded-[7px] border px-2.5 text-[10px] font-semibold transition disabled:opacity-50 ${
+                                    simulatedOffline
+                                        ? "border-[#D97706] bg-[#FFF8E8] text-[#9A6200]"
+                                        : "border-[#D9E1DE] bg-white text-[#43504B] hover:bg-[#F2F5F4]"
+                                }`}
+                            >
+                                {simulatedOffline ? "Reconnect Cloud Sync" : "Offline Mode"}
+                            </button>
+                        ) : null}
 
-                        {simulatedOffline ? (
+                        {isOwner && simulatedOffline ? (
                             <button
                                 type="button"
                                 disabled={syncingDb}
                                 onClick={() =>
                                     void triggerSyncAction("record-offline-sample")
                                 }
-                                className="inline-flex h-8 items-center gap-1.5 rounded-[7px] border border-[#D9E1DE] bg-white px-2.5 text-[10px] font-semibold text-[#33413C] hover:bg-[#F2F5F4]"
+                                className="inline-flex h-8 items-center gap-1.5 rounded-[7px] border border-[#D9E1DE] bg-white px-2.5 text-[10px] font-semibold text-[#33413C] hover:bg-[#F2F5F4] disabled:opacity-50"
                             >
                                 + Log Local Reading
                             </button>

@@ -232,6 +232,9 @@ type LiveDashboardProps = {
     initialDevices:
     SmartGuardDevice[];
 
+    initialAccessRoles?:
+    Record<string, string>;
+
     initialSelectedDeviceId:
     string;
 
@@ -267,6 +270,7 @@ const memoryCachedTelemetryByDevice = new Map<string, TelemetryRow[]>();
 
 export default function LiveDashboard({
     initialDevices,
+    initialAccessRoles,
     initialSelectedDeviceId,
     initialTelemetry,
     initialActiveAlerts,
@@ -726,8 +730,6 @@ export default function LiveDashboard({
                             remote_on_allowed,
                             rated_current,
                             relay_on,
-                            operating_mode,
-                            led_state,
                             safety_state,
                             trip_reason,
                             last_seen,
@@ -2251,6 +2253,7 @@ export default function LiveDashboard({
                 deviceId={selectedDevice.id}
                 deviceCode={selectedDevice.device_code}
                 deviceName={selectedDevice.name}
+                initialAccessRole={initialAccessRoles?.[selectedDevice.id]}
                 ratedCurrentA={
                     selectedDevice.rated_current !== null &&
                     selectedDevice.rated_current !== undefined &&

@@ -691,20 +691,24 @@ export async function syncOfflineDatabaseToSupabase(): Promise<{
             };
         }
 
-        // Quick online health probe
+        // Quick online health probe — abort immediately on ANY Supabase error (connectivity or auth/key)
         try {
             const { error: probeError } = await admin
                 .from("devices")
                 .select("id")
                 .limit(1);
 
-            if (probeError && isConnectivityError(probeError)) {
+            if (probeError) {
                 throw probeError;
             }
         } catch (err) {
             db.meta.online_reachable = false;
             db.meta.last_error =
-                err instanceof Error ? err.message : "Online Supabase database unreachable.";
+                err instanceof Error
+                    ? err.message
+                    : typeof err === "object" && err !== null && "message" in err
+                      ? String((err as { message?: unknown }).message)
+                      : "Online Supabase database unreachable.";
             await writeDbUnsafe(db);
             return {
                 online: false,

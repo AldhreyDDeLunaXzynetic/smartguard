@@ -118,7 +118,7 @@ export default async function AlertsPage() {
                 deviceIds,
             )
             .order(
-                "created_at",
+                "ts",
                 {
                     ascending: false,
                 },

@@ -38,6 +38,11 @@ yarn-error.log*
 *.tsbuildinfo
 next-env.d.ts
 
+# local env files (never commit secrets)
+.env
+.env.*
+!.env.example
+
 # local offline database runtime storage
 /data/
 

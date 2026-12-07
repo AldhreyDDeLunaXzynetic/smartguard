@@ -2,6 +2,7 @@ import {
     getLiveDeviceSnapshot,
     subscribeLiveDevice,
 } from "@/lib/live-telemetry-store";
+import { isConnectivityError } from "@/lib/offline-db";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { createClient } from "@/lib/supabase/server";
 
@@ -29,6 +30,7 @@ export async function GET(request: Request, context: RouteContext) {
         });
     }
 
+    let hasAccess = false;
     try {
         const admin = createAdminClient();
         const { data: membership, error: memberErr } = await admin
@@ -38,14 +40,66 @@ export async function GET(request: Request, context: RouteContext) {
             .eq("device_id", deviceId)
             .maybeSingle();
 
-        if (!memberErr && !membership) {
-            return new Response(JSON.stringify({ error: "Access denied." }), {
-                status: 403,
-                headers: { "Content-Type": "application/json" },
-            });
+        if (!memberErr) {
+            hasAccess = Boolean(membership);
+        } else {
+            // Fall back to the user's RLS-enforced client before deciding access
+            const { data: userMembership, error: userMemberErr } = await supabase
+                .from("user_devices")
+                .select("access_role")
+                .eq("user_id", user.id)
+                .eq("device_id", deviceId)
+                .maybeSingle();
+
+            if (userMemberErr) {
+                if (isConnectivityError(userMemberErr) && isConnectivityError(memberErr)) {
+                    return new Response(
+                        JSON.stringify({ error: "Service temporarily offline." }),
+                        {
+                            status: 503,
+                            headers: { "Content-Type": "application/json" },
+                        },
+                    );
+                }
+                console.error("SSE stream membership lookup failed:", {
+                    adminError: memberErr,
+                    userError: userMemberErr,
+                });
+                return new Response(
+                    JSON.stringify({ error: "Unable to verify device access." }),
+                    {
+                        status: 500,
+                        headers: { "Content-Type": "application/json" },
+                    },
+                );
+            }
+            hasAccess = Boolean(userMembership);
         }
-    } catch {
-        // Offline fallback: user already has valid session cookie
+    } catch (err) {
+        if (isConnectivityError(err)) {
+            return new Response(
+                JSON.stringify({ error: "Service temporarily offline." }),
+                {
+                    status: 503,
+                    headers: { "Content-Type": "application/json" },
+                },
+            );
+        }
+        console.error("SSE stream access verification failed:", err);
+        return new Response(
+            JSON.stringify({ error: "Unable to verify device access." }),
+            {
+                status: 500,
+                headers: { "Content-Type": "application/json" },
+            },
+        );
+    }
+
+    if (!hasAccess) {
+        return new Response(JSON.stringify({ error: "Access denied." }), {
+            status: 403,
+            headers: { "Content-Type": "application/json" },
+        });
     }
 
     const encoder = new TextEncoder();

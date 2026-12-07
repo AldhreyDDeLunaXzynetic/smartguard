@@ -93,8 +93,6 @@ export default async function DashboardPage() {
           remote_on_allowed,
           rated_current,
           relay_on,
-          operating_mode,
-          led_state,
           safety_state,
           trip_reason,
           last_seen,
@@ -131,11 +129,13 @@ export default async function DashboardPage() {
 
   const rawAssignments = (assignmentData ?? []) as unknown as JoinedAssignment[];
   const devices: SmartGuardDevice[] = [];
+  const accessRoles: Record<string, string> = {};
 
   for (const item of rawAssignments) {
     const dev = Array.isArray(item.devices) ? item.devices[0] : item.devices;
     if (dev && dev.id) {
       devices.push(dev);
+      accessRoles[dev.id] = item.access_role ?? "viewer";
     }
   }
 
@@ -267,6 +267,9 @@ export default async function DashboardPage() {
     <LiveDashboard
       initialDevices={
         devices
+      }
+      initialAccessRoles={
+        accessRoles
       }
       initialSelectedDeviceId={
         initialDevice.id
