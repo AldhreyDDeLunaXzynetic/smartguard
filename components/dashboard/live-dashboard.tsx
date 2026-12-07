@@ -1449,11 +1449,15 @@ export default function LiveDashboard({
         String(selectedDevice?.operating_mode ?? "").toUpperCase() === "SLEEP" ||
         Boolean(selectedDevice?.is_sleeping);
 
+    const isSelectedMaintenance =
+        String(selectedDevice?.operating_mode ?? "").toUpperCase() === "MAINTENANCE";
+
     const sensorHealth = evaluateDeviceSensorHealth({
         rows: telemetry,
         nowMs,
         mountedAtMs,
         isSleeping: isSelectedSleeping,
+        isMaintenance: isSelectedMaintenance,
         relayOn: selectedDevice?.relay_on ?? true,
         snapshot: activeSnapshot,
     });

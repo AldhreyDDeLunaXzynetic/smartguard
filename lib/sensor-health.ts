@@ -149,6 +149,7 @@ function evaluateSingleMetric({
     useSnapshot,
     extract,
     requirePositiveInActive,
+    preferPositiveFallback = requirePositiveInActive,
 }: {
     rowsNewestFirst: Array<{ tsMs: number; row: SensorTelemetryLike }>;
     nowMs: number;
@@ -160,12 +161,15 @@ function evaluateSingleMetric({
     useSnapshot: boolean;
     extract: (row: SensorTelemetryLike | null) => number | null;
     requirePositiveInActive: boolean;
+    preferPositiveFallback?: boolean;
 }): SensorMetricHealth {
     const latestEntry = rowsNewestFirst[0] ?? null;
     const latestRowVal = latestEntry ? extract(latestEntry.row) : null;
 
     let newestPositive: { tsMs: number; val: number } | null = null;
-    let newestNonNull: number | null = null;
+    let newestNonNullEntry: { tsMs: number; val: number } | null = null;
+    let consecutiveLeadingNulls = 0;
+    let seenNonNull = false;
     let oldestRowMs = 0;
 
     for (let i = 0; i < rowsNewestFirst.length; i++) {
@@ -175,32 +179,64 @@ function evaluateSingleMetric({
         }
         const val = extract(entry.row);
         if (val !== null) {
-            if (newestNonNull === null) {
-                newestNonNull = val;
+            seenNonNull = true;
+            if (newestNonNullEntry === null) {
+                newestNonNullEntry = { tsMs: entry.tsMs, val };
             }
             if (val > 0 && newestPositive === null) {
                 newestPositive = { tsMs: entry.tsMs, val };
             }
+        } else if (!seenNonNull) {
+            consecutiveLeadingNulls++;
         }
     }
 
-    const displayValue = useSnapshot
-        ? (snapshotVal ?? (requirePositiveInActive ? newestPositive?.val : null) ?? newestNonNull)
-        : ((requirePositiveInActive ? newestPositive?.val : null) ?? newestNonNull);
+    const recentNonNullFresh =
+        newestNonNullEntry !== null &&
+        (nowMs <= 0 || nowMs - newestNonNullEntry.tsMs < 15_000);
+    const recentPositiveFresh =
+        newestPositive !== null &&
+        (nowMs <= 0 || nowMs - newestPositive.tsMs < 15_000);
+    const newestNonNull = newestNonNullEntry?.val ?? null;
 
-    if (useSnapshot && (snapshotVal === null || snapshotDisconnected)) {
-        return { value: displayValue, noResponse: true };
-    }
+    const effectiveSnapVal =
+        useSnapshot && !snapshotDisconnected
+            ? snapshotVal === 0 &&
+              preferPositiveFallback &&
+              recentPositiveFresh &&
+              newestPositive !== null
+                ? newestPositive.val
+                : snapshotVal
+            : null;
+
+    const displayValue = useSnapshot
+        ? (effectiveSnapVal ??
+              (preferPositiveFallback && recentPositiveFresh ? newestPositive?.val : null) ??
+              newestNonNull)
+        : ((preferPositiveFallback && recentPositiveFresh ? newestPositive?.val : null) ??
+              newestNonNull);
 
     if (dbTimedOut) {
         return { value: displayValue, noResponse: true };
     }
 
-    if (latestEntry !== null && latestRowVal === null) {
-        return { value: displayValue, noResponse: true };
+    // Ignore a transient 1-shot READ_SENSORS null/disconnect glitch if live telemetry
+    // reported a valid reading within the last 15 seconds.
+    if (useSnapshot && (snapshotVal === null || snapshotDisconnected)) {
+        if (!recentNonNullFresh) {
+            return { value: displayValue, noResponse: true };
+        }
     }
 
-    // In AUTO / MAINTENANCE (excluded in SLEEP where sampling is every 3 min),
+    // Require 3+ consecutive null rows (~10s) or stale >15s non-null reading before
+    // flagging No response so a single 1-Wire/UART collision row does not flash an error.
+    if (latestEntry !== null && latestRowVal === null) {
+        if (consecutiveLeadingNulls >= 3 || !recentNonNullFresh) {
+            return { value: displayValue, noResponse: true };
+        }
+    }
+
+    // In AUTO mode (excluded in SLEEP & MAINTENANCE diagnostics),
     // flag No response if a sensor has had no positive reading for the past 30 seconds.
     if (!isSleeping && requirePositiveInActive && nowMs > 0) {
         if (useSnapshot && snapshotVal !== null && snapshotVal > 0) {
@@ -226,6 +262,7 @@ export function evaluateDeviceSensorHealth({
     nowMs,
     mountedAtMs,
     isSleeping,
+    isMaintenance = false,
     relayOn,
     snapshot = null,
 }: {
@@ -233,6 +270,7 @@ export function evaluateDeviceSensorHealth({
     nowMs: number;
     mountedAtMs: number;
     isSleeping: boolean;
+    isMaintenance?: boolean;
     relayOn?: boolean | null;
     snapshot?: SensorSnapshotLike | null;
 }): DeviceSensorHealthResult {
@@ -321,7 +359,8 @@ export function evaluateDeviceSensorHealth({
         snapshotDisconnected: snapshot?.voltage_connected === false,
         useSnapshot,
         extract: normalizeVoltageReading,
-        requirePositiveInActive: effectiveRelayOn,
+        requirePositiveInActive: effectiveRelayOn && !isMaintenance,
+        preferPositiveFallback: effectiveRelayOn,
     });
 
     // Zero current / power when the relay is ON is a valid no-load (or sub-threshold) reading,

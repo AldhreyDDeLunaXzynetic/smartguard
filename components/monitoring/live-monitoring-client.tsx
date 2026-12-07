@@ -1418,6 +1418,7 @@ export default function LiveMonitoringClient({
         nowMs: now,
         mountedAtMs,
         isSleeping,
+        isMaintenance: rawOperatingMode === "MAINTENANCE",
         relayOn: selectedDevice.relay_on,
     });
 

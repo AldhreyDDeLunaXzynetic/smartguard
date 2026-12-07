@@ -1694,6 +1694,7 @@ function ModeControlHub({
                                         nowMs,
                                         mountedAtMs,
                                         isSleeping: deviceState.is_sleeping,
+                                        isMaintenance: deviceState.operating_mode === "MAINTENANCE",
                                         relayOn: deviceState.relay_on,
                                         snapshot: snap
                                             ? {

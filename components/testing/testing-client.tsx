@@ -26,7 +26,15 @@ export type TestingDevice = {
     device_code: string;
     name: string;
     location: string | null;
+    last_seen?: string | null;
+    safety_state?: string | null;
 };
+
+function isDeviceRecentlyOnline(device: TestingDevice | undefined): boolean {
+    if (!device?.last_seen) return false;
+    const ms = Date.parse(device.last_seen);
+    return Number.isFinite(ms) && Date.now() - ms < 5 * 60_000;
+}
 
 type TestingSession = {
     id: string;
@@ -531,10 +539,17 @@ export default function TestingClient({ devices }: { devices: TestingDevice[] })
                             >
                                 {devices.map((d) => (
                                     <option key={d.id} value={d.id}>
-                                        {d.device_code} — {d.name}
+                                        {d.device_code} — {d.name} (
+                                        {isDeviceRecentlyOnline(d) ? "Online" : "Offline"})
                                     </option>
                                 ))}
                             </select>
+                            {selectedDeviceId &&
+                            !isDeviceRecentlyOnline(deviceMap.get(selectedDeviceId)) ? (
+                                <p className="mt-1.5 text-[11px] font-medium text-[#B45309]">
+                                    This device is currently offline. Select your active online SmartGuard hardware (e.g. SG-458357) to log live sensor readings.
+                                </p>
+                            ) : null}
                         </div>
 
                         <div className="grid grid-cols-2 gap-3">

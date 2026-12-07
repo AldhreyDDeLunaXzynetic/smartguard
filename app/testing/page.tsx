@@ -25,7 +25,9 @@ export default async function TestingPage() {
                 id,
                 device_code,
                 name,
-                location
+                location,
+                last_seen,
+                safety_state
             )
             `,
         )
@@ -44,6 +46,16 @@ export default async function TestingPage() {
             devices.push(dev);
         }
     }
+
+    // Prioritize the most recently active/online hardware device so live sessions default to it
+    devices.sort((a, b) => {
+        const aMs = a.last_seen ? Date.parse(a.last_seen) : 0;
+        const bMs = b.last_seen ? Date.parse(b.last_seen) : 0;
+        const safeA = Number.isFinite(aMs) ? aMs : 0;
+        const safeB = Number.isFinite(bMs) ? bMs : 0;
+        if (safeB !== safeA) return safeB - safeA;
+        return a.device_code.localeCompare(b.device_code);
+    });
 
     return <TestingClient devices={devices} />;
 }
