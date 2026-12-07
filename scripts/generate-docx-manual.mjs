@@ -449,9 +449,8 @@ function buildBodyXml(hasSchematic, hasPcb) {
         bullet("Repository URL: ", "[Insert your GitHub repository link here]"),
         bullet("OOP Sensor Library: ", "firmware/libraries/SmartGuardSensors/src/SmartGuardSensors.h & .cpp"),
         bullet("OOP Communication Library: ", "firmware/libraries/SmartGuardComm/src/SmartGuardComm.h & .cpp"),
-        bullet("Main Pro Mini Sketch: ", "firmware/arduino_pro_mini/SmartGuardProMini/SmartGuardProMini.ino"),
-        bullet("Arduino Uno Prototype Sketch: ", "firmware/arduino_uno/SmartGuardUno/SmartGuardUno.ino"),
-        bullet("ESP-01 Bridge & AP/EEPROM Portal: ", "firmware/esp01_bridge/SmartGuardESP01/SmartGuardESP01.ino"),
+        bullet("Main Pro Mini Firmware: ", "firmware/arduino_pro_mini/SmartGuardProMini/ (SmartGuardProMini.ino, SmartGuardConfig.h, SmartGuardController.h & .cpp)"),
+        bullet("ESP-01 Bridge & AP/EEPROM Portal: ", "firmware/esp01_bridge/SmartGuardESP01/ (SmartGuardESP01.ino, SmartGuardBridge.h & .cpp)"),
         bullet("Web App, APIs & Dual DB: ", "app/api/device/[deviceCode]/*, app/api/sync, app/api/testing-sessions, lib/offline-db.ts, lib/recommendations.ts, lib/pdf-report.ts, components/dashboard/mode-control-hub.tsx"),
         bullet("Database SQL Migrations: ", "supabase/schema.sql, supabase/device-access-v2.sql, supabase/modes-and-sleep-v3.sql"),
     );

@@ -70,10 +70,11 @@ In the uploaded schematic:
 ## 3. Code Structure (OOP Libraries + Main Sketch)
 
 ### Arduino Pro Mini (`firmware/arduino_pro_mini/SmartGuardProMini/`)
-- `SmartGuardConfig.h` — Pin map, `enum SystemMode`, `enum SafetyState`, EEPROM settings struct.
-- `SmartGuardSensors.h` / `SmartGuardSensors.cpp` — **OOP Sensor Library** (single library managing ZMPT101B, ACS712, DS18B20, digital power pins, and non-blocking sampling).
-- `SmartGuardComm.h` / `SmartGuardComm.cpp` — **OOP Communication Protocol Library** (XOR-checksummed non-blocking UART framing).
-- `SmartGuardProMini.ino` — Main sketch importing both libraries, implementing `switch (currentMode)` (`MODE_AUTO`, `MODE_MAINTENANCE`, `MODE_SLEEP`), `disableUnusedPins()`, `sleep_bod_disable()` right before `sleep_cpu()`, hardware interrupts, and EEPROM storage.
+- `SmartGuardProMini.ino` — Main sketch instantiating `SmartGuardSensors` and `SmartGuardComm`, running `setup()` and the non-blocking `switch (currentMode)` (`MODE_AUTO`, `MODE_MAINTENANCE`, `MODE_SLEEP`) `loop()`.
+- `SmartGuardConfig.h` — Pin map, `enum SystemMode`, `enum SafetyState`, `enum LedColor`, timing constants, and `SmartGuardSettings` EEPROM struct.
+- `SmartGuardController.h` / `SmartGuardController.cpp` — Controller module implementing `disableUnusedPins()`, `enterPowerDownSleep()` (`SLEEP_MODE_PWR_DOWN` + `sleep_bod_disable()` right before `sleep_cpu()`), ISRs (`INT0` / `WDT_vect`), EEPROM settings, autonomous protection, actuator drivers, and command handling.
+- `SmartGuardSensors.h` / `SmartGuardSensors.cpp` (`firmware/libraries/SmartGuardSensors/src/`) — **OOP Sensor Library** (single library managing ZMPT101B, ACS712, DS18B20, digital power pins, and non-blocking sampling).
+- `SmartGuardComm.h` / `SmartGuardComm.cpp` (`firmware/libraries/SmartGuardComm/src/`) — **OOP Communication Protocol Library** (XOR-checksummed non-blocking UART framing).
 
 **Required Arduino IDE Libraries (Install via Library Manager):**
 - `OneWire` by Paul Stoffregen
@@ -85,10 +86,11 @@ In the uploaded schematic:
 ---
 
 ### ESP-01 Bridge (`firmware/esp01_bridge/SmartGuardESP01/`)
-- `SmartGuardESP01.ino` — Always-awake Wi-Fi bridge with:
+- `SmartGuardESP01.ino` — Main always-awake Wi-Fi bridge entry point (`setup()` and 7-stage non-blocking `loop()`).
+- `SmartGuardBridge.h` / `SmartGuardBridge.cpp` — Complete C++ bridge implementation:
   - **AP + EEPROM Config Portal** (`SSID: SmartGuard-Setup`, `Pass: smartguard`, URL: `http://192.168.4.1`)
-  - **LittleFS Offline Queue** (`/offline_tel.jsonl`) + automatic batch sync
-  - **Hardware Interrupt Wake** (`GPIO2` 35 ms LOW pulse)
+  - **LittleFS Offline Queue** (`/offline_tel.jsonl`, `/offline_slp.jsonl`) + automatic batch sync
+  - **Hardware Interrupt Wake** (`GPIO2` 46 ms LOW pulse)
 
 **Board Selection:** Install **esp8266** board package → select `Generic ESP8266 Module`, Flash Size `1MB (FS:256KB OTA:~370KB)`.
 
